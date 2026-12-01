@@ -1,0 +1,1820 @@
+//! Custom Native Rust Inference Harness for Aras AI (Zero Ollama).
+//!
+//! Coordinates a single shared, loopback-only `sbta-infer` (`llama.cpp` server) worker
+//! across GUI `sbta-live` and `sbta-testnet-lab.service` via an atomic
+//! `infer_endpoint.json` registry (`~/.local/share/sbta/vault/infer_endpoint.json`), with:
+//! - Cross-process lockfile coordination so only ONE healthy 4.5 GB `sbta-infer` runs
+//! - Prompt KV cache reuse (`"cache_prompt": true`, `--parallel 2`, `--flash-attn on`)
+//! - True token-by-token streaming via `chat_complete_stream(...)` + `<think>` tag filtering
+//! - Optional additive LoRA adapter hot-loading (`--lora`)
+//! - JSON-Schema grammar-constrained decoding for typed trading plans & news classification
+//! - Exact microsecond prefill/decode tok/s, TTFT, and live RSS MB telemetry
+//! - Strict memory isolation (`#![forbid(unsafe_code)]`, zero `.unwrap()`, zero Vault keys exposed)
+
+use crate::vault::VaultManager;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+
+const MODEL_CANDIDATES: &[&str] = &[
+    "Qwen3-4B-Q4_K_M.gguf",
+    "Aras-AI-4B-Q4_K_M.gguf",
+    "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+];
+const LORA_CANDIDATES: &[&str] = &["aras-ai-lora.gguf"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedInferEndpoint {
+    pub pid: u32,
+    pub port: u16,
+    pub model_path: String,
+    #[serde(default)]
+    pub lora_path: Option<String>,
+    #[serde(default)]
+    pub threads: usize,
+    #[serde(default)]
+    pub started_by_pid: u32,
+    #[serde(default)]
+    pub started_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradePlanJson {
+    pub action: String,
+    pub alloc_bps: i64,
+    pub stop_loss_bps: i64,
+    pub take_profit_bps: i64,
+    pub next_move_if_up: String,
+    pub next_move_if_down: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewsClassificationJson {
+    pub news_type: String,
+    pub intensity: u8,
+    pub decay_hours: u16,
+    pub direction: String,
+    pub action_bias: String,
+    pub reasoning: String,
+}
+
+/// GBNF grammar forcing strict typed Spot algorithm JSON.
+pub const ALGO_PROPOSAL_GBNF: &str = r#"root ::= "{" ws "\"algo_family\"" ws ":" ws family "," ws "\"entry_bps\"" ws ":" ws int "," ws "\"stop_loss_bps\"" ws ":" ws int "," ws "\"take_profit_bps\"" ws ":" ws int "," ws "\"max_alloc_bps\"" ws ":" ws int "," ws "\"rationale\"" ws ":" ws string ws "}"
+family ::= "\"ema_ribbon_breakout\"" | "\"vwap_spot_pullback\"" | "\"donchian_trend_follow\"" | "\"atr_mean_reversion\"" | "\"vol_squeeze_long\""
+int ::= [1-9] [0-9]{1,3}
+string ::= "\"" ([^"\\\x7F\x00-\x1F] | "\\" (["\\/bfnrt]))* "\""
+ws ::= [ \t\n]*
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessStatus {
+    pub connected: bool,
+    pub engine: String,
+    pub model: String,
+    pub model_path: String,
+    pub lora_active: bool,
+    pub endpoint: String,
+    pub mode: String,
+    pub threads: usize,
+    pub rss_mb: f64,
+    pub last_prefill_tok_s: f64,
+    pub last_decode_tok_s: f64,
+    pub last_ttft_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessCompletion {
+    pub text: String,
+    pub model_used: String,
+    pub prefill_tok_s: f64,
+    pub decode_tok_s: f64,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub rss_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlgoProposalJson {
+    pub algo_family: String,
+    pub entry_bps: i64,
+    pub stop_loss_bps: i64,
+    pub take_profit_bps: i64,
+    pub max_alloc_bps: i64,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessBenchmark {
+    pub ok: bool,
+    pub model: String,
+    pub engine: String,
+    pub threads: usize,
+    pub rss_mb: f64,
+    pub chat_prefill_tok_s: f64,
+    pub chat_decode_tok_s: f64,
+    pub chat_ttft_ms: f64,
+    pub chat_tokens: u64,
+    pub chat_sample: String,
+    pub grammar_valid: bool,
+    pub grammar_decode_tok_s: f64,
+    pub grammar_proposal: Option<AlgoProposalJson>,
+}
+
+struct OwnedWorker {
+    child: Child,
+    port: u16,
+    pid: u32,
+    model_path: PathBuf,
+    lora_path: Option<PathBuf>,
+    threads: usize,
+    endpoint_path: PathBuf,
+    is_shared_default: bool,
+}
+
+struct AttachedWorker {
+    port: u16,
+    pid: u32,
+    model_path: PathBuf,
+    lora_path: Option<PathBuf>,
+    threads: usize,
+    started_by_pid: u32,
+    endpoint_path: PathBuf,
+    is_shared_default: bool,
+}
+
+enum WorkerHandle {
+    Owned(OwnedWorker),
+    Attached(AttachedWorker),
+}
+
+impl WorkerHandle {
+    fn info(&self) -> (u16, u32, PathBuf, bool, usize) {
+        match self {
+            WorkerHandle::Owned(w) => (
+                w.port,
+                w.pid,
+                w.model_path.clone(),
+                w.lora_path.is_some(),
+                w.threads,
+            ),
+            WorkerHandle::Attached(w) => (
+                w.port,
+                w.pid,
+                w.model_path.clone(),
+                w.lora_path.is_some(),
+                w.threads,
+            ),
+        }
+    }
+
+    fn matches_model(&self, model: &Path, lora: Option<&Path>) -> bool {
+        let (cur_model, cur_lora) = match self {
+            WorkerHandle::Owned(w) => (w.model_path.as_path(), w.lora_path.as_deref()),
+            WorkerHandle::Attached(w) => (w.model_path.as_path(), w.lora_path.as_deref()),
+        };
+        canonical_string(cur_model) == canonical_string(model)
+            && cur_lora.map(canonical_string) == lora.map(canonical_string)
+    }
+
+    fn is_process_alive(&mut self) -> bool {
+        match self {
+            WorkerHandle::Owned(w) => w.child.try_wait().ok().flatten().is_none(),
+            WorkerHandle::Attached(w) => is_sbta_infer_pid_alive(w.pid),
+        }
+    }
+}
+
+struct SpawnLockGuard {
+    lock_path: PathBuf,
+}
+
+impl Drop for SpawnLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LastTimings {
+    prefill_tok_s: f64,
+    decode_tok_s: f64,
+    ttft_ms: f64,
+}
+
+pub struct QwenHarness {
+    worker: Mutex<Option<WorkerHandle>>,
+    spawn_gate: AsyncMutex<()>,
+    timings: Mutex<LastTimings>,
+    http: reqwest::Client,
+}
+
+impl Drop for QwenHarness {
+    fn drop(&mut self) {
+        let handle = match self.worker.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let my_pid = std::process::id();
+        match handle {
+            WorkerHandle::Owned(mut w) => {
+                // If this worker is shared via the canonical vault endpoint and another
+                // `sbta-live` process (e.g. testnet daemon or GUI) is alive, leave `sbta-infer`
+                // running seamlessly so the peer doesn't suffer an interruption or reload.
+                if w.is_shared_default
+                    && current_process_is_sbta_live()
+                    && other_sbta_live_running(my_pid)
+                {
+                    return;
+                }
+                let _ = w.child.kill();
+                let _ = w.child.wait();
+                remove_endpoint_if_pid_matches(&w.endpoint_path, w.pid);
+            }
+            WorkerHandle::Attached(a) => {
+                // Only clean up an attached shared worker if WE are the very last `sbta-live`
+                // process exiting AND the original spawner has already exited (preventing orphans).
+                if a.is_shared_default
+                    && current_process_is_sbta_live()
+                    && !other_sbta_live_running(my_pid)
+                    && (a.started_by_pid == 0 || !pid_exists(a.started_by_pid))
+                {
+                    terminate_sbta_infer_pid(a.pid);
+                    remove_endpoint_if_pid_matches(&a.endpoint_path, a.pid);
+                }
+            }
+        }
+    }
+}
+
+impl QwenHarness {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(90))
+            .user_agent("SBTAHarness/3.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            worker: Mutex::new(None),
+            spawn_gate: AsyncMutex::new(()),
+            timings: Mutex::new(LastTimings::default()),
+            http,
+        }
+    }
+
+    pub fn resolve_infer_binary() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("SBTA_INFER_BIN") {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join("sbta-infer");
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let p = PathBuf::from(home.trim()).join(".local/bin/sbta-infer");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let usr = PathBuf::from("/usr/bin/sbta-infer");
+        if usr.is_file() {
+            return Some(usr);
+        }
+        None
+    }
+
+    fn model_search_dirs() -> Vec<PathBuf> {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit_dir) = std::env::var("SBTA_MODELS_DIR") {
+            let trimmed = explicit_dir.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join("sbta/models"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join(".local/share/sbta/models"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                search_dirs.push(dir.join("models"));
+                if let Some(parent) = dir.parent() {
+                    search_dirs.push(parent.join("share/sbta/models"));
+                }
+            }
+        }
+        search_dirs
+    }
+
+    pub fn resolve_model_path() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("SBTA_MODEL_PATH") {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let search_dirs = Self::model_search_dirs();
+        for fname in MODEL_CANDIDATES {
+            for dir in &search_dirs {
+                let p = dir.join(fname);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_lora_path() -> Option<PathBuf> {
+        if let Ok(explicit) = std::env::var("SBTA_LORA_PATH") {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let search_dirs = Self::model_search_dirs();
+        for fname in LORA_CANDIDATES {
+            for dir in &search_dirs {
+                let p = dir.join(fname);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolves `(primary_write_path, optional_readonly_shared_fallback, is_shared_default)`.
+    ///
+    /// - Normally writes & reads `~/.local/share/sbta/vault/infer_endpoint.json`.
+    /// - When `SBTA_VAULT_DIR` is isolated (e.g. headless verification), never writes to
+    ///   `~/.local/share/sbta/vault`, but still checks it read-only to reuse an already-healthy
+    ///   matching `sbta-infer` instead of spawning a duplicate 4.5 GB process.
+    /// - When `SBTA_INFER_ENDPOINT_FILE` is set explicitly, isolates completely for tests.
+    pub fn resolve_endpoint_paths() -> (PathBuf, Option<PathBuf>, bool) {
+        if let Ok(explicit) = std::env::var("SBTA_INFER_ENDPOINT_FILE") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return (PathBuf::from(trimmed), None, false);
+            }
+        }
+        let shared_default = canonical_home_vault_dir().join("infer_endpoint.json");
+        if !current_process_is_sbta_live() {
+            // Test harnesses (`cargo test`) never write to the user's live vault registry,
+            // though they may still attach read-only to an already-healthy matching worker.
+            let isolated = std::env::temp_dir()
+                .join(format!("sbta_infer_ep_{}.json", std::process::id()));
+            return (isolated, Some(shared_default), false);
+        }
+        let primary = VaultManager::resolve_default_dir().join("infer_endpoint.json");
+        if primary == shared_default {
+            (primary, None, true)
+        } else {
+            (primary, Some(shared_default), false)
+        }
+    }
+
+    fn optimal_threads() -> usize {
+        if let Ok(raw) = std::env::var("SBTA_INFER_THREADS") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if (1..=32).contains(&n) {
+                    return n;
+                }
+            }
+        }
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        // Physical cores (half of SMT) avoid cache thrashing for 4B Q4_K_M memory-bound decode
+        (logical / 2).clamp(4, 8)
+    }
+
+    async fn try_attach_from_file(
+        &self,
+        path: &Path,
+        model_path: &Path,
+        lora_path: Option<&Path>,
+        is_shared_default: bool,
+    ) -> Option<(u16, u32, PathBuf, bool, usize)> {
+        let ep = read_endpoint_file(path)?;
+        if !endpoint_matches_target(&ep, model_path, lora_path) {
+            return None;
+        }
+        if !is_sbta_infer_pid_alive(ep.pid) {
+            return None;
+        }
+        if !self.health_check(ep.port).await {
+            return None;
+        }
+        let threads = if ep.threads > 0 {
+            ep.threads
+        } else {
+            Self::optimal_threads()
+        };
+        let lora_active = lora_path.is_some();
+        if let Ok(mut guard) = self.worker.lock() {
+            *guard = Some(WorkerHandle::Attached(AttachedWorker {
+                port: ep.port,
+                pid: ep.pid,
+                model_path: model_path.to_path_buf(),
+                lora_path: lora_path.map(Path::to_path_buf),
+                threads,
+                started_by_pid: ep.started_by_pid,
+                endpoint_path: path.to_path_buf(),
+                is_shared_default,
+            }));
+        }
+        Some((ep.port, ep.pid, model_path.to_path_buf(), lora_active, threads))
+    }
+
+    /// Lazily attaches to an already-healthy shared `sbta-infer` worker or spawns a single
+    /// shared loopback worker under a cross-process lockfile.
+    pub async fn ensure_ready(&self) -> Result<(u16, u32, PathBuf, bool, usize), String> {
+        let model_path = Self::resolve_model_path().ok_or_else(|| {
+            "No local Aras AI GGUF model found in ~/.local/share/sbta/models".to_string()
+        })?;
+        let lora_path = Self::resolve_lora_path();
+        let (primary_ep_path, readonly_shared_path, is_shared_default) =
+            Self::resolve_endpoint_paths();
+
+        // Fast path 1: check our current in-memory handle (owned or attached)
+        let existing = {
+            let mut guard = self
+                .worker
+                .lock()
+                .map_err(|_| "harness mutex poisoned".to_string())?;
+            if let Some(w) = guard.as_mut() {
+                if w.matches_model(&model_path, lora_path.as_deref()) && w.is_process_alive() {
+                    Some(w.info())
+                } else {
+                    *guard = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(info) = existing {
+            if self.health_check(info.0).await {
+                return Ok(info);
+            }
+        }
+
+        // Fast path 2: check existing shared endpoint file(s) without acquiring spawn lock
+        if let Some(info) = self
+            .try_attach_from_file(
+                &primary_ep_path,
+                &model_path,
+                lora_path.as_deref(),
+                is_shared_default,
+            )
+            .await
+        {
+            return Ok(info);
+        }
+        if let Some(ref shared_ro) = readonly_shared_path {
+            if let Some(info) = self
+                .try_attach_from_file(shared_ro, &model_path, lora_path.as_deref(), false)
+                .await
+            {
+                return Ok(info);
+            }
+        }
+
+        // Slow path: serialize within this process AND across processes via lockfile
+        let _in_proc_guard = self.spawn_gate.lock().await;
+        let _file_lock = acquire_spawn_lock(&primary_ep_path).await?;
+
+        // Re-check endpoint file(s) AFTER acquiring locks (another process may have just finished spawning)
+        if let Some(info) = self
+            .try_attach_from_file(
+                &primary_ep_path,
+                &model_path,
+                lora_path.as_deref(),
+                is_shared_default,
+            )
+            .await
+        {
+            return Ok(info);
+        }
+        if let Some(ref shared_ro) = readonly_shared_path {
+            if let Some(info) = self
+                .try_attach_from_file(shared_ro, &model_path, lora_path.as_deref(), false)
+                .await
+            {
+                return Ok(info);
+            }
+        }
+
+        // Clean up any stale/hung/orphaned worker referenced by our primary endpoint file
+        if let Some(stale) = read_endpoint_file(&primary_ep_path) {
+            if is_sbta_infer_pid_alive(stale.pid) {
+                let healthy = self.health_check(stale.port).await;
+                if !healthy || !other_sbta_live_running(std::process::id()) {
+                    terminate_sbta_infer_pid(stale.pid);
+                }
+            }
+            let _ = fs::remove_file(&primary_ep_path);
+        }
+
+        // In shared default mode, gracefully shut down any orphaned `sbta-infer` workers whose
+        // parent `sbta-live` already exited (prevents 4.5 GB RAM / CPU leaks after GUI close).
+        if is_shared_default {
+            reap_orphaned_sbta_infer_workers(None);
+        }
+
+        // Clean up any dead/unhealthy owned child handle in this process
+        {
+            let mut guard = self
+                .worker
+                .lock()
+                .map_err(|_| "harness mutex poisoned".to_string())?;
+            if let Some(WorkerHandle::Owned(mut old)) = guard.take() {
+                let _ = old.child.kill();
+                let _ = old.child.wait();
+            }
+        }
+
+        let bin = Self::resolve_infer_binary()
+            .ok_or_else(|| "sbta-infer native binary not found".to_string())?;
+        let threads = Self::optimal_threads();
+        let threads_batch = (threads * 2).min(16);
+
+        // Reserve a free ephemeral loopback port
+        let port = {
+            let sock = TcpListener::bind("127.0.0.1:0")
+                .map_err(|e| format!("failed binding ephemeral harness port: {e}"))?;
+            sock.local_addr()
+                .map_err(|e| format!("failed reading ephemeral port: {e}"))?
+                .port()
+        };
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-m")
+            .arg(&model_path)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--ctx-size",
+                "4096",
+                "--threads",
+                &threads.to_string(),
+                "--threads-batch",
+                &threads_batch.to_string(),
+                "--batch-size",
+                "512",
+                "--ubatch-size",
+                "256",
+                "--cache-type-k",
+                "q8_0",
+                "--cache-type-v",
+                "q8_0",
+                "--flash-attn",
+                "on",
+                "--parallel",
+                "2",
+                "--cache-prompt",
+                "--slot-prompt-similarity",
+                "0.5",
+                "--no-webui",
+                "--reasoning-budget",
+                "0",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Some(ref lp) = lora_path {
+            cmd.arg("--lora").arg(lp);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed spawning sbta-infer ({}): {e}", bin.display()))?;
+        let pid = child.id();
+        let lora_active = lora_path.is_some();
+
+        // Wait up to 45s for 4B Q4_K_M weights to map into memory on CPU; fail fast if process exits
+        let mut ready = false;
+        for _ in 0..450 {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!("sbta-infer exited early with status {status}"));
+            }
+            if self.health_check(port).await {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        if !ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("sbta-infer did not become healthy within 45s".to_string());
+        }
+
+        let record = SharedInferEndpoint {
+            pid,
+            port,
+            model_path: canonical_string(&model_path),
+            lora_path: lora_path.as_deref().map(canonical_string),
+            threads,
+            started_by_pid: std::process::id(),
+            started_at_unix: unix_now_secs(),
+        };
+        let _ = write_endpoint_file_atomic(&primary_ep_path, &record);
+
+        {
+            let mut guard = self
+                .worker
+                .lock()
+                .map_err(|_| "harness mutex poisoned".to_string())?;
+            *guard = Some(WorkerHandle::Owned(OwnedWorker {
+                child,
+                port,
+                pid,
+                model_path: model_path.clone(),
+                lora_path,
+                threads,
+                endpoint_path: primary_ep_path,
+                is_shared_default,
+            }));
+        }
+
+        Ok((port, pid, model_path, lora_active, threads))
+    }
+
+    async fn health_check(&self, port: u16) -> bool {
+        let url = format!("http://127.0.0.1:{port}/health");
+        match self
+            .http
+            .get(&url)
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn status(&self) -> HarnessStatus {
+        let last = self
+            .timings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        match self.ensure_ready().await {
+            Ok((port, pid, model_path, lora_active, threads)) => {
+                let model_label = model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Aras-AI")
+                    .to_string();
+                let mode = if lora_active {
+                    "aras-ai-lora".to_string()
+                } else if model_label.starts_with("Aras-AI") {
+                    "aras-ai-local".to_string()
+                } else {
+                    "local-stock-instruct".to_string()
+                };
+                HarnessStatus {
+                    connected: true,
+                    engine: "sbta-local-ai".to_string(),
+                    model: model_label,
+                    model_path: model_path.display().to_string(),
+                    lora_active,
+                    endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                    mode,
+                    threads,
+                    rss_mb: read_process_rss_mb(pid),
+                    last_prefill_tok_s: round1(last.prefill_tok_s),
+                    last_decode_tok_s: round1(last.decode_tok_s),
+                    last_ttft_ms: round1(last.ttft_ms),
+                }
+            }
+            Err(_) => HarnessStatus {
+                connected: false,
+                engine: "deterministic-fallback".to_string(),
+                model: "Aras AI (offline)".to_string(),
+                model_path: Self::resolve_model_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                lora_active: false,
+                endpoint: String::new(),
+                mode: "deterministic_fallback".to_string(),
+                threads: Self::optimal_threads(),
+                rss_mb: 0.0,
+                last_prefill_tok_s: 0.0,
+                last_decode_tok_s: 0.0,
+                last_ttft_ms: 0.0,
+            },
+        }
+    }
+
+    /// Runs a single-turn natural-language chat completion via the shared loopback harness.
+    pub async fn chat_complete(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        enable_thinking: bool,
+    ) -> Result<HarnessCompletion, String> {
+        let turns = vec![("user".to_string(), user.to_string())];
+        self.chat_complete_history(system, &turns, max_tokens, enable_thinking, 0.45)
+            .await
+    }
+
+    /// Runs a multi-turn natural-language chat completion preserving conversation context & KV cache.
+    pub async fn chat_complete_history(
+        &self,
+        system: &str,
+        history: &[(String, String)],
+        max_tokens: u32,
+        enable_thinking: bool,
+        temperature: f64,
+    ) -> Result<HarnessCompletion, String> {
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let payload = build_chat_payload(
+            &model_label,
+            system,
+            history,
+            max_tokens,
+            enable_thinking,
+            temperature,
+            false,
+        );
+        self.execute_completion(&url, pid, &model_label, &payload).await
+    }
+
+    /// Streams a multi-turn natural-language chat completion token-by-token from `sbta-infer`,
+    /// forwarding clean `<think>`-stripped, em-dash-sanitized text deltas into `delta_tx`.
+    pub async fn chat_complete_stream(
+        &self,
+        system: &str,
+        history: &[(String, String)],
+        max_tokens: u32,
+        enable_thinking: bool,
+        temperature: f64,
+        delta_tx: mpsc::Sender<String>,
+    ) -> Result<HarnessCompletion, String> {
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let payload = build_chat_payload(
+            &model_label,
+            system,
+            history,
+            max_tokens,
+            enable_thinking,
+            temperature,
+            true,
+        );
+
+        let t0 = Instant::now();
+        let mut resp = self
+            .http
+            .post(&url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("harness stream request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "harness HTTP {status}: {}",
+                &body[..body.len().min(200)]
+            ));
+        }
+
+        let mut line_buf = String::new();
+        let mut utf8_carry: Vec<u8> = Vec::new();
+        let mut filter = StreamThinkFilter::new();
+        let mut full_text = String::new();
+        let mut first_token_ms: Option<f64> = None;
+        let mut streamed_chunks: u64 = 0;
+        let mut prefill_tok_s = 0.0;
+        let mut decode_tok_s = 0.0;
+        let mut prompt_ms: Option<f64> = None;
+        let mut prompt_tokens: u64 = 0;
+        let mut completion_tokens: u64 = 0;
+        let mut done = false;
+
+        while !done {
+            let maybe_chunk = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("harness stream chunk error: {e}"))?;
+            let Some(bytes) = maybe_chunk else {
+                break;
+            };
+            utf8_carry.extend_from_slice(&bytes);
+            let valid_len = match std::str::from_utf8(&utf8_carry) {
+                Ok(_) => utf8_carry.len(),
+                Err(err) => err.valid_up_to(),
+            };
+            if valid_len > 0 {
+                if let Ok(s) = std::str::from_utf8(&utf8_carry[..valid_len]) {
+                    line_buf.push_str(s);
+                }
+                utf8_carry.drain(..valid_len);
+            }
+
+            while let Some(nl) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+
+                let Some(data) = raw_line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+                    continue;
+                };
+
+                if let Some(delta_str) = val
+                    .get("choices")
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("delta"))
+                    .and_then(|d| d.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if !delta_str.is_empty() {
+                        streamed_chunks += 1;
+                        let clean = filter.push(delta_str);
+                        if !clean.is_empty() {
+                            if first_token_ms.is_none() {
+                                first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            full_text.push_str(&clean);
+                            let _ = delta_tx.send(clean).await;
+                        }
+                    }
+                }
+
+                if let Some(t) = val.get("timings") {
+                    if let Some(v) = t.get("prompt_per_second").and_then(serde_json::Value::as_f64)
+                    {
+                        prefill_tok_s = v;
+                    }
+                    if let Some(v) = t
+                        .get("predicted_per_second")
+                        .and_then(serde_json::Value::as_f64)
+                    {
+                        decode_tok_s = v;
+                    }
+                    if let Some(v) = t.get("prompt_ms").and_then(serde_json::Value::as_f64) {
+                        prompt_ms = Some(v);
+                    }
+                    if let Some(v) = t.get("prompt_n").and_then(serde_json::Value::as_u64) {
+                        prompt_tokens = v;
+                    }
+                    if let Some(v) = t.get("predicted_n").and_then(serde_json::Value::as_u64) {
+                        completion_tokens = v;
+                    }
+                }
+                if let Some(u) = val.get("usage") {
+                    if prompt_tokens == 0 {
+                        if let Some(v) = u.get("prompt_tokens").and_then(serde_json::Value::as_u64)
+                        {
+                            prompt_tokens = v;
+                        }
+                    }
+                    if completion_tokens == 0 {
+                        if let Some(v) =
+                            u.get("completion_tokens").and_then(serde_json::Value::as_u64)
+                        {
+                            completion_tokens = v;
+                        }
+                    }
+                }
+            }
+        }
+
+        let tail = filter.finish();
+        if !tail.is_empty() {
+            if first_token_ms.is_none() {
+                first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            full_text.push_str(&tail);
+            let _ = delta_tx.send(tail).await;
+        }
+
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = prompt_ms.or(first_token_ms).unwrap_or(total_ms);
+        if completion_tokens == 0 {
+            completion_tokens = streamed_chunks;
+        }
+        if decode_tok_s <= 0.0 && completion_tokens > 0 {
+            let decode_secs = ((total_ms - ttft_ms).max(1.0)) / 1000.0;
+            decode_tok_s = completion_tokens as f64 / decode_secs;
+        }
+        if prefill_tok_s <= 0.0 && prompt_tokens > 0 && ttft_ms > 0.0 {
+            prefill_tok_s = prompt_tokens as f64 / (ttft_ms / 1000.0);
+        }
+
+        if let Ok(mut g) = self.timings.lock() {
+            g.prefill_tok_s = prefill_tok_s;
+            g.decode_tok_s = decode_tok_s;
+            g.ttft_ms = ttft_ms;
+        }
+
+        Ok(HarnessCompletion {
+            text: full_text.trim().to_string(),
+            model_used: model_label,
+            prefill_tok_s: round1(prefill_tok_s),
+            decode_tok_s: round1(decode_tok_s),
+            ttft_ms: round1(ttft_ms),
+            total_ms: round1(total_ms),
+            prompt_tokens,
+            completion_tokens,
+            rss_mb: read_process_rss_mb(pid),
+        })
+    }
+
+    /// Runs JSON-Schema grammar-constrained generation forcing Aras AI 4B to emit valid typed JSON
+    /// for a Spot-only trading algorithm genome (0% parse failures).
+    pub async fn propose_algorithm_json(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Result<(AlgoProposalJson, HarnessCompletion), String> {
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["algo_family", "entry_bps", "stop_loss_bps", "take_profit_bps", "max_alloc_bps", "rationale"],
+            "properties": {
+                "algo_family": {
+                    "type": "string",
+                    "enum": [
+                        "ema_ribbon_breakout",
+                        "vwap_spot_pullback",
+                        "donchian_trend_follow",
+                        "atr_mean_reversion",
+                        "vol_squeeze_long"
+                    ]
+                },
+                "entry_bps": { "type": "integer", "minimum": 20, "maximum": 140 },
+                "stop_loss_bps": { "type": "integer", "minimum": 110, "maximum": 450 },
+                "take_profit_bps": { "type": "integer", "minimum": 260, "maximum": 1500 },
+                "max_alloc_bps": { "type": "integer", "minimum": 400, "maximum": 1800 },
+                "rationale": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": 110,
+                    "pattern": "^[A-Za-z][A-Za-z0-9 ,./-]{11,109}$"
+                }
+            }
+        });
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": 180,
+            "temperature": 0.2,
+            "top_p": 0.85,
+            "top_k": 20,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "algo_proposal",
+                    "strict": true,
+                    "schema": schema
+                }
+            },
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let parsed: AlgoProposalJson = serde_json::from_str(comp.text.trim())
+            .map_err(|e| format!("JSON-Schema parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
+    /// Strict JSON-Schema constrained multi-move autonomous 1x Spot trade plan (zero invalid actions).
+    pub async fn propose_trade_plan_json(
+        &self,
+        system: &str,
+        user: &str,
+        max_cap_bps: i64,
+    ) -> Result<(TradePlanJson, HarnessCompletion), String> {
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "action", "alloc_bps", "stop_loss_bps", "take_profit_bps",
+                "next_move_if_up", "next_move_if_down", "rationale"
+            ],
+            "properties": {
+                "action": { "type": "string", "enum": ["BUY_SPOT", "WAIT_CASH", "EXIT_SPOT"] },
+                "alloc_bps": { "type": "integer", "minimum": 0, "maximum": max_cap_bps.clamp(200, 2000) },
+                "stop_loss_bps": { "type": "integer", "minimum": 0, "maximum": 500 },
+                "take_profit_bps": { "type": "integer", "minimum": 0, "maximum": 1600 },
+                "next_move_if_up": { "type": "string", "minLength": 8, "maxLength": 140 },
+                "next_move_if_down": { "type": "string", "minLength": 8, "maxLength": 140 },
+                "rationale": { "type": "string", "minLength": 10, "maxLength": 160 }
+            }
+        });
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": 220,
+            "temperature": 0.15,
+            "top_p": 0.85,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "trade_plan",
+                    "strict": true,
+                    "schema": schema
+                }
+            },
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let parsed: TradePlanJson = serde_json::from_str(comp.text.trim())
+            .map_err(|e| format!("TradePlan JSON parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
+    /// Strict JSON-Schema news-type, intensity (0-10), direction & Shariah impact classifier.
+    pub async fn classify_news_json(
+        &self,
+        symbol: &str,
+        headline: &str,
+    ) -> Result<(NewsClassificationJson, HarnessCompletion), String> {
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["news_type", "intensity", "decay_hours", "direction", "action_bias", "reasoning"],
+            "properties": {
+                "news_type": {
+                    "type": "string",
+                    "enum": ["macro_rates", "exchange_hack", "coin_catalyst", "regulatory_legal", "shariah_riba_shift", "market_noise"]
+                },
+                "intensity": { "type": "integer", "minimum": 0, "maximum": 10 },
+                "decay_hours": { "type": "integer", "minimum": 1, "maximum": 336 },
+                "direction": { "type": "string", "enum": ["bullish", "bearish", "neutral", "caution_shariah"] },
+                "action_bias": {
+                    "type": "string",
+                    "enum": ["trade_with_plan", "widen_stop_reduce_size", "stay_in_cash", "block_coin_shariah"]
+                },
+                "reasoning": { "type": "string", "minLength": 10, "maxLength": 160 }
+            }
+        });
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": 180,
+            "temperature": 0.1,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "news_classification",
+                    "strict": true,
+                    "schema": schema
+                }
+            },
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are Aras AI. Classify the crypto headline for Halal 1x Spot risk and Shariah impact in strict JSON."
+                },
+                {
+                    "role": "user",
+                    "content": format!("Classify this live headline for {symbol}: \"{headline}\"")
+                }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let parsed: NewsClassificationJson = serde_json::from_str(comp.text.trim())
+            .map_err(|e| format!("NewsClassification JSON parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
+    async fn execute_completion(
+        &self,
+        url: &str,
+        pid: u32,
+        model_label: &str,
+        payload: &serde_json::Value,
+    ) -> Result<HarnessCompletion, String> {
+        let t0 = Instant::now();
+        let resp = self
+            .http
+            .post(url)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("harness request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!(
+                "harness HTTP {status}: {}",
+                &body[..body.len().min(200)]
+            ));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("harness JSON decode failed: {e}"))?;
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let raw_content = val
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let text = strip_think_tags(raw_content);
+
+        let timings = val.get("timings");
+        let prefill_tok_s = timings
+            .and_then(|t| t.get("prompt_per_second"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let decode_tok_s = timings
+            .and_then(|t| t.get("predicted_per_second"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let prompt_ms = timings
+            .and_then(|t| t.get("prompt_ms"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(total_ms);
+        let prompt_tokens = timings
+            .and_then(|t| t.get("prompt_n"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                val.get("usage")
+                    .and_then(|u| u.get("prompt_tokens"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or(0);
+        let completion_tokens = timings
+            .and_then(|t| t.get("predicted_n"))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                val.get("usage")
+                    .and_then(|u| u.get("completion_tokens"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or(0);
+
+        if let Ok(mut g) = self.timings.lock() {
+            g.prefill_tok_s = prefill_tok_s;
+            g.decode_tok_s = decode_tok_s;
+            g.ttft_ms = prompt_ms;
+        }
+
+        Ok(HarnessCompletion {
+            text,
+            model_used: model_label.to_string(),
+            prefill_tok_s: round1(prefill_tok_s),
+            decode_tok_s: round1(decode_tok_s),
+            ttft_ms: round1(prompt_ms),
+            total_ms: round1(total_ms),
+            prompt_tokens,
+            completion_tokens,
+            rss_mb: read_process_rss_mb(pid),
+        })
+    }
+
+    /// Runs an end-to-end speed + GBNF grammar validity benchmark on the active local Aras AI model.
+    pub async fn run_benchmark(&self) -> Result<HarnessBenchmark, String> {
+        let (_, pid, model_path, _, threads) = self.ensure_ready().await?;
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let chat = self
+            .chat_complete(
+                "You are Aras AI, SBTA's local Finance & Shariah Companion. Domain rules: (1) Two-Layer Accounting separates personal Binance Card outflows from Trading Capital and Pure Spot P&L so personal spending never shows as a fake trading loss. (2) Spot-only trading buys real underlying coins directly with zero leverage, zero shorting, and zero riba. Use ONLY these verified facts. Reply in 2 crisp sentences.",
+                "Explain why personal Binance Card spending must be separated from Trading Capital and how Spot-only eliminates riba.",
+                110,
+                false,
+            )
+            .await?;
+
+        let (proposal, grammar_comp) = match self
+            .propose_algorithm_json(
+                "You are a quantitative Spot-only algorithm proposer. Emit valid JSON matching the schema with a concise plain-English rationale phrase.",
+                "Propose a conservative Halal Spot algorithm for BTCUSDT on 4h horizon during bullish_macro news.",
+            )
+            .await
+        {
+            Ok((p, c)) => (Some(p), Some(c)),
+            Err(_) => (None, None),
+        };
+
+        Ok(HarnessBenchmark {
+            ok: true,
+            model: model_label,
+            engine: "sbta-rust-native-harness".to_string(),
+            threads,
+            rss_mb: read_process_rss_mb(pid),
+            chat_prefill_tok_s: chat.prefill_tok_s,
+            chat_decode_tok_s: chat.decode_tok_s,
+            chat_ttft_ms: chat.ttft_ms,
+            chat_tokens: chat.completion_tokens,
+            chat_sample: chat.text,
+            grammar_valid: proposal.is_some(),
+            grammar_decode_tok_s: grammar_comp.map(|c| c.decode_tok_s).unwrap_or(0.0),
+            grammar_proposal: proposal,
+        })
+    }
+}
+
+fn build_chat_payload(
+    model_label: &str,
+    system: &str,
+    history: &[(String, String)],
+    max_tokens: u32,
+    enable_thinking: bool,
+    temperature: f64,
+    stream: bool,
+) -> serde_json::Value {
+    let mut messages = Vec::with_capacity(history.len() + 1);
+    messages.push(serde_json::json!({ "role": "system", "content": system }));
+    for (role, content) in history {
+        let r = if role == "assistant" { "assistant" } else { "user" };
+        messages.push(serde_json::json!({ "role": r, "content": content }));
+    }
+
+    let mut payload = serde_json::json!({
+        "model": model_label,
+        "stream": stream,
+        "cache_prompt": true,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.85,
+        "top_k": 20,
+        "repeat_penalty": 1.06,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "chat_template_kwargs": { "enable_thinking": enable_thinking },
+        "messages": messages
+    });
+    if stream {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "stream_options".to_string(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        }
+    }
+    payload
+}
+
+/// Stateful incremental filter that strips `<think>...</think>` blocks and sanitizes em-dashes
+/// across arbitrary streaming token chunk boundaries.
+struct StreamThinkFilter {
+    in_think: bool,
+    pending: String,
+    emitted_any: bool,
+}
+
+impl StreamThinkFilter {
+    fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+            emitted_any: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let mut out = String::new();
+
+        loop {
+            if self.in_think {
+                if let Some(end_idx) = self.pending.find("</think>") {
+                    self.pending.drain(..end_idx + "</think>".len());
+                    self.in_think = false;
+                } else {
+                    // Keep only up to the tail length of "</think>" so we don't miss split tags
+                    let keep = "</think>".len().saturating_sub(1);
+                    if self.pending.len() > keep {
+                        let mut cut = self.pending.len() - keep;
+                        while cut < self.pending.len() && !self.pending.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        self.pending.drain(..cut);
+                    }
+                    break;
+                }
+            } else if let Some(start_idx) = self.pending.find("<think>") {
+                let prefix = self.pending[..start_idx].to_string();
+                self.pending.drain(..start_idx + "<think>".len());
+                self.in_think = true;
+                out.push_str(&prefix);
+            } else {
+                // Hold back any trailing prefix that could start "<think>"
+                let hold = trailing_tag_prefix_len(&self.pending, "<think>");
+                let emit_len = self.pending.len().saturating_sub(hold);
+                if emit_len > 0 {
+                    out.push_str(&self.pending[..emit_len]);
+                    self.pending.drain(..emit_len);
+                }
+                break;
+            }
+        }
+
+        let sanitized = out.replace('—', " - ");
+        if !self.emitted_any {
+            let trimmed = sanitized.trim_start();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                self.emitted_any = true;
+                trimmed.to_string()
+            }
+        } else {
+            sanitized
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if self.in_think {
+            self.pending.clear();
+            return String::new();
+        }
+        let rem = std::mem::take(&mut self.pending).replace('—', " - ");
+        if !self.emitted_any {
+            rem.trim_start().to_string()
+        } else {
+            rem
+        }
+    }
+}
+
+fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let max_k = tag.len().saturating_sub(1).min(s.len());
+    for k in (1..=max_k).rev() {
+        let start = s.len() - k;
+        if s.is_char_boundary(start) && tag.starts_with(&s[start..]) {
+            return k;
+        }
+    }
+    0
+}
+
+fn canonical_home_vault_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("sbta").join("vault");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("share")
+                .join("sbta")
+                .join("vault");
+        }
+    }
+    VaultManager::resolve_default_dir()
+}
+
+fn canonical_string(p: &Path) -> String {
+    fs::canonicalize(p)
+        .unwrap_or_else(|_| p.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn endpoint_matches_target(
+    ep: &SharedInferEndpoint,
+    model_path: &Path,
+    lora_path: Option<&Path>,
+) -> bool {
+    let target_model = canonical_string(model_path);
+    let ep_model = canonical_string(Path::new(&ep.model_path));
+    if ep_model != target_model {
+        return false;
+    }
+    let target_lora = lora_path.map(canonical_string);
+    let ep_lora = ep.lora_path.as_deref().map(|p| canonical_string(Path::new(p)));
+    ep_lora == target_lora
+}
+
+fn read_endpoint_file(path: &Path) -> Option<SharedInferEndpoint> {
+    let txt = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SharedInferEndpoint>(&txt).ok()
+}
+
+fn write_endpoint_file_atomic(path: &Path, ep: &SharedInferEndpoint) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating endpoint dir {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(ep)
+        .map_err(|e| format!("failed serializing endpoint record: {e}"))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("failed writing temp endpoint file: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("failed renaming endpoint file: {e}"))
+}
+
+fn remove_endpoint_if_pid_matches(path: &Path, pid: u32) {
+    if let Some(ep) = read_endpoint_file(path) {
+        if ep.pid == pid {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+async fn acquire_spawn_lock(endpoint_path: &Path) -> Result<SpawnLockGuard, String> {
+    if let Some(parent) = endpoint_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let lock_path = endpoint_path.with_extension("lock");
+    let deadline = Instant::now() + Duration::from_secs(50);
+
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}:{}", std::process::id(), unix_now_secs());
+                return Ok(SpawnLockGuard { lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_lock_stale(&lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for shared sbta-infer spawn lock".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(e) => {
+                return Err(format!("failed creating infer lockfile: {e}"));
+            }
+        }
+    }
+}
+
+fn is_lock_stale(lock_path: &Path) -> bool {
+    let Ok(txt) = fs::read_to_string(lock_path) else {
+        return true;
+    };
+    let mut parts = txt.trim().split(':');
+    let holder_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let created_ts = parts.next().and_then(|s| s.parse::<u64>().ok());
+
+    if let Some(pid) = holder_pid {
+        if !pid_exists(pid) {
+            return true;
+        }
+    }
+    if let Some(ts) = created_ts {
+        if unix_now_secs().saturating_sub(ts) > 60 {
+            return true;
+        }
+    }
+    false
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn pid_exists(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+    let Ok(stat) = fs::read_to_string(stat_path) else {
+        return false;
+    };
+    // Exclude zombie processes (`) Z `)
+    if let Some(rparen) = stat.rfind(')') {
+        let after = stat[rparen + 1..].trim_start();
+        if after.starts_with('Z') {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_proc_cmdline_joined(pid: u32) -> Option<String> {
+    let raw = fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn is_sbta_infer_pid_alive(pid: u32) -> bool {
+    if !pid_exists(pid) {
+        return false;
+    }
+    let Some(cmd) = read_proc_cmdline_joined(pid) else {
+        return false;
+    };
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    first.ends_with("/sbta-infer") || first == "sbta-infer"
+}
+
+fn is_sbta_live_pid(pid: u32) -> bool {
+    if !pid_exists(pid) {
+        return false;
+    }
+    let Some(cmd) = read_proc_cmdline_joined(pid) else {
+        return false;
+    };
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    first.ends_with("/sbta-live") || first == "sbta-live"
+}
+
+fn read_proc_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat[rparen + 1..].trim_start();
+    // Fields after ')': state(0), ppid(1), ...
+    after.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+/// Gracefully shuts down orphaned `sbta-infer` processes whose parent is no longer a live
+/// `sbta-live` process (e.g. reparented to PID 1 or `systemd --user` after GUI exit/crash).
+fn reap_orphaned_sbta_infer_workers(keep_pid: Option<u32>) {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if keep_pid == Some(pid) || !is_sbta_infer_pid_alive(pid) {
+            continue;
+        }
+        let parent_is_sbta_live = read_proc_ppid(pid).map(is_sbta_live_pid).unwrap_or(false);
+        if !parent_is_sbta_live {
+            terminate_sbta_infer_pid(pid);
+        }
+    }
+}
+
+fn current_process_is_sbta_live() -> bool {
+    is_sbta_live_pid(std::process::id())
+}
+
+fn other_sbta_live_running(my_pid: u32) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        if is_sbta_live_pid(pid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn terminate_sbta_infer_pid(pid: u32) {
+    if !is_sbta_infer_pid_alive(pid) {
+        return;
+    }
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    for _ in 0..30 {
+        if !is_sbta_infer_pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if is_sbta_infer_pid_alive(pid) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn strip_think_tags(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn read_process_rss_mb(pid: u32) -> f64 {
+    let path = Path::new("/proc").join(pid.to_string()).join("status");
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return 0.0;
+    };
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb_str) = rest.split_whitespace().next() {
+                if let Ok(kb) = kb_str.parse::<f64>() {
+                    return round1(kb / 1024.0);
+                }
+            }
+        }
+    }
+    0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_think_tags_removes_reasoning_blocks_cleanly() {
+        let raw = "<think>checking numbers</think>\nSpot trading owns the underlying coin directly.";
+        assert_eq!(
+            strip_think_tags(raw),
+            "Spot trading owns the underlying coin directly."
+        );
+    }
+
+    #[test]
+    fn stream_think_filter_handles_split_tags_and_em_dashes() {
+        let mut f = StreamThinkFilter::new();
+        let mut collected = String::new();
+        for piece in ["<thi", "nk>secret ", "plan</th", "ink>\n\nHey ", "User—Spot", " only."] {
+            collected.push_str(&f.push(piece));
+        }
+        collected.push_str(&f.finish());
+        assert_eq!(collected, "Hey User - Spot only.");
+    }
+
+    #[test]
+    fn shared_endpoint_roundtrip_atomic_write() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_ep_test_{}", rand::random::<u64>()));
+        let path = dir.join("infer_endpoint.json");
+        let rec = SharedInferEndpoint {
+            pid: 424242,
+            port: 39991,
+            model_path: "/tmp/models/Qwen3-4B-Q4_K_M.gguf".to_string(),
+            lora_path: None,
+            threads: 8,
+            started_by_pid: 11111,
+            started_at_unix: 1_700_000_000,
+        };
+        write_endpoint_file_atomic(&path, &rec)?;
+        let loaded = read_endpoint_file(&path)
+            .ok_or_else(|| "failed to read written endpoint file".to_string())?;
+        assert_eq!(loaded.pid, 424242);
+        assert_eq!(loaded.port, 39991);
+        assert_eq!(loaded.threads, 8);
+        remove_endpoint_if_pid_matches(&path, 424242);
+        assert!(read_endpoint_file(&path).is_none());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chat_payload_enables_kv_cache_and_stream_options() {
+        let hist = vec![("user".to_string(), "Hey Aras".to_string())];
+        let p = build_chat_payload("Qwen3-4B", "Sys", &hist, 220, false, 0.6, true);
+        assert_eq!(p["cache_prompt"], true);
+        assert_eq!(p["stream"], true);
+        assert_eq!(p["stream_options"]["include_usage"], true);
+    }
+}

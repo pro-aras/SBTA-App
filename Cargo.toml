@@ -1,0 +1,45 @@
+[package]
+name = "sbta-app"
+version = "3.0.0"
+edition = "2021"
+description = "SBTA standalone native desktop Halal Finance, Shariah Screening & Aras AI engine"
+
+[lib]
+name = "sbta_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sbta-live"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+axum = { version = "0.7", features = ["ws", "json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+crc32c = "0.6"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-core = "0.3"
+hex = "0.4"
+hmac = "0.12"
+png = "0.17"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.30"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+urlencoding = "2"
+wry = "0.47"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
