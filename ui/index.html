@@ -2657,6 +2657,66 @@ table.data-table {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
+.onb-visual-banner {
+  padding: 16px 20px;
+  border-radius: var(--r-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.onb-visual-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.onb-mode-visual {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  margin: 4px 0;
+}
+.onb-mode-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.onb-bar-viz {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.onb-bar-seg {
+  display: flex;
+  height: 7px;
+  border-radius: 99px;
+  overflow: hidden;
+  gap: 2px;
+  background: var(--bg-well);
+}
+.onb-preview-spark {
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.onb-preview-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
 @media (max-width: 760px) {
   .onb-mode-grid, .device-rel-grid, .onb-risk-grid-2x2 { grid-template-columns: 1fr; }
   .onb-fs-header, .onb-fs-footer { padding: 0 16px; }
@@ -7488,13 +7548,31 @@ table.data-table {
             <span class="pill pill-neutral">Live Workspace Preview</span>
             <span class="pill pill-pos">${esc(humanizeLabel(th))}</span>
           </div>
-          <div style="margin:12px 0;">
+          <div style="margin:10px 0 4px;">
             <div class="onb-preview-greet" style="font-size:17px;">${esc(nm ? `${greetingForHour()}, ${nm}` : greetingForHour())}</div>
             <div class="onb-preview-sub" style="margin-top:4px;">Aras AI adapts live briefings to your local time and portfolio.</div>
           </div>
           <div>
             <div class="onb-preview-val" style="font-size:28px;">${esc(fmtMoney(sampleNum, cur))}</div>
             <div class="onb-preview-sub">Sample portfolio in ${esc(cur)} · Strict 1x Halal Spot only</div>
+          </div>
+          <div class="onb-preview-spark">
+            <svg viewBox="0 0 320 62" class="onb-visual-svg" role="img" aria-label="Sample portfolio equity trajectory">
+              <defs>
+                <linearGradient id="onbSparkFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--ch-pos)" stop-opacity="0.24"/>
+                  <stop offset="100%" stop-color="var(--ch-pos)" stop-opacity="0.0"/>
+                </linearGradient>
+              </defs>
+              <path d="M 4 46 C 42 44, 62 34, 96 36 C 132 38, 154 22, 194 25 C 232 28, 264 12, 316 8 L 316 60 L 4 60 Z" fill="url(#onbSparkFill)"/>
+              <path d="M 4 46 C 42 44, 62 34, 96 36 C 132 38, 154 22, 194 25 C 232 28, 264 12, 316 8" fill="none" stroke="var(--ch-pos)" stroke-width="2.2" stroke-linecap="round"/>
+              <circle cx="316" cy="8" r="3.8" fill="var(--ch-pos)"/>
+            </svg>
+            <div class="onb-preview-pills">
+              <span class="pill pill-pos">1x Spot Only</span>
+              <span class="pill pill-neutral">4-Source Halal Gate</span>
+              <span class="pill pill-neutral">Private Aras AI</span>
+            </div>
           </div>`;
       };
       paintStep1Preview();
@@ -7521,6 +7599,19 @@ table.data-table {
                 <span class="onb-mode-title">Autonomous Aras AI</span>
                 <span class="pill pill-pos">Recommended</span>
               </div>
+              <div class="onb-mode-visual" aria-hidden="true">
+                <span class="onb-mode-icon" style="color:var(--ch-pos);">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
+                </span>
+                <div class="onb-bar-viz">
+                  <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--c-ink-3);"><span>Dynamic Spot Allocation</span><strong style="color:var(--ch-pos);">Adaptive</strong></div>
+                  <div class="onb-bar-seg">
+                    <span style="width:42%;background:var(--ch-pos);"></span>
+                    <span style="width:28%;background:var(--ch-info);"></span>
+                    <span style="width:30%;background:var(--border-strong);"></span>
+                  </div>
+                </div>
+              </div>
               <div class="onb-mode-desc">Full autonomous Halal Spot finance manager. Aras AI dynamically selects entries, active exits, position sizing, and cash reserve.</div>
               <ul class="onb-mode-list">
                 <li>Permanent 1x Spot-only &amp; 4-source Halal rules stay active</li>
@@ -7532,6 +7623,19 @@ table.data-table {
               <div class="onb-mode-top">
                 <span class="onb-mode-title">Manual Limits</span>
                 <span class="pill pill-neutral">User-Capped</span>
+              </div>
+              <div class="onb-mode-visual" aria-hidden="true">
+                <span class="onb-mode-icon" style="color:var(--ch-info);">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2" fill="var(--bg)"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2" fill="var(--bg)"/></svg>
+                </span>
+                <div class="onb-bar-viz">
+                  <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--c-ink-3);"><span>Fixed Slider Ceilings</span><strong style="color:var(--c-ink-2);">Locked</strong></div>
+                  <div class="onb-bar-seg">
+                    <span style="width:20%;background:var(--ch-info);"></span>
+                    <span style="width:20%;background:var(--ch-warn);"></span>
+                    <span style="width:60%;background:var(--border-strong);"></span>
+                  </div>
+                </div>
               </div>
               <div class="onb-mode-desc">Lock fixed percentage caps per coin, cash reserve floor, daily loss stop, and drawdown pause. Limits autonomous flexibility.</div>
               <ul class="onb-mode-list">
@@ -7636,8 +7740,30 @@ table.data-table {
       const adapters = Array.isArray(rel.adapters) && rel.adapters.length
         ? rel.adapters.map(a => `${a.interface} (${a.driver})`).join(', ')
         : 'Auto-detected at runtime';
+      const firstAdapter = Array.isArray(rel.adapters) && rel.adapters.length
+        ? `${rel.adapters[0].interface} (${rel.adapters[0].driver})`
+        : 'Auto-Detected NIC';
       body.innerHTML = `
         <div class="stack-col-sm">
+          <div class="onb-visual-banner">
+            <svg viewBox="0 0 640 104" class="onb-visual-svg" role="img" aria-label="Device Continuity and Network Recovery Diagram">
+              <line x1="128" y1="44" x2="274" y2="44" stroke="var(--border-strong)" stroke-width="1.6" stroke-dasharray="4 4"/>
+              <line x1="366" y1="44" x2="512" y2="44" stroke="var(--ch-pos)" stroke-width="2" stroke-linecap="round"/>
+              <rect x="28" y="18" width="100" height="52" rx="12" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.25"/>
+              <rect x="64" y="31" width="28" height="19" rx="3" fill="none" stroke="var(--c-ink)" stroke-width="1.6"/>
+              <line x1="58" y1="54" x2="98" y2="54" stroke="var(--c-ink)" stroke-width="1.6" stroke-linecap="round"/>
+              <text x="78" y="88" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">${esc(rel.os || 'Desktop OS')}</text>
+
+              <rect x="274" y="18" width="92" height="52" rx="12" fill="var(--bg-elev)" stroke="var(--ch-pos)" stroke-width="1.4"/>
+              <path d="M 308 46 a 14 14 0 0 1 24 0 M 313 51 a 8 8 0 0 1 14 0" fill="none" stroke="var(--ch-pos)" stroke-width="1.8" stroke-linecap="round"/>
+              <circle cx="320" cy="56" r="2.2" fill="var(--ch-pos)"/>
+              <text x="320" y="88" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">${esc(firstAdapter)}</text>
+
+              <rect x="512" y="18" width="100" height="52" rx="12" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.25"/>
+              <path d="M 552 44 l 6 6 l 14 -14" fill="none" stroke="var(--ch-pos)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <text x="562" y="88" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">Binance Online</text>
+            </svg>
+          </div>
           <div class="onb-detect-strip">
             <span><strong>Auto-Detected Environment:</strong> ${esc(rel.os || 'Desktop OS')} · ${esc(rel.network_manager || 'OS Network Stack')} · ${esc(adapters)}</span>
             <span class="pill pill-pos">${esc((rel.network_state || 'online').toUpperCase())}</span>
@@ -7667,6 +7793,24 @@ table.data-table {
       const picked = new Set(d.cycle_coins || []);
       body.innerHTML = `
         <div class="stack-col">
+          <div class="onb-visual-banner">
+            <svg viewBox="0 0 640 94" class="onb-visual-svg" role="img" aria-label="On-device encrypted key security flow">
+              <line x1="136" y1="40" x2="268" y2="40" stroke="var(--ch-pos)" stroke-width="1.8"/>
+              <line x1="372" y1="40" x2="504" y2="40" stroke="var(--ch-pos)" stroke-width="1.8"/>
+              <rect x="28" y="16" width="108" height="48" rx="12" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.25"/>
+              <path d="M 76 42 a 5 5 0 1 1 8.5 3.5 l 8 8 m -3.5 -3.5 l 3 -3" fill="none" stroke="var(--c-ink)" stroke-width="1.7" stroke-linecap="round"/>
+              <text x="82" y="80" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">Your Spot Key</text>
+
+              <rect x="268" y="16" width="104" height="48" rx="12" fill="var(--bg-elev)" stroke="var(--ch-pos)" stroke-width="1.4"/>
+              <rect x="311" y="36" width="18" height="14" rx="3" fill="none" stroke="var(--ch-pos)" stroke-width="1.7"/>
+              <path d="M 315 36 v -4 a 5 5 0 0 1 10 0 v 4" fill="none" stroke="var(--ch-pos)" stroke-width="1.7"/>
+              <text x="320" y="80" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">Encrypted Local</text>
+
+              <rect x="504" y="16" width="108" height="48" rx="12" fill="var(--bg-elev)" stroke="var(--border-strong)" stroke-width="1.25"/>
+              <path d="M 558 26 l 11 4 v 8 c 0 7 -4.5 11.5 -11 14 c -6.5 -2.5 -11 -7 -11 -14 v -8 z" fill="none" stroke="var(--ch-pos)" stroke-width="1.7"/>
+              <text x="558" y="80" text-anchor="middle" fill="var(--c-ink)" font-size="11.5" font-weight="600">Withdrawals OFF</text>
+            </svg>
+          </div>
           <div class="card card-compact stack-col-sm">
             <div class="row-between">
               <div>

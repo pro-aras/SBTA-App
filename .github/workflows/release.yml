@@ -43,10 +43,6 @@ jobs:
         run: |
           cargo test
           cargo build --release
-      - name: Convert PNG logo to ICO for Windows Setup Wizard
-        shell: pwsh
-        run: |
-          python -c "from PIL import Image; img = Image.open('assets/sbta-logo.png'); img.save('assets/sbta-logo.ico', sizes=[(256,256),(128,128),(64,64),(48,48),(32,32),(16,16)])"
       - name: Compile double-click Windows Setup Wizard (.exe)
         shell: pwsh
         run: |
