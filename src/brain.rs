@@ -11,10 +11,11 @@ use crate::algo_evo::{
     detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, ALGO_FAMILIES, HORIZONS,
 };
 use crate::binance::{fetch_live_tickers, fetch_spot_klines_scaled, verify_binance_account};
+use crate::cmm::CmmEngine;
 use crate::fact_math_guard::audit_reply_grounding;
 use crate::harness::{
     AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessStatus, NewsClassificationJson,
-    QwenHarness, TradePlanJson,
+    PositionDecisionJson, QwenHarness, TradePlanJson,
 };
 use crate::testnet_lab::TestnetLab;
 use crate::ledger::{
@@ -24,7 +25,7 @@ use crate::live_feeds::{
     default_fx_rates, fetch_live_fx_rates, fetch_live_news_feeds, FxRatesSnapshot,
 };
 use crate::vault::VaultManager;
-use chrono::Utc;
+use chrono::{Local, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -102,11 +103,28 @@ struct CachedFx {
     fetched_at: Instant,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArasBriefing {
+    pub ok: bool,
+    pub greeting: String,
+    pub summary: String,
+    pub generated_by_ai: bool,
+    pub autonomy_mode: String,
+    pub generated_at_iso: String,
+}
+
+struct CachedBriefing {
+    briefing: ArasBriefing,
+    cache_key: String,
+    fetched_at: Instant,
+}
+
 pub struct BrainEngine {
     harness: QwenHarness,
     http: reqwest::Client,
     cached_news: Mutex<Option<CachedNews>>,
     cached_fx: Mutex<Option<CachedFx>>,
+    cached_briefing: Mutex<Option<CachedBriefing>>,
 }
 
 impl BrainEngine {
@@ -121,6 +139,13 @@ impl BrainEngine {
             http,
             cached_news: Mutex::new(None),
             cached_fx: Mutex::new(None),
+            cached_briefing: Mutex::new(None),
+        }
+    }
+
+    pub fn invalidate_briefing_cache(&self) {
+        if let Ok(mut g) = self.cached_briefing.lock() {
+            *g = None;
         }
     }
 
@@ -145,12 +170,220 @@ impl BrainEngine {
         prompt: &str,
         max_cap_bps: i64,
     ) -> Result<TradePlanJson, String> {
-        let sys = "You are Aras AI, SBTA's autonomous 1x Halal Spot planner. Decide BUY_SPOT or WAIT_CASH net of 20 bps fees using quant signals, news intensity, and past trade lessons. Zero leverage, zero shorting, zero riba. Output strict schema JSON.";
+        let sys = "You are Aras AI, SBTA's autonomous 1x Halal Spot portfolio manager. Decide BUY_SPOT or WAIT_CASH net of 20 bps fees using market signals, dynamic cash reserve target, news intensity, CMM regime state (if present), and signed-valence past lessons. Zero leverage, zero shorting, zero riba. Output strict schema JSON.";
         let (plan, _) = self
             .harness
             .propose_trade_plan_json(sys, prompt, max_cap_bps)
             .await?;
         Ok(plan)
+    }
+
+    pub async fn propose_position_decision_with_4b(
+        &self,
+        prompt: &str,
+    ) -> Result<PositionDecisionJson, String> {
+        let sys = "You are Aras AI, SBTA's autonomous 1x Halal Spot portfolio manager reviewing an open Spot position. Decide HOLD, TRIM, EXIT_SPOT, or TRAIL_TIGHT net of 20 bps fees based on live P&L, trend/momentum, news risk, and signed-valence memory. Output strict schema JSON.";
+        let (dec, _) = self
+            .harness
+            .propose_position_decision_json(sys, prompt)
+            .await?;
+        Ok(dec)
+    }
+
+    /// Generates a live, time- and portfolio-aware greeting + proactive status briefing via Aras AI
+    /// (cached up to 20 minutes per hour/profile key so Overview loads instantaneously).
+    pub async fn generate_live_briefing(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        force: bool,
+    ) -> ArasBriefing {
+        let now_local = Local::now();
+        let now_iso = Utc::now().to_rfc3339();
+        let profile = ledger.get_profile().unwrap_or_default();
+        let stmt = ledger.compute_statement().ok();
+        let lab = TestnetLab::open(vault.vault_dir())
+            .ok()
+            .and_then(|l| l.status(vault).ok());
+
+        let lab_cycles = lab.as_ref().map(|s| s.cycles_completed).unwrap_or(0);
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            now_local.format("%Y-%m-%d-%H"),
+            profile.user_name,
+            profile.autonomy_mode,
+            profile.bot_paused,
+            profile.display_currency,
+            lab_cycles
+        );
+        if !force {
+            if let Ok(g) = self.cached_briefing.lock() {
+                if let Some(c) = g.as_ref() {
+                    if c.cache_key == cache_key && c.fetched_at.elapsed() < Duration::from_secs(1200) {
+                        return c.briefing.clone();
+                    }
+                }
+            }
+        }
+
+        let day_part = match now_local.hour() {
+            5..=11 => "morning",
+            12..=17 => "afternoon",
+            18..=22 => "evening",
+            _ => "late night",
+        };
+        let weekday = now_local.format("%A").to_string();
+        let date_str = now_local.format("%b %d, %Y %H:%M").to_string();
+        let name_part = if profile.user_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!(", {}", profile.user_name.trim())
+        };
+
+        let lab_line = lab
+            .as_ref()
+            .map(|s| {
+                format!(
+                    "Practice Lab: {} cycles, Gen {}, Evolving {:+.2}% ({} open positions right now, {} total closed/filled trades) vs Frozen {:+.2}% and BTC {:+.2}%.",
+                    s.cycles_completed,
+                    s.evolution_generation,
+                    s.evolving.return_pct,
+                    s.evolving.open_positions,
+                    s.evolving.total_trades,
+                    s.frozen_twin.return_pct,
+                    s.btc_buy_hold_return_pct
+                )
+            })
+            .unwrap_or_else(|| "Practice Lab standing by.".to_string());
+        let hawl_line = stmt
+            .as_ref()
+            .map(|st| {
+                format!(
+                    "Hawl day {}/354 ({} days left).",
+                    st.zakat.hawl_day,
+                    354u32.saturating_sub(st.zakat.hawl_day)
+                )
+            })
+            .unwrap_or_default();
+
+        let fallback_greeting = match now_local.hour() {
+            5..=11 => format!("Good morning{name_part}"),
+            12..=17 => format!("Good afternoon{name_part}"),
+            18..=22 => format!("Good evening{name_part}"),
+            _ => format!("Quiet night{name_part}"),
+        };
+        let fallback_summary = if let Some(ref s) = lab {
+            format!(
+                "{} mode ({}) · Lab Gen {} at {:+.2}% across {} cycles · {}",
+                if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous Aras AI" },
+                if profile.bot_paused { "Paused" } else { "Active" },
+                s.evolution_generation,
+                s.evolving.return_pct,
+                s.cycles_completed,
+                hawl_line
+            )
+        } else {
+            format!(
+                "{} · {} · {}",
+                weekday,
+                if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous Aras AI" },
+                hawl_line
+            )
+        };
+
+        let mut briefing = ArasBriefing {
+            ok: true,
+            greeting: fallback_greeting,
+            summary: fallback_summary,
+            generated_by_ai: false,
+            autonomy_mode: profile.autonomy_mode.clone(),
+            generated_at_iso: now_iso.clone(),
+        };
+
+        if self.harness_connected().await {
+            let sys = "You are Aras AI, the living on-device finance companion inside SBTA. Output EXACTLY two short lines with zero em-dashes and zero quotes:\nLINE1: A natural, warm, time-and-weekday-aware greeting (3 to 7 words max, include user's name if provided).\nLINE2: One crisp sentence (max 22 words) updating the user on what you are monitoring or how the Practice Lab / portfolio stands using ONLY verified facts.";
+            let user_prompt = format!(
+                "Local time: {weekday}, {date_str} ({day_part}) | User: {} | Mode: {} ({}) | Autonomy: {} | {lab_line} {hawl_line}",
+                if profile.user_name.is_empty() { "Investor" } else { &profile.user_name },
+                profile.execution_mode,
+                if profile.bot_paused { "Paused" } else { "Active" },
+                profile.autonomy_mode
+            );
+            if let Ok(comp) = self
+                .harness
+                .chat_complete(sys, &user_prompt, 85, false)
+                .await
+            {
+                let lines: Vec<String> = comp
+                    .text
+                    .lines()
+                    .map(|l| {
+                        l.trim()
+                            .trim_start_matches("LINE1:")
+                            .trim_start_matches("LINE2:")
+                            .trim_start_matches('-')
+                            .trim()
+                            .replace('—', ", ")
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if let Some(g) = lines.first() {
+                    if g.len() >= 4 && g.len() <= 72 {
+                        briefing.greeting = g.clone();
+                        briefing.generated_by_ai = true;
+                    }
+                }
+                if let Some(s) = lines.get(1) {
+                    if s.len() >= 12 && s.len() <= 200 {
+                        briefing.summary = s.clone();
+                        briefing.generated_by_ai = true;
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut g) = self.cached_briefing.lock() {
+            *g = Some(CachedBriefing {
+                briefing: briefing.clone(),
+                cache_key,
+                fetched_at: Instant::now(),
+            });
+        }
+        briefing
+    }
+
+    /// Generates a proactive Aras AI reaction when the user manually edits Account settings or controls.
+    pub async fn react_to_user_event(
+        &self,
+        event_summary: &str,
+        ledger: &LedgerDb,
+    ) -> Option<String> {
+        let profile = ledger.get_profile().ok()?;
+        let fallback = format!(
+            "Noted your update ({event_summary}). I have synced your {} workspace preferences while keeping 1x Halal Spot protection active.",
+            if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous" }
+        );
+        if !self.harness_connected().await {
+            return Some(fallback);
+        }
+        let sys = "You are Aras AI inside SBTA. The user just changed a setting manually in the app. In 1 to 2 crisp, helpful sentences (zero em-dashes, no canned self-intro), acknowledge exactly what they changed, explain the practical impact on autonomous vs manual Halal Spot management, and offer one concise suggestion if relevant.";
+        let user_prompt = format!(
+            "User manual change: {event_summary}\nCurrent state: autonomy_mode={}, execution_mode={}, paused={}, max_coin={}%, reserve={}%, daily_stop={}%, max_dd={}%, currency={}",
+            profile.autonomy_mode,
+            profile.execution_mode,
+            profile.bot_paused,
+            profile.max_coin_alloc_pct,
+            profile.reserve_cash_pct,
+            profile.daily_loss_stop_pct,
+            profile.max_drawdown_pct,
+            profile.display_currency
+        );
+        match self.harness.chat_complete(sys, &user_prompt, 110, false).await {
+            Ok(comp) if !comp.text.trim().is_empty() => {
+                Some(comp.text.trim().replace('—', ", "))
+            }
+            _ => Some(fallback),
+        }
     }
 
     pub async fn run_harness_benchmark(&self) -> Result<HarnessBenchmark, String> {
@@ -365,6 +598,19 @@ impl BrainEngine {
             format!("{:.2} {}", val, profile.display_currency)
         };
 
+        let now_local = Local::now();
+        let clock_context = format!(
+            "Local Clock: {} ({}) | Autonomy: {} | CMM Side-Brain: {}",
+            now_local.format("%A, %Y-%m-%d %H:%M"),
+            now_local.format("%Z"),
+            profile.autonomy_mode,
+            if CmmEngine::resolve_weights_path().is_some() {
+                "trained_active"
+            } else {
+                "standby"
+            }
+        );
+
         let portfolio_context = if let Some(st) = &stmt {
             let mut sorted_pos = positions.clone();
             sorted_pos.sort_by(|a, b| b.value_subfils.cmp(&a.value_subfils));
@@ -385,9 +631,10 @@ impl BrainEngine {
                 pos_list.push(format!("(+{} more)", total_pos_count - 8));
             }
             format!(
-                "User: {user_label} | Currency: {} | Mode: {} ({})\n\
+                "{clock_context}\n\
+                 User: {user_label} | Currency: {} | Mode: {} ({})\n\
                  Equity: {} | Cash: {} | Spot P&L: {} | Card Outflows (isolated): {}\n\
-                 Limits: MaxCoin {}%, DailyStop {}%, MaxDD {}%, Reserve {}%\n\
+                 Manual Guardrail Caps: MaxCoin {}%, DailyStop {}%, MaxDD {}%, Reserve {}%\n\
                  Positions: {}\n\
                  Zakat: {}, Hawl {}/354, Due {}, Purification {}",
                 profile.display_currency,
@@ -416,7 +663,7 @@ impl BrainEngine {
                 fmt_disp(st.zakat.purification_owed_subfils),
             )
         } else {
-            format!("User: {user_label} | Currency: {}", profile.display_currency)
+            format!("{clock_context}\nUser: {user_label} | Currency: {}", profile.display_currency)
         };
 
         // Keep `shariah_context` static across turns so llama-server's KV cache is NEVER invalidated
@@ -1182,6 +1429,9 @@ fn try_apply_declarative_harness_request(msg: &str, ledger: &LedgerDb) -> Option
                     display_currency: Some(c.to_string()),
                     theme_mode: None,
                     execution_mode: None,
+                    autonomy_mode: None,
+                    keep_awake_enabled: None,
+                    auto_net_refresh_enabled: None,
                     bot_paused: None,
                     max_coin_alloc_pct: None,
                     daily_loss_stop_pct: None,

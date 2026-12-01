@@ -15,6 +15,7 @@ use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, place_testnet_spot_order, CandlePoint,
 };
 use crate::brain::BrainEngine;
+use crate::cmm::{CmmEngine, CmmStepSignal};
 use crate::fact_math_guard::{
     aggregate_news_for_symbol, compute_risk_capped_spot_size, compute_skill_alpha_bps,
     compute_spot_ev, NewsSignal, SPOT_ROUNDTRIP_FEE_BPS,
@@ -142,6 +143,10 @@ pub struct TestnetLabStatus {
     pub testnet_key_connected: bool,
     pub execution_backend: String,
     pub model_loaded: String,
+    #[serde(default = "default_lab_autonomy")]
+    pub autonomy_mode: String,
+    #[serde(default)]
+    pub cmm_trained: bool,
     pub cycles_completed: i64,
     pub evolution_generation: i64,
     pub real_testnet_orders: i64,
@@ -268,8 +273,10 @@ impl TestnetLab {
             ("evolution_generation", "1".to_string()),
             ("real_testnet_orders", "0".to_string()),
             ("last_cycle_iso", String::new()),
-            ("last_model_loaded", "Aras-AI-4B-Q4_K_M".to_string()),
+            ("last_model_loaded", "Qwen3-4B-Q4_K_M".to_string()),
             ("last_execution_backend", "simulated_live_quotes".to_string()),
+            ("last_autonomy_mode", "autonomous".to_string()),
+            ("last_cmm_trained", "false".to_string()),
         ];
         for (k, v) in defaults {
             let _ = c.execute(
@@ -373,22 +380,45 @@ impl TestnetLab {
     ) -> Result<TestnetLabStatus, String> {
         let now_iso = Utc::now().to_rfc3339();
         let testnet_keys = Self::resolve_testnet_keys(vault);
+        let profile = ledger.get_profile().unwrap_or_default();
+        let is_autonomous = profile.autonomy_mode != "manual";
+        let mut cmm = CmmEngine::load_default();
+        let cmm_trained = cmm.is_trained();
 
-        // 1. Live Shariah GREEN / RED universe (strictly never trades RED/AMBER)
+        // 1. Live Shariah GREEN / RED universe (Layer 1 immutable physics: strictly never trades RED/AMBER)
         let audit = ledger.get_shariah_audit().ok();
         let mut red_set: HashSet<String> = HashSet::new();
         let mut green_coins: Vec<String> = Vec::new();
+        let manual_cycle_set: HashSet<String> = profile
+            .cycle_coins
+            .iter()
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
         if let Some(a) = &audit {
             for t in &a.tokens {
+                let sym_u = t.symbol.to_ascii_uppercase();
                 if t.consensus == "RED" {
-                    red_set.insert(t.symbol.to_ascii_uppercase());
-                } else if t.consensus == "GREEN" && DEFAULT_COINS.contains(&t.symbol.as_str()) {
-                    green_coins.push(t.symbol.clone());
+                    red_set.insert(sym_u);
+                } else if t.consensus == "GREEN" && sym_u.ends_with("USDT") {
+                    if is_autonomous {
+                        // In Autonomous mode, scan ALL verified Halal GREEN liquid symbols (up to 14)
+                        if green_coins.len() < 14 {
+                            green_coins.push(sym_u);
+                        }
+                    } else if manual_cycle_set.is_empty()
+                        || manual_cycle_set.contains(&sym_u)
+                        || DEFAULT_COINS.contains(&sym_u.as_str())
+                    {
+                        green_coins.push(sym_u);
+                    }
                 }
             }
         }
-        if green_coins.is_empty() {
-            green_coins = DEFAULT_COINS.iter().map(|s| (*s).to_string()).collect();
+        for sym in DEFAULT_COINS {
+            let s = sym.to_string();
+            if !red_set.contains(&s) && !green_coins.contains(&s) {
+                green_coins.push(s);
+            }
         }
         let sym_refs: Vec<&str> = green_coins.iter().map(String::as_str).collect();
 
@@ -462,23 +492,41 @@ impl TestnetLab {
 
         let price_lookup: HashMap<String, f64> =
             quants.iter().map(|(q, _)| (q.symbol.clone(), q.price)).collect();
+        let snap_lookup: HashMap<String, QuantSnapshot> =
+            quants.iter().map(|(q, _)| (q.symbol.clone(), q.clone())).collect();
         let news_lookup: HashMap<String, NewsSignal> =
             quants.iter().map(|(q, n)| (q.symbol.clone(), n.clone())).collect();
 
-        self.manage_open_positions(
-            &price_lookup,
-            &news_lookup,
-            btc_px,
-            testnet_keys.as_ref(),
-            &now_iso,
-        )
-        .await?;
+        // Compute trained CMM signals per symbol when verified Colab weights exist (never random!)
+        let mut cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
+        if cmm_trained {
+            for (snap, news_sig) in &quants {
+                let obs = [
+                    (snap.mom_1h_bps as f32 / 100.0).clamp(-8.0, 8.0),
+                    (snap.trend_4h_bps as f32 / 100.0).clamp(-10.0, 10.0),
+                    (snap.rel_btc_bps as f32 / 100.0).clamp(-10.0, 10.0),
+                    (snap.atr_14_bps as f32 / 100.0).clamp(0.0, 10.0),
+                    ((snap.rsi_14 as f32) - 50.0) / 25.0,
+                    (snap.change_24h_pct as f32 / 5.0).clamp(-8.0, 8.0),
+                    (snap.net_edge_bps as f32 / 100.0).clamp(-6.0, 6.0),
+                    (news_sig.intensity as f32 / 5.0) - 1.0,
+                    if news_sig.direction == "bullish" { 1.0 } else if news_sig.direction == "bearish" { -1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
+                if let Some(sig) = cmm.step_symbol(&snap.symbol, &obs) {
+                    cmm_lookup.insert(snap.symbol.clone(), sig);
+                }
+            }
+        }
 
-        // 5. Evaluate fresh Spot entries (strict Shariah + Risk Veto + 4B multi-move planning)
         let harness_st = brain.harness_status().await;
         {
             let c = self.conn()?;
             self.set_meta(&c, "last_model_loaded", &harness_st.model);
+            self.set_meta(&c, "last_autonomy_mode", &profile.autonomy_mode);
+            self.set_meta(&c, "last_cmm_trained", if cmm_trained { "true" } else { "false" });
             self.set_meta(
                 &c,
                 "last_execution_backend",
@@ -490,6 +538,19 @@ impl TestnetLab {
             );
         }
 
+        self.manage_open_positions(
+            &price_lookup,
+            &snap_lookup,
+            &news_lookup,
+            btc_px,
+            testnet_keys.as_ref(),
+            brain,
+            is_autonomous && harness_st.connected,
+            &now_iso,
+        )
+        .await?;
+
+        // 5. Evaluate fresh Spot entries (Layer 1 immutable Shariah Veto + Layer 2 Autonomous vs Manual)
         let strategies = self.list_strategies()?;
         let strat_map: HashMap<String, ComposableStrategy> = strategies
             .iter()
@@ -499,8 +560,16 @@ impl TestnetLab {
         // Sort candidates by highest positive fee-adjusted net edge first
         quants.sort_by(|a, b| b.0.net_edge_bps.cmp(&a.0.net_edge_bps));
 
+        // Pre-compute evolving portfolio snapshot so Autonomous Aras AI knows its exact cash & exposure
+        let (evo_cash_now, evo_eq_now, evo_open_cnt) = {
+            let c = self.conn()?;
+            let sum = self.build_track_summary(&c, "evolving")?;
+            (sum.cash_usd, sum.equity_usd.max(1.0), sum.open_positions)
+        };
+        let mut llm_evals_this_cycle = 0usize;
+
         for (snap, news_sig) in &quants {
-            // Hard deterministic Shariah Veto first!
+            // Layer 1: Hard deterministic Shariah Veto first! (Never bypassed in any mode)
             let veto = evaluate_pre_trade_veto(
                 &PreTradeVetoRequest {
                     symbol: snap.symbol.clone(),
@@ -516,9 +585,9 @@ impl TestnetLab {
                 continue;
             }
 
-            // Track 1: Frozen Baseline Twin (static Gen-1 rules, zero news/memory/evolution)
+            // Track 1: Frozen Baseline Twin (static Gen-1 rules, zero news/memory/evolution — strict null control)
             let gen1 = default_strategy_for(&snap.symbol, 0, &now_iso);
-            if strategy_signal_fires(snap, &gen1, None) {
+            if DEFAULT_COINS.contains(&snap.symbol.as_str()) && strategy_signal_fires(snap, &gen1, None) {
                 self.try_open_position(
                     "frozen",
                     snap,
@@ -527,6 +596,10 @@ impl TestnetLab {
                     gen1.alloc_bps,
                     gen1.stop_loss_bps,
                     gen1.take_profit_bps,
+                    RESERVE_FLOOR_PCT,
+                    MAX_COIN_ALLOC_PCT,
+                    MAX_DRAWDOWN_PAUSE_PCT,
+                    false,
                     "Scale out 50% at halfway target; trail stop to +25 bps.",
                     "Exit cleanly at hard stop-loss.",
                     "Static Gen-1 baseline rule (null control).",
@@ -537,7 +610,7 @@ impl TestnetLab {
                 .await?;
             }
 
-            // Track 2: Aras AI Self-Evolving Autonomous Trader
+            // Track 2: Aras AI Self-Evolving Finance Manager
             if news_sig.shariah_alert || news_sig.action_bias == "block_coin_shariah" {
                 continue;
             }
@@ -546,38 +619,62 @@ impl TestnetLab {
                 .cloned()
                 .unwrap_or_else(|| gen1.clone());
 
-            if !strategy_signal_fires(snap, &active_strat, Some(news_sig)) {
-                continue;
+            // In Manual Override mode (or when AI is offline), gate through strategy rules.
+            // In Autonomous mode with live 4B AI, let Aras AI inspect top Halal opportunities directly!
+            if !is_autonomous || !harness_st.connected {
+                if !strategy_signal_fires(snap, &active_strat, Some(news_sig)) {
+                    continue;
+                }
+            } else {
+                // Evaluate top 4 non-overbought Halal candidates per cycle directly with Aras AI
+                if llm_evals_this_cycle >= 4 || snap.rsi_14 > 78.0 {
+                    continue;
+                }
             }
 
-            // Retrieve top-3 episodic causal post-mortem lessons for this coin/regime
-            let lessons = self.relevant_lessons(&snap.symbol, &news_sig.news_type, 3)?;
-            let lesson_ctx = if lessons.is_empty() {
-                "No prior closed trades on this coin yet.".to_string()
-            } else {
-                lessons
-                    .iter()
-                    .map(|l| {
-                        format!(
-                            "[{} {} alpha={:+}bps: {}]",
-                            l.symbol, l.verdict, l.skill_alpha_bps, l.lesson
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
+            // Retrieve VALET signed-valence dual-polarity lessons (both +v wins AND -v hazards!)
+            let (pos_lessons, neg_lessons) =
+                self.relevant_valet_lessons(&snap.symbol, &news_sig.news_type, 2, 2)?;
+            let lesson_ctx = format_valet_lessons_context(&pos_lessons, &neg_lessons);
+            let cmm_ctx = match cmm_lookup.get(&snap.symbol) {
+                Some(cs) => format!(
+                    " | CMM_Memory(bull={:.2}, vol={:.2}, risk_off={:.2}, conv={:+.2}, sink={:.2})",
+                    cs.bull_edge_prob, cs.vol_regime, cs.risk_off_score, cs.conviction, cs.sink_attention_share
+                ),
+                None => String::new(),
             };
 
-            // Ask Aras AI 4B for structured multi-move plan (fallback to evolved Rust rule if offline)
-            let (should_buy, alloc_bps, sl_bps, tp_bps, up_plan, down_plan, rationale) =
+            let max_cap_pct = if is_autonomous {
+                40.0 // Autonomous conviction ceiling (Layer 1 sanity cap; user can override in Manual mode)
+            } else {
+                profile.max_coin_alloc_pct.clamp(2.0, 50.0)
+            };
+            let dd_cap_pct = if is_autonomous {
+                18.0 // Autonomous portfolio circuit-breaker floor
+            } else {
+                profile.max_drawdown_pct.clamp(2.0, 35.0)
+            };
+
+            let (should_buy, alloc_bps, reserve_floor_pct, sl_bps, tp_bps, up_plan, down_plan, rationale) =
                 if harness_st.connected {
+                    llm_evals_this_cycle += 1;
+                    let cash_pct_now = (evo_cash_now / evo_eq_now) * 100.0;
                     let prompt = format!(
-                        "[LIVE_CONTEXT: symbol={}, price={:.4}, shariah=COMPLIANT, quant_net_edge_bps={}, \
-                         trend_4h_bps={}, mom_1h_bps={}, rsi_14={:.1}, atr_14_bps={}, rel_btc_bps={}, \
-                         spot_fee_bps=20, news_type={}, news_direction={}, news_intensity={}/10, max_cap_bps=1500]\n\
-                         Past experience lessons: {}\n\
-                         Decide BUY_SPOT or WAIT_CASH with 1x Spot-only stop_loss_bps, take_profit_bps, alloc_bps, and next moves.",
+                        "[LIVE_CONTEXT: mode={}, symbol={}, price={:.4}, shariah=COMPLIANT, \
+                         portfolio_equity=${:.2}, free_cash=${:.2} ({:.1}%), open_positions={}, \
+                         quant_net_edge_bps={}, trend_4h_bps={}, mom_1h_bps={}, rsi_14={:.1}, \
+                         atr_14_bps={}, rel_btc_bps={}, spot_fee_bps=20, news_type={}, \
+                         news_direction={}, news_intensity={}/10, max_coin_cap_bps={}{}]\n\
+                         VALET Memory (High-Salience Wins & Hazards): {}\n\
+                         Decide BUY_SPOT or WAIT_CASH, dynamic target_reserve_bps (how much cash to keep in account), \
+                         alloc_bps (how much to invest), stop_loss_bps, take_profit_bps, and next moves.",
+                        if is_autonomous { "AUTONOMOUS_MANAGER" } else { "MANUAL_OVERRIDE" },
                         snap.symbol,
                         snap.price,
+                        evo_eq_now,
+                        evo_cash_now,
+                        cash_pct_now,
+                        evo_open_cnt,
                         snap.net_edge_bps,
                         snap.trend_4h_bps,
                         snap.mom_1h_bps,
@@ -587,30 +684,43 @@ impl TestnetLab {
                         news_sig.news_type,
                         news_sig.direction,
                         news_sig.intensity,
+                        (max_cap_pct * 100.0) as i64,
+                        cmm_ctx,
                         lesson_ctx
                     );
                     match brain
-                        .propose_trade_plan_with_4b(&prompt, (MAX_COIN_ALLOC_PCT * 100.0) as i64)
+                        .propose_trade_plan_with_4b(&prompt, (max_cap_pct * 100.0) as i64)
                         .await
                     {
                         Ok(plan) => {
                             let buy = plan.action == "BUY_SPOT" && plan.alloc_bps >= 300;
-                            let sl = plan.stop_loss_bps.clamp(110, 450);
-                            let tp = plan.take_profit_bps.max(sl + 120).clamp(240, 1500);
-                            let alloc = plan.alloc_bps.clamp(300, (MAX_COIN_ALLOC_PCT * 100.0) as i64);
+                            let sl = plan.stop_loss_bps.clamp(100, 700);
+                            let tp = plan.take_profit_bps.max(sl + 120).clamp(240, 2200);
+                            let alloc = plan.alloc_bps.clamp(300, (max_cap_pct * 100.0) as i64);
+                            let res_pct = if is_autonomous {
+                                (plan.target_reserve_bps as f64 / 100.0).clamp(5.0, 90.0)
+                            } else {
+                                profile.reserve_cash_pct.clamp(0.0, 80.0)
+                            };
                             (
                                 buy,
                                 alloc,
+                                res_pct,
                                 sl,
                                 tp,
                                 plan.next_move_if_up,
                                 plan.next_move_if_down,
-                                format!("[Aras 4B] {}", plan.rationale),
+                                format!(
+                                    "[Aras {}] {}",
+                                    if is_autonomous { "Autonomous" } else { "Manual-Capped" },
+                                    plan.rationale
+                                ),
                             )
                         }
                         Err(_) => (
-                            true,
+                            strategy_signal_fires(snap, &active_strat, Some(news_sig)),
                             active_strat.alloc_bps,
+                            profile.reserve_cash_pct.clamp(0.0, 80.0),
                             active_strat.stop_loss_bps,
                             active_strat.take_profit_bps,
                             "Scale out 50% at halfway target and trail stop to breakeven (+25 bps)."
@@ -618,7 +728,7 @@ impl TestnetLab {
                             "Exit cleanly at hard Spot stop-loss and log causal post-mortem."
                                 .to_string(),
                             format!(
-                                "[Evolved Gen-{}] {} edge={:+}bps news={}({}/10)",
+                                "[Fallback Gen-{}] {} edge={:+}bps news={}({}/10)",
                                 active_strat.generation,
                                 active_strat.family,
                                 snap.net_edge_bps,
@@ -631,6 +741,7 @@ impl TestnetLab {
                     (
                         true,
                         active_strat.alloc_bps,
+                        profile.reserve_cash_pct.clamp(0.0, 80.0),
                         active_strat.stop_loss_bps,
                         active_strat.take_profit_bps,
                         "Scale out 50% at halfway target and trail stop to breakeven (+25 bps)."
@@ -638,7 +749,7 @@ impl TestnetLab {
                         "Exit cleanly at hard Spot stop-loss and log causal post-mortem."
                             .to_string(),
                         format!(
-                            "[Evolved Gen-{}] {} edge={:+}bps news={}({}/10)",
+                            "[Offline Gen-{}] {} edge={:+}bps news={}({}/10)",
                             active_strat.generation,
                             active_strat.family,
                             snap.net_edge_bps,
@@ -657,6 +768,10 @@ impl TestnetLab {
                     alloc_bps,
                     sl_bps,
                     tp_bps,
+                    reserve_floor_pct,
+                    max_cap_pct,
+                    dd_cap_pct,
+                    is_autonomous,
                     &up_plan,
                     &down_plan,
                     &rationale,
@@ -682,12 +797,16 @@ impl TestnetLab {
         Ok(status)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn manage_open_positions(
         &self,
         prices: &HashMap<String, f64>,
+        snaps: &HashMap<String, QuantSnapshot>,
         news_map: &HashMap<String, NewsSignal>,
         btc_px: f64,
         testnet_keys: Option<&(String, String)>,
+        brain: &BrainEngine,
+        autonomous_ai_active: bool,
         now_iso: &str,
     ) -> Result<(), String> {
         let positions = self.list_positions(None)?;
@@ -721,9 +840,91 @@ impl TestnetLab {
                     .map(|n| n.shariah_alert || (n.direction == "bearish" && n.intensity >= 9))
                     .unwrap_or(false);
 
-            // Step A: Halfway scale-out (50% profit lock + trail stop to breakeven +25 bps)
-            if !pos.scaled_half && gross_bps >= (pos.take_profit_bps * 55) / 100 && pos.qty > 0.0 {
-                let sell_qty = pos.qty * 0.5;
+            // Autonomous Aras AI active exit / trim / trail review for open `evolving` positions
+            let mut ai_force_exit_reason: Option<String> = None;
+            let mut ai_trim_pct: Option<(i64, String)> = None;
+            if pos.track == "evolving" && autonomous_ai_active && !news_exit {
+                let snap_line = snaps
+                    .get(&pos.symbol)
+                    .map(|s| {
+                        format!(
+                            "trend_4h={}bps, mom_1h={}bps, rsi={:.1}, rel_btc={}bps",
+                            s.trend_4h_bps, s.mom_1h_bps, s.rsi_14, s.rel_btc_bps
+                        )
+                    })
+                    .unwrap_or_else(|| "quant=unavailable".to_string());
+                let news_line = news_map
+                    .get(&pos.symbol)
+                    .map(|n| format!("{}({}/10 {})", n.news_type, n.intensity, n.direction))
+                    .unwrap_or_else(|| "calm".to_string());
+                let (pos_l, neg_l) = self
+                    .relevant_valet_lessons(&pos.symbol, &pos.news_regime, 1, 1)
+                    .unwrap_or_default();
+                let mem_line = format_valet_lessons_context(&pos_l, &neg_l);
+                let prompt = format!(
+                    "[OPEN_SPOT_POSITION: symbol={}, entry={:.4}, current={:.4}, gross_bps={:+}, \
+                     net_bps={:+}, btc_beta_bps={:+}, stop_loss_bps={}, take_profit_bps={}, \
+                     scaled_half={}, {}, news={}]\n\
+                     VALET Memory: {}\n\
+                     Decide HOLD, TRIM (with trim_pct 20..75), EXIT_SPOT, or TRAIL_TIGHT (new_stop_loss_bps).",
+                    pos.symbol,
+                    pos.entry_px,
+                    cur_px,
+                    gross_bps,
+                    net_bps,
+                    btc_beta_bps,
+                    pos.stop_loss_bps,
+                    pos.take_profit_bps,
+                    pos.scaled_half,
+                    snap_line,
+                    news_line,
+                    mem_line
+                );
+                if let Ok(dec) = brain.propose_position_decision_with_4b(&prompt).await {
+                    match dec.action.as_str() {
+                        "EXIT_SPOT" => {
+                            ai_force_exit_reason =
+                                Some(format!("[Aras Autonomous Exit] {}", dec.rationale));
+                        }
+                        "TRIM" if !pos.scaled_half && dec.trim_pct >= 20 && dec.trim_pct <= 75 => {
+                            ai_trim_pct = Some((
+                                dec.trim_pct,
+                                format!("[Aras Autonomous Trim {}%] {}", dec.trim_pct, dec.rationale),
+                            ));
+                        }
+                        "TRAIL_TIGHT" => {
+                            let new_sl = dec.new_stop_loss_bps.clamp(-400, pos.stop_loss_bps);
+                            if let Ok(c) = self.conn() {
+                                let _ = c.execute(
+                                    "UPDATE lab_positions SET stop_loss_bps = ?1 WHERE track = ?2 AND symbol = ?3",
+                                    params![new_sl, pos.track, pos.symbol],
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Step A: Autonomous Trim OR mechanical halfway scale-out (frozen twin / offline fallback)
+            let trigger_trim = if let Some((pct, ref rsn)) = ai_trim_pct {
+                Some(((pct as f64 / 100.0).clamp(0.2, 0.75), rsn.clone()))
+            } else if (!autonomous_ai_active || pos.track != "evolving")
+                && !pos.scaled_half
+                && gross_bps >= (pos.take_profit_bps * 55) / 100
+                && pos.qty > 0.0
+            {
+                Some((
+                    0.5,
+                    "Scaled out 50% at halfway target and moved stop to breakeven (+25 bps)."
+                        .to_string(),
+                ))
+            } else {
+                None
+            };
+
+            if let Some((trim_frac, trim_reason)) = trigger_trim {
+                let sell_qty = pos.qty * trim_frac;
                 let proceeds = sell_qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
                 let (exec_mode, order_id) = if pos.track == "evolving" {
                     self.submit_testnet_if_ready(
@@ -750,7 +951,7 @@ impl TestnetLab {
                 let _ = c.execute(
                     "UPDATE lab_positions SET qty = ?1, cost_usd = ?2, scaled_half = 1, stop_loss_bps = -25
                      WHERE track = ?3 AND symbol = ?4",
-                    params![pos.qty - sell_qty, pos.cost_usd * 0.5, pos.track, pos.symbol],
+                    params![pos.qty - sell_qty, pos.cost_usd * (1.0 - trim_frac), pos.track, pos.symbol],
                 );
                 let (alpha_bps, _) = compute_skill_alpha_bps(net_bps, btc_beta_bps);
                 let _ = c.execute(
@@ -769,22 +970,24 @@ impl TestnetLab {
                         alpha_bps,
                         exec_mode,
                         order_id,
-                        "Scaled out 50% at halfway target and moved stop to breakeven (+25 bps)."
+                        trim_reason
                     ],
                 );
                 continue;
             }
 
-            // Step B: Full exit on Stop-Loss, Take-Profit, or Shariah/High-Impact Bear News
+            // Step B: Full exit on Autonomous Exit, Stop-Loss, Take-Profit, or Shariah/High-Impact Bear News
             let hit_stop = gross_bps <= -pos.stop_loss_bps;
             let hit_tp = gross_bps >= pos.take_profit_bps;
-            if hit_stop || hit_tp || news_exit {
+            if hit_stop || hit_tp || news_exit || ai_force_exit_reason.is_some() {
                 let exit_reason = if news_exit {
-                    "Protective exit triggered by Shariah/high-impact negative news shock."
+                    "Protective exit triggered by Shariah/high-impact negative news shock.".to_string()
+                } else if let Some(rsn) = ai_force_exit_reason {
+                    rsn
                 } else if hit_tp {
-                    "Full take-profit target reached net of 20 bps Binance Spot fees."
+                    "Full take-profit target reached net of 20 bps Binance Spot fees.".to_string()
                 } else {
-                    "Hard Spot stop-loss respected to protect capital."
+                    "Hard Spot stop-loss respected to protect capital.".to_string()
                 };
                 let proceeds = pos.qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
                 let (exec_mode, order_id) = if pos.track == "evolving" {
@@ -882,6 +1085,10 @@ impl TestnetLab {
         alloc_bps: i64,
         stop_loss_bps: i64,
         take_profit_bps: i64,
+        reserve_floor_pct: f64,
+        max_coin_alloc_pct: f64,
+        max_drawdown_pause_pct: f64,
+        use_direct_alloc: bool,
         next_up: &str,
         next_down: &str,
         rationale: &str,
@@ -928,22 +1135,28 @@ impl TestnetLab {
             return Ok(());
         }
 
-        // Hard Drawdown Pause Guard
+        // Drawdown Pause Guard (autonomous sanity ceiling OR user's Manual cap)
         let dd_pct = if peak > 0.0 {
             ((peak - equity) / peak) * 100.0
         } else {
             0.0
         };
-        if dd_pct >= MAX_DRAWDOWN_PAUSE_PCT {
+        if dd_pct >= max_drawdown_pause_pct {
             return Ok(());
         }
 
-        // Exact risk-capped Spot sizing + Reserve Cash Floor guard
-        let reserve_min = equity * (RESERVE_FLOOR_PCT / 100.0);
+        // Dynamic cash reserve + conviction sizing (Autonomous) OR risk-capped sizing (Manual / Frozen)
+        let reserve_min = equity * (reserve_floor_pct.clamp(0.0, 90.0) / 100.0);
         let spendable = (cash - reserve_min).max(0.0);
-        let cap_pct = ((alloc_bps as f64) / 100.0).clamp(3.0, MAX_COIN_ALLOC_PCT);
-        let sized = compute_risk_capped_spot_size(equity, 1.0, (stop_loss_bps as f64) / 100.0, cap_pct);
-        let notional = sized.final_spot_size.min(spendable);
+        let cap_pct = ((alloc_bps as f64) / 100.0).clamp(3.0, max_coin_alloc_pct.clamp(3.0, 50.0));
+        let desired_size = if use_direct_alloc {
+            ((equity * (cap_pct / 100.0)) * 100.0).round() / 100.0
+        } else {
+            let sized =
+                compute_risk_capped_spot_size(equity, 1.0, (stop_loss_bps as f64) / 100.0, cap_pct);
+            sized.final_spot_size
+        };
+        let notional = desired_size.min(spendable);
         if notional < MIN_TRADE_USD {
             return Ok(());
         }
@@ -1270,24 +1483,28 @@ impl TestnetLab {
         Ok(rows.flatten().collect())
     }
 
-    pub fn relevant_lessons(
+    /// VALET Signed-Valence Dual-Polarity Retrieval (Zbaranska et al., 2026):
+    /// Computes signed valence `v = tanh(skill_alpha_bps / 150.0)` and retrieves BOTH the highest-salience
+    /// positive setups (`+v`, proven edge) AND negative hazards (`-v`, traps to avoid) so neutral flat
+    /// trades never bury critical lessons.
+    pub fn relevant_valet_lessons(
         &self,
         symbol: &str,
         news_regime: &str,
-        limit: usize,
-    ) -> Result<Vec<ExperienceLesson>, String> {
+        pos_limit: usize,
+        neg_limit: usize,
+    ) -> Result<(Vec<ExperienceLesson>, Vec<ExperienceLesson>), String> {
         let c = self.conn()?;
         let mut stmt = c
             .prepare(
                 "SELECT id, ts_iso, symbol, news_regime, algo_family, trade_net_bps,
                  btc_beta_bps, skill_alpha_bps, verdict, lesson
                  FROM lab_experience
-                 WHERE symbol = ?1 OR news_regime = ?2
-                 ORDER BY id DESC LIMIT ?3",
+                 ORDER BY id DESC LIMIT 120",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![symbol, news_regime, limit as i64], |r| {
+        let rows: Vec<ExperienceLesson> = stmt
+            .query_map([], |r| {
                 Ok(ExperienceLesson {
                     id: r.get(0)?,
                     ts_iso: r.get(1)?,
@@ -1301,8 +1518,46 @@ impl TestnetLab {
                     lesson: r.get(9)?,
                 })
             })
-            .map_err(|e| e.to_string())?;
-        Ok(rows.flatten().collect())
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        let mut pos_scored: Vec<(f64, ExperienceLesson)> = Vec::new();
+        let mut neg_scored: Vec<(f64, ExperienceLesson)> = Vec::new();
+        for (rank, lesson) in rows.into_iter().enumerate() {
+            let v = (lesson.skill_alpha_bps as f64 / 150.0).tanh();
+            let salience = v.abs();
+            if salience < 0.08 {
+                continue;
+            }
+            let sym_boost = if lesson.symbol.eq_ignore_ascii_case(symbol) { 1.6 } else { 0.8 };
+            let reg_boost = if lesson.news_regime.eq_ignore_ascii_case(news_regime) { 1.35 } else { 0.85 };
+            let recency = 1.0 / (1.0 + (rank as f64) * 0.03);
+            let score = (0.35 + salience) * sym_boost * reg_boost * recency;
+            if v >= 0.0 {
+                pos_scored.push((score, lesson));
+            } else {
+                neg_scored.push((score, lesson));
+            }
+        }
+        pos_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        neg_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let pos = pos_scored.into_iter().take(pos_limit).map(|(_, l)| l).collect();
+        let neg = neg_scored.into_iter().take(neg_limit).map(|(_, l)| l).collect();
+        Ok((pos, neg))
+    }
+
+    pub fn relevant_lessons(
+        &self,
+        symbol: &str,
+        news_regime: &str,
+        limit: usize,
+    ) -> Result<Vec<ExperienceLesson>, String> {
+        let half = (limit + 1) / 2;
+        let (mut pos, neg) = self.relevant_valet_lessons(symbol, news_regime, half, limit - half)?;
+        pos.extend(neg);
+        Ok(pos)
     }
 
     pub fn status(&self, vault: &VaultManager) -> Result<TestnetLabStatus, String> {
@@ -1385,7 +1640,9 @@ impl TestnetLab {
             testnet_only: true,
             testnet_key_connected: Self::resolve_testnet_keys(vault).is_some(),
             execution_backend: self.get_meta_str(&c, "last_execution_backend", "simulated_live_quotes"),
-            model_loaded: self.get_meta_str(&c, "last_model_loaded", "Aras-AI-4B-Q4_K_M"),
+            model_loaded: self.get_meta_str(&c, "last_model_loaded", "Qwen3-4B-Q4_K_M"),
+            autonomy_mode: self.get_meta_str(&c, "last_autonomy_mode", "autonomous"),
+            cmm_trained: self.get_meta_str(&c, "last_cmm_trained", "false") == "true",
             cycles_completed: self.get_meta_i64(&c, "cycles_completed", 0),
             evolution_generation: self.get_meta_i64(&c, "evolution_generation", 1),
             real_testnet_orders: self.get_meta_i64(&c, "real_testnet_orders", 0),
@@ -1470,6 +1727,36 @@ impl TestnetLab {
         let payload = serde_json::to_string_pretty(st).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, payload).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &self.status_path).map_err(|e| e.to_string())
+    }
+}
+
+fn default_lab_autonomy() -> String {
+    "autonomous".to_string()
+}
+
+fn format_valet_lessons_context(
+    pos: &[ExperienceLesson],
+    neg: &[ExperienceLesson],
+) -> String {
+    let mut parts = Vec::new();
+    for l in pos {
+        let v = (l.skill_alpha_bps as f64 / 150.0).tanh();
+        parts.push(format!(
+            "[+WIN v={:+.2} {} alpha={:+}bps: {}]",
+            v, l.symbol, l.skill_alpha_bps, l.lesson
+        ));
+    }
+    for l in neg {
+        let v = (l.skill_alpha_bps as f64 / 150.0).tanh();
+        parts.push(format!(
+            "[-HAZARD v={:+.2} {} alpha={:+}bps: {}]",
+            v, l.symbol, l.skill_alpha_bps, l.lesson
+        ));
+    }
+    if parts.is_empty() {
+        "No high-salience closed trades yet.".to_string()
+    } else {
+        parts.join(" ")
     }
 }
 
@@ -1725,5 +2012,38 @@ mod tests {
         let (_net, dd, _wr, trades) = backtest_composable_oos(&strat, &bars);
         assert!(trades >= 1);
         assert!(dd <= 650);
+    }
+
+    #[test]
+    fn valet_dual_polarity_prioritizes_high_salience_wins_and_hazards_over_noise() {
+        let dir = std::env::temp_dir().join(format!("sbta_valet_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lab = TestnetLab::open(&dir).expect("open lab");
+        let c = lab.conn().expect("conn");
+        // Insert a strong win (+280 bps), a strong loss (-260 bps), then 6 recent neutral trades (+3 bps)
+        let rows = [
+            ("BTCUSDT", "coin_catalyst", "ema_ribbon_breakout", 280i64, "GENUINE_EDGE", "Strong BTC breakout"),
+            ("BTCUSDT", "macro_rates", "ema_ribbon_breakout", -260i64, "STRATEGY_FLAW", "Late entry into macro dump"),
+            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 3i64, "MARKET_BETA_NOISE", "Flat noise 1"),
+            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", -2i64, "MARKET_BETA_NOISE", "Flat noise 2"),
+            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 4i64, "MARKET_BETA_NOISE", "Flat noise 3"),
+            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 1i64, "MARKET_BETA_NOISE", "Flat noise 4"),
+        ];
+        for (sym, reg, fam, alpha, verd, les) in rows {
+            c.execute(
+                "INSERT INTO lab_experience (ts_iso, symbol, news_regime, algo_family,
+                 trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson)
+                 VALUES ('2026-12-01T00:00:00Z', ?1, ?2, ?3, ?4, 0, ?4, ?5, ?6)",
+                params![sym, reg, fam, alpha, verd, les],
+            )
+            .expect("insert");
+        }
+        drop(c);
+        let (pos, neg) = lab.relevant_valet_lessons("BTCUSDT", "macro_rates", 1, 1).expect("valet");
+        assert_eq!(pos.len(), 1);
+        assert_eq!(neg.len(), 1);
+        assert_eq!(pos[0].skill_alpha_bps, 280);
+        assert_eq!(neg[0].skill_alpha_bps, -260);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

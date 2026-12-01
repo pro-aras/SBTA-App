@@ -11,6 +11,7 @@ use crate::ledger::{
 use crate::live_feeds::fetch_live_shariah_sources;
 use crate::money::format_subfils;
 use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest};
+use crate::system_guard::SystemGuard;
 use crate::testnet_lab::TestnetLab;
 use crate::updater::{
     apply_verified_update, check_live_release_manifest, get_update_status,
@@ -51,12 +52,16 @@ pub struct AppState {
     pub vault: VaultManager,
     pub ledger: LedgerDb,
     pub brain: BrainEngine,
+    pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
 }
 
 impl AppState {
     pub fn new(port: u16, vault: VaultManager, ledger: LedgerDb) -> Arc<Self> {
         sync_installed_binary_version(&ledger);
+        let prof = ledger.get_profile().unwrap_or_default();
+        let system_guard =
+            SystemGuard::new(prof.keep_awake_enabled, prof.auto_net_refresh_enabled);
         let (ws_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             port,
@@ -64,6 +69,7 @@ impl AppState {
             vault,
             ledger,
             brain: BrainEngine::new(),
+            system_guard,
             ws_tx,
         })
     }
@@ -157,12 +163,49 @@ impl AppState {
                 "evolution_generation": sleep.evolution_generation
             },
             "zakat": stmt.zakat,
-            "testnet_lab": testnet_lab
+            "testnet_lab": testnet_lab,
+            "system_reliability": self.system_guard.status()
         }))
     }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let st_mon = Arc::clone(&state);
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+            let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                let (st_rel, maybe_event) = st_mon.system_guard.probe_and_heal(false).await;
+                if let Some(ev) = maybe_event {
+                    st_mon.broadcast_event(json!({
+                        "type": "state_changed",
+                        "reason": "network_recovery",
+                        "system_reliability": st_rel,
+                        "ts_iso": Utc::now().to_rfc3339()
+                    }));
+                    let note = format!("Device reliability update: {ev}.");
+                    let _ = st_mon.ledger.append_chat_message(
+                        "assistant",
+                        &note,
+                        "proactive_companion",
+                        "aras-ai",
+                        0,
+                        &[],
+                        &[],
+                        0,
+                    );
+                    st_mon.broadcast_event(json!({
+                        "type": "aras_proactive_note",
+                        "trigger": "network_recovery",
+                        "content": note,
+                        "ts_iso": Utc::now().to_rfc3339()
+                    }));
+                }
+            }
+        });
+    }
     Router::new()
         .route("/", get(serve_index))
         .route("/logo.png", get(serve_logo_png))
@@ -204,6 +247,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/chat/history", get(api_chat_history))
         .route("/api/chat", post(api_chat_post))
         .route("/api/chat/stream", post(api_chat_stream))
+        .route("/api/aras/briefing", get(api_aras_briefing))
+        .route("/api/cmm/status", get(api_cmm_status))
+        .route("/api/system/reliability", get(api_system_reliability))
+        .route("/api/system/network-refresh", post(api_system_network_refresh))
         .route("/api/news", get(api_news_get))
         .route("/api/news/config", post(api_news_config))
         .route("/api/news/refresh", post(api_news_refresh))
@@ -291,12 +338,38 @@ async fn api_profile_get(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct BriefingQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_aras_briefing(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<BriefingQuery>,
+) -> Response {
+    let b = st
+        .brain
+        .generate_live_briefing(&st.ledger, &st.vault, q.force)
+        .await;
+    Json(b).into_response()
+}
+
+async fn api_cmm_status() -> Response {
+    let eng = crate::cmm::CmmEngine::load_default();
+    Json(json!({ "ok": true, "cmm": eng.status() })).into_response()
+}
+
 async fn api_profile_update(
     State(st): State<Arc<AppState>>,
     Json(req): Json<UpdateProfileRequest>,
 ) -> Response {
+    let prev = st.ledger.get_profile().ok();
     match st.ledger.update_profile(&req) {
         Ok(p) => {
+            st.brain.invalidate_briefing_cache();
+            st.system_guard
+                .apply_preferences(p.keep_awake_enabled, p.auto_net_refresh_enabled);
             if let Some(paused) = req.bot_paused {
                 let _ = st.ledger.record_decision(
                     "ACCOUNT",
@@ -313,8 +386,9 @@ async fn api_profile_update(
                         "Guarded Spot monitoring active under your configured limits."
                     },
                     &format!(
-                        "Mode: {} | Max Coin: {}% | Daily Stop: {}% | Drawdown Cap: {}%",
+                        "Mode: {} ({}) | Max Coin: {}% | Daily Stop: {}% | Drawdown Cap: {}%",
                         p.execution_mode,
+                        p.autonomy_mode,
                         p.max_coin_alloc_pct,
                         p.daily_loss_stop_pct,
                         p.max_drawdown_pct
@@ -325,6 +399,101 @@ async fn api_profile_update(
                     12,
                 );
             }
+
+            // Detect meaningful manual edits so Alive Aras AI proactively acknowledges & advises!
+            if let Some(old) = prev {
+                let mut diffs: Vec<String> = Vec::new();
+                if old.autonomy_mode != p.autonomy_mode {
+                    diffs.push(format!(
+                        "AI management mode changed from {} to {}",
+                        old.autonomy_mode, p.autonomy_mode
+                    ));
+                }
+                if old.bot_paused != p.bot_paused {
+                    diffs.push(if p.bot_paused {
+                        "Paused automation".to_string()
+                    } else {
+                        "Activated automation".to_string()
+                    });
+                }
+                if old.execution_mode != p.execution_mode {
+                    diffs.push(format!(
+                        "Execution mode changed from {} to {}",
+                        old.execution_mode, p.execution_mode
+                    ));
+                }
+                if (old.max_coin_alloc_pct - p.max_coin_alloc_pct).abs() >= 0.4 {
+                    diffs.push(format!(
+                        "Max coin cap adjusted from {:.1}% to {:.1}%",
+                        old.max_coin_alloc_pct, p.max_coin_alloc_pct
+                    ));
+                }
+                if (old.reserve_cash_pct - p.reserve_cash_pct).abs() >= 0.4 {
+                    diffs.push(format!(
+                        "Cash reserve floor adjusted from {:.0}% to {:.0}%",
+                        old.reserve_cash_pct, p.reserve_cash_pct
+                    ));
+                }
+                if (old.daily_loss_stop_pct - p.daily_loss_stop_pct).abs() >= 0.4 {
+                    diffs.push(format!(
+                        "Daily loss stop changed from {:.1}% to {:.1}%",
+                        old.daily_loss_stop_pct, p.daily_loss_stop_pct
+                    ));
+                }
+                if (old.max_drawdown_pct - p.max_drawdown_pct).abs() >= 0.4 {
+                    diffs.push(format!(
+                        "Max drawdown pause changed from {:.1}% to {:.1}%",
+                        old.max_drawdown_pct, p.max_drawdown_pct
+                    ));
+                }
+                if old.display_currency != p.display_currency {
+                    diffs.push(format!("Display currency switched to {}", p.display_currency));
+                }
+                if old.keep_awake_enabled != p.keep_awake_enabled {
+                    diffs.push(if p.keep_awake_enabled {
+                        "Enabled Keep Computer Awake".to_string()
+                    } else {
+                        "Turned off Keep Computer Awake".to_string()
+                    });
+                }
+                if old.auto_net_refresh_enabled != p.auto_net_refresh_enabled {
+                    diffs.push(if p.auto_net_refresh_enabled {
+                        "Enabled Auto Network Recovery".to_string()
+                    } else {
+                        "Turned off Auto Network Recovery".to_string()
+                    });
+                }
+
+                if !diffs.is_empty() && p.onboarding_completed {
+                    let diff_summary = diffs.join("; ");
+                    let st_bg = Arc::clone(&st);
+                    tokio::spawn(async move {
+                        if let Some(note) = st_bg
+                            .brain
+                            .react_to_user_event(&diff_summary, &st_bg.ledger)
+                            .await
+                        {
+                            let _ = st_bg.ledger.append_chat_message(
+                                "assistant",
+                                &note,
+                                "proactive_companion",
+                                "aras-ai",
+                                0,
+                                &[],
+                                &[],
+                                0,
+                            );
+                            st_bg.broadcast_event(json!({
+                                "type": "aras_proactive_note",
+                                "trigger": "manual_setting_edit",
+                                "content": note,
+                                "ts_iso": Utc::now().to_rfc3339()
+                            }));
+                        }
+                    });
+                }
+            }
+
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "profile_update",
@@ -1667,6 +1836,23 @@ async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
     };
     match lab.run_cycle(&st.ledger, &st.vault, &st.brain).await {
         Ok(status) => {
+            st.brain.invalidate_briefing_cache();
+            let note = format!(
+                "Practice Lab cycle #{} completed ({} mode, Gen {}): Evolving {:+.2}% ({} open) vs Frozen {:+.2}% and BTC {:+.2}%.",
+                status.cycles_completed,
+                status.autonomy_mode,
+                status.evolution_generation,
+                status.evolving.return_pct,
+                status.evolving.open_positions,
+                status.frozen_twin.return_pct,
+                status.btc_buy_hold_return_pct
+            );
+            st.broadcast_event(json!({
+                "type": "aras_proactive_note",
+                "trigger": "testnet_cycle",
+                "content": note,
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
             st.broadcast_event(json!({ "type": "state_updated", "reason": "testnet_cycle" }));
             (StatusCode::OK, Json(json!(status))).into_response()
         }
@@ -1716,6 +1902,29 @@ async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
         )
             .into_response(),
     }
+}
+
+async fn api_system_reliability(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "ok": true,
+        "system_reliability": st.system_guard.status()
+    }))
+    .into_response()
+}
+
+async fn api_system_network_refresh(State(st): State<Arc<AppState>>) -> Response {
+    let (status, event) = st.system_guard.probe_and_heal(true).await;
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "network_refresh",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    Json(json!({
+        "ok": true,
+        "system_reliability": status,
+        "event": event
+    }))
+    .into_response()
 }
 
 #[cfg(test)]

@@ -238,6 +238,12 @@ pub struct UserProfile {
     pub display_currency: String,
     pub theme_mode: String,
     pub execution_mode: String,
+    #[serde(default = "default_autonomy_mode")]
+    pub autonomy_mode: String,
+    #[serde(default)]
+    pub keep_awake_enabled: bool,
+    #[serde(default = "default_auto_net_refresh")]
+    pub auto_net_refresh_enabled: bool,
     pub bot_paused: bool,
     pub max_coin_alloc_pct: f64,
     pub daily_loss_stop_pct: f64,
@@ -249,6 +255,14 @@ pub struct UserProfile {
     pub updated_iso: String,
 }
 
+fn default_autonomy_mode() -> String {
+    "autonomous".to_string()
+}
+
+fn default_auto_net_refresh() -> bool {
+    true
+}
+
 impl Default for UserProfile {
     fn default() -> Self {
         Self {
@@ -257,6 +271,9 @@ impl Default for UserProfile {
             display_currency: "USD".to_string(),
             theme_mode: "dark".to_string(),
             execution_mode: "testnet".to_string(),
+            autonomy_mode: "autonomous".to_string(),
+            keep_awake_enabled: false,
+            auto_net_refresh_enabled: true,
             bot_paused: true,
             max_coin_alloc_pct: 15.0,
             daily_loss_stop_pct: 2.5,
@@ -287,6 +304,9 @@ pub struct UpdateProfileRequest {
     pub display_currency: Option<String>,
     pub theme_mode: Option<String>,
     pub execution_mode: Option<String>,
+    pub autonomy_mode: Option<String>,
+    pub keep_awake_enabled: Option<bool>,
+    pub auto_net_refresh_enabled: Option<bool>,
     pub bot_paused: Option<bool>,
     pub max_coin_alloc_pct: Option<f64>,
     pub daily_loss_stop_pct: Option<f64>,
@@ -1884,6 +1904,9 @@ impl LedgerDb {
     }
 
     pub fn get_profile(&self) -> Result<UserProfile, String> {
+        let autonomy_mode = self.get_meta("autonomy_mode", "autonomous");
+        let keep_awake_enabled = self.get_meta("keep_awake_enabled", "0") == "1";
+        let auto_net_refresh_enabled = self.get_meta("auto_net_refresh_enabled", "1") != "0";
         let guard = self
             .conn
             .lock()
@@ -1907,6 +1930,9 @@ impl LedgerDb {
                         display_currency: r.get(2)?,
                         theme_mode: r.get(3)?,
                         execution_mode: r.get(4)?,
+                        autonomy_mode: autonomy_mode.clone(),
+                        keep_awake_enabled,
+                        auto_net_refresh_enabled,
                         bot_paused: bp != 0,
                         max_coin_alloc_pct: r.get(6)?,
                         daily_loss_stop_pct: r.get(7)?,
@@ -1921,7 +1947,15 @@ impl LedgerDb {
             )
             .optional()
             .map_err(|e| format!("failed reading user_profile: {e}"))?;
-        Ok(row.unwrap_or_default())
+        let mut out = row.unwrap_or_default();
+        out.autonomy_mode = if autonomy_mode == "manual" {
+            "manual".to_string()
+        } else {
+            "autonomous".to_string()
+        };
+        out.keep_awake_enabled = keep_awake_enabled;
+        out.auto_net_refresh_enabled = auto_net_refresh_enabled;
+        Ok(out)
     }
 
     pub fn update_profile(&self, req: &UpdateProfileRequest) -> Result<UserProfile, String> {
@@ -1952,6 +1986,18 @@ impl LedgerDb {
             if matches!(m.as_str(), "testnet" | "advisory" | "auto_guarded") {
                 p.execution_mode = m;
             }
+        }
+        if let Some(ref v) = req.autonomy_mode {
+            let a = v.trim().to_ascii_lowercase();
+            if matches!(a.as_str(), "autonomous" | "manual") {
+                p.autonomy_mode = a;
+            }
+        }
+        if let Some(v) = req.keep_awake_enabled {
+            p.keep_awake_enabled = v;
+        }
+        if let Some(v) = req.auto_net_refresh_enabled {
+            p.auto_net_refresh_enabled = v;
         }
         if let Some(v) = req.bot_paused {
             p.bot_paused = v;
@@ -2069,6 +2115,21 @@ impl LedgerDb {
                 params![p.display_currency],
             );
         }
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('autonomy_mode', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![p.autonomy_mode],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('keep_awake_enabled', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![if p.keep_awake_enabled { "1" } else { "0" }],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('auto_net_refresh_enabled', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![if p.auto_net_refresh_enabled { "1" } else { "0" }],
+        );
         Ok(p)
     }
 

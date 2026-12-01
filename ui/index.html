@@ -2422,6 +2422,247 @@ table.data-table {
   margin-top: 4px;
 }
 
+/* ======================== FULL-SCREEN ONBOARDING CANVAS ======================== */
+.modal-backdrop.onb-fullscreen {
+  padding: 0;
+  background: var(--bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  align-items: stretch;
+  justify-content: stretch;
+  z-index: 160;
+}
+.modal-backdrop.onb-fullscreen .modal-panel {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--bg);
+  padding: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: none;
+}
+.onb-fs-header {
+  flex-shrink: 0;
+  height: 60px;
+  padding: 0 28px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.onb-fs-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 32px 28px 28px;
+  display: flex;
+  justify-content: center;
+}
+.onb-fs-inner {
+  width: min(100%, 880px);
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.onb-fs-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.onb-fs-kicker {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink-3);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.onb-fs-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--c-ink);
+  line-height: 1.2;
+}
+.onb-fs-sub {
+  margin: 0;
+  font-size: 14px;
+  color: var(--c-ink-2);
+  line-height: 1.5;
+  max-width: 68ch;
+}
+.onb-fs-footer {
+  flex-shrink: 0;
+  padding: 14px 28px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-header);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.onb-fs-footer-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.onb-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.onb-mode-card {
+  text-align: left;
+  padding: 18px;
+  border-radius: var(--r-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 160ms var(--e-std), background-color 160ms var(--e-std), transform 180ms var(--e-std);
+}
+.onb-mode-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+}
+.onb-mode-card.selected {
+  border-color: var(--ch-pos);
+  background: var(--bg-elev);
+  box-shadow: inset 0 0 0 1px var(--ch-pos);
+}
+.onb-mode-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.onb-mode-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+.onb-mode-desc {
+  font-size: 13px;
+  color: var(--c-ink-2);
+  line-height: 1.45;
+}
+.onb-mode-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--c-ink-3);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.onb-suggest-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.onb-suggest-chip {
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--c-ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms var(--e-std), border-color 140ms var(--e-std), color 140ms var(--e-std);
+}
+.onb-suggest-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--c-ink);
+}
+.onb-suggest-chip.active {
+  background: var(--c-ink);
+  color: var(--bg);
+  border-color: var(--c-ink);
+}
+.onb-toggle-card {
+  padding: 16px 18px;
+  border-radius: var(--r-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.onb-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.onb-toggle-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+.onb-toggle-desc {
+  font-size: 12.5px;
+  color: var(--c-ink-2);
+  line-height: 1.45;
+}
+.onb-detect-strip {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--c-ink-2);
+}
+.device-rel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.device-rel-card {
+  padding: 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.device-rel-card .row-between {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+.device-rel-card .m3-switch {
+  flex-shrink: 0;
+}
+.onb-risk-grid-2x2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 760px) {
+  .onb-mode-grid, .device-rel-grid, .onb-risk-grid-2x2 { grid-template-columns: 1fr; }
+  .onb-fs-header, .onb-fs-footer { padding: 0 16px; }
+  .onb-fs-body { padding: 20px 16px; }
+}
+
 /* ======================== PSYCHOLOGY-DRIVEN ONBOARDING PROGRESS ======================== */
 .onb-progress-wrap {
   display: flex;
@@ -3448,7 +3689,7 @@ table.data-table {
                 <span class="tile-ico teal"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm3.7 6.3a.9.9 0 0 0-1.28-1.28L9.2 10.24 7.58 8.62a.9.9 0 0 0-1.28 1.28l2.26 2.26a.9.9 0 0 0 1.28 0l3.86-3.86z"/></svg></span>
               </div>
               <span class="stat-value pos" id="stmtDiscrepancyVal">0.00</span>
-              <span class="stat-sub">Exact integer accounting</span>
+              <span class="stat-sub">Exact Spot accounting</span>
             </div>
           </div>
 
@@ -3546,6 +3787,11 @@ table.data-table {
                 <label for="profBotPaused">Automation State</label>
                 <div class="cselect" id="profBotPaused" data-aria-label="Automation State"></div>
               </div>
+              <div class="field">
+                <label for="profAutonomyMode">AI Management Mode</label>
+                <div class="cselect" id="profAutonomyMode" data-aria-label="AI Management Mode"></div>
+                <div class="card-meta" id="autonomyModeHint" style="margin-top:6px;font-size:12px;">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
+              </div>
               <div class="m3-range-field" data-m3-range data-accent="var(--ch-info)" data-unit="%">
                 <div class="m3-range-top">
                   <label for="profMaxCoin">Max Allocation per Coin</label>
@@ -3609,6 +3855,45 @@ table.data-table {
                   </div>
                 </div>
                 <input class="m3-slider" type="range" min="1" max="354" step="1" value="1" aria-label="Lunar Hawl Day slider">
+              </div>
+            </div>
+
+            <!-- Device Continuity & Auto Network Recovery -->
+            <div style="margin-top:18px;padding-top:18px;border-top:1px solid var(--border);">
+              <div class="card-head" style="margin-bottom:6px;">
+                <div>
+                  <h3 class="card-title" style="font-size:15px;">Device Continuity &amp; Network Recovery</h3>
+                  <div class="card-meta">Adapts automatically to your operating system and detected network hardware.</div>
+                </div>
+                <button type="button" class="btn btn-sm" id="refreshNetNowBtn">Refresh Network Now</button>
+              </div>
+              <div class="device-rel-grid">
+                <div class="device-rel-card">
+                  <div class="row-between">
+                    <div>
+                      <div class="onb-toggle-title">Keep Computer Awake</div>
+                      <div class="card-meta" id="keepAwakeStatusText">Prevents sleep while SBTA is open</div>
+                    </div>
+                    <label class="m3-switch" aria-label="Keep Computer Awake">
+                      <input type="checkbox" id="profKeepAwake">
+                      <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+                    </label>
+                  </div>
+                  <div class="card-meta" style="font-size:11.5px;">Uses standard OS sleep protection and releases immediately when you turn it off or close SBTA.</div>
+                </div>
+                <div class="device-rel-card">
+                  <div class="row-between">
+                    <div>
+                      <div class="onb-toggle-title">Auto Network Recovery</div>
+                      <div class="card-meta" id="netRecoveryStatusText">Monitoring connection</div>
+                    </div>
+                    <label class="m3-switch" aria-label="Auto Network Recovery">
+                      <input type="checkbox" id="profAutoNetRefresh" checked>
+                      <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+                    </label>
+                  </div>
+                  <div class="card-meta" id="netAdapterDetectText" style="font-size:11.5px;">Auto-detecting active network adapter...</div>
+                </div>
               </div>
             </div>
           </div>
@@ -3740,36 +4025,40 @@ table.data-table {
     </aside>
   </div>
 
-  <!-- 5-Step Guided Onboarding Modal -->
-  <div class="modal-backdrop" id="onboardingModal" role="dialog" aria-modal="true" aria-labelledby="onbTitle">
+  <!-- Full-Screen 5-Step Guided Onboarding Experience -->
+  <div class="modal-backdrop onb-fullscreen" id="onboardingModal" role="dialog" aria-modal="true" aria-labelledby="onbTitle">
     <div class="modal-panel">
-      <div class="modal-head">
+      <div class="onb-fs-header" id="onbDragBar">
         <div class="modal-head-brand">
-          <img src="/logo.png" alt="SBTA" width="26" height="26" class="brand-logo">
-          <h2 class="modal-title" id="onbTitle">Personalize SBTA</h2>
+          <img src="/logo.png" alt="SBTA" width="28" height="28" class="brand-logo">
+          <span style="font-weight:700;font-size:15px;letter-spacing:-0.015em;color:var(--c-ink);">SBTA Setup</span>
+          <span class="onb-pct-badge" id="onbPctBadge" style="margin-left:6px;">20%</span>
         </div>
-        <button type="button" class="modal-close" id="onbCloseBtn" aria-label="Close setup">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
-        </button>
+        <div class="onb-steps-row" id="onbStepsRow" style="flex:1;max-width:660px;margin:0 16px;"></div>
+        <button type="button" class="btn btn-sm btn-ghost" id="onbCloseBtn">Skip Setup</button>
       </div>
 
-      <!-- Animated Psychological Completion Bar -->
-      <div class="onb-progress-wrap" id="onbProgressWrap">
-        <div class="onb-progress-meta">
-          <span class="onb-milestone-text" id="onbMilestoneText">Setting your preferences</span>
-          <span class="onb-pct-badge" id="onbPctBadge">20%</span>
-        </div>
-        <div class="onb-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" id="onbProgressAria">
-          <div class="onb-bar-fill" id="onbBarFill"></div>
-        </div>
-        <div class="onb-steps-row" id="onbStepsRow"></div>
+      <div class="onb-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" id="onbProgressAria" style="height:3px;border-radius:0;">
+        <div class="onb-bar-fill" id="onbBarFill" style="border-radius:0;"></div>
       </div>
 
-      <div id="onbStepBody"></div>
+      <div class="onb-fs-body">
+        <div class="onb-fs-inner">
+          <div class="onb-fs-hero">
+            <span class="onb-fs-kicker" id="onbMilestoneText">Step 1 of 5 · Personalize your workspace</span>
+            <h2 class="onb-fs-title" id="onbTitle">Welcome to SBTA</h2>
+            <p class="onb-fs-sub" id="onbSubtitle">Set your display preferences once. Every optional step can be skipped and adjusted later in Account.</p>
+          </div>
+          <div id="onbStepBody"></div>
+        </div>
+      </div>
 
-      <div class="modal-footer-2">
-        <button type="button" class="btn" id="onbBackBtn">Skip for now</button>
-        <button type="button" class="btn btn-primary" id="onbNextBtn">Continue</button>
+      <div class="onb-fs-footer">
+        <button type="button" class="btn" id="onbBackBtn">Back</button>
+        <div class="onb-fs-footer-right">
+          <button type="button" class="btn btn-ghost" id="onbSkipStepBtn" hidden>Skip this step</button>
+          <button type="button" class="btn btn-primary" id="onbNextBtn">Continue</button>
+        </div>
       </div>
     </div>
   </div>
@@ -4009,7 +4298,7 @@ table.data-table {
   ];
 
   const THEME_OPTIONS = [
-    { value: 'dark', label: 'Dark (Obsidian)' },
+    { value: 'dark', label: 'Dark' },
     { value: 'light', label: 'Light (Crisp)' },
     { value: 'auto', label: 'Auto (Match System)' }
   ];
@@ -4032,11 +4321,41 @@ table.data-table {
   ];
 
   const ONB_STEPS = [
-    { short: 'Profile', title: 'Personalize SBTA', milestone: 'Setting your preferences' },
-    { short: 'Guardrails', title: 'Risk & Execution Guardrails', milestone: 'Locking your safety limits' },
-    { short: 'Shariah', title: 'Shariah & Zakat Policy', milestone: 'Configuring faith & Zakat rules' },
-    { short: 'Exchange', title: 'Connect Exchange (Optional)', milestone: 'Linking Binance Spot or Testnet' },
-    { short: 'Coins', title: 'Choose Halal Cycle Coins', milestone: 'Ready to launch your Halal desk' }
+    {
+      short: 'Welcome',
+      title: 'Personalize your workspace',
+      subtitle: 'Pick your name, home currency, and appearance. Everything can be changed later in Account.',
+      milestone: 'Workspace preferences',
+      skippable: false
+    },
+    {
+      short: 'Autonomy',
+      title: 'Choose how Aras AI manages your desk',
+      subtitle: 'Decide right up front whether Aras AI manages portfolio decisions autonomously or follows your fixed manual limits.',
+      milestone: 'Autonomous or manual control',
+      skippable: false
+    },
+    {
+      short: 'Limits',
+      title: 'Risk & Shariah baseline suggestions',
+      subtitle: 'Pick a suggested protection preset or tune your own limits. Skip anytime to keep balanced defaults.',
+      milestone: 'Smart guardrails & Zakat',
+      skippable: true
+    },
+    {
+      short: 'Device',
+      title: 'Device continuity & network recovery',
+      subtitle: 'Optional desktop reliability features that adapt automatically to your operating system and network hardware.',
+      milestone: 'Always-on reliability',
+      skippable: true
+    },
+    {
+      short: 'Connect',
+      title: 'Connect Binance & choose Halal focus',
+      subtitle: 'API keys are completely optional right now. You can skip keys to start immediately in Practice Lab.',
+      milestone: 'Ready to launch SBTA',
+      skippable: true
+    }
   ];
 
   const app = {
@@ -4442,8 +4761,13 @@ table.data-table {
   // Initialize static custom dropdowns across News Radar, Account, and Modals
   initCustomSelect($('#newsCadenceSelect'), CADENCE_OPTIONS, '2h');
   initCustomSelect($('#profCurrency'), CURRENCY_OPTIONS, 'USD');
+  const AUTONOMY_MODE_OPTIONS = [
+    { value: 'autonomous', label: 'Autonomous Aras AI (Recommended)' },
+    { value: 'manual', label: 'Manual Override (Fixed Limits)' }
+  ];
   initCustomSelect($('#profExecMode'), EXEC_MODE_OPTIONS, 'testnet');
   initCustomSelect($('#profBotPaused'), BOT_STATE_OPTIONS, 'true');
+  initCustomSelect($('#profAutonomyMode'), AUTONOMY_MODE_OPTIONS, 'autonomous');
   initCustomSelect($('#profNisab'), NISAB_OPTIONS, 'silver_595g');
   initCustomSelect($('#exProvider'), PROVIDER_OPTIONS, 'binance_testnet');
   initCustomSelect($('#layDensity'), DENSITY_OPTIONS, 'comfortable');
@@ -4969,6 +5293,15 @@ table.data-table {
     if (e.target.closest('button, input, a, .theme-seg, .cselect')) return;
     if (window.ipc) window.ipc.postMessage('toggle_maximize');
   });
+  $('#onbDragBar')?.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('button, input, a')) return;
+    if (window.ipc) window.ipc.postMessage('drag');
+  });
+  $('#onbDragBar')?.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button, input, a')) return;
+    if (window.ipc) window.ipc.postMessage('toggle_maximize');
+  });
   $('#winMinBtn').addEventListener('click', () => window.ipc && window.ipc.postMessage('minimize'));
   $('#winMaxBtn').addEventListener('click', () => window.ipc && window.ipc.postMessage('toggle_maximize'));
   $('#winCloseBtn').addEventListener('click', () => window.ipc && window.ipc.postMessage('close'));
@@ -5243,9 +5576,17 @@ table.data-table {
     };
 
     const name = (prof.user_name || '').trim();
-    $('#overviewGreeting').textContent = name ? `${greetingForHour()}, ${name}` : greetingForHour();
+    if (app.briefing && app.briefing.greeting) {
+      $('#overviewGreeting').textContent = cleanText(app.briefing.greeting);
+    } else {
+      $('#overviewGreeting').textContent = name ? `${greetingForHour()}, ${name}` : greetingForHour();
+    }
     const syncStamp = st.last_exchange_sync_iso ? `Last synced ${fmtLocalTime(st.last_exchange_sync_iso)}` : 'Ready to connect your Spot or Testnet exchange';
-    $('#overviewSubtitle').textContent = `${humanizeLabel(prof.execution_mode || 'testnet')} · ${syncStamp}`;
+    if (app.briefing && app.briefing.summary) {
+      $('#overviewSubtitle').textContent = `${cleanText(app.briefing.summary)} · ${syncStamp}`;
+    } else {
+      $('#overviewSubtitle').textContent = `${humanizeLabel(prof.execution_mode || 'testnet')} · ${syncStamp}`;
+    }
 
     const hidden = new Set(layout.hidden_cards || []);
     const order = (layout.overview_order && layout.overview_order.length)
@@ -6199,24 +6540,106 @@ table.data-table {
     $('#profCurrency').value = p.display_currency || 'USD';
     $('#profExecMode').value = p.execution_mode || 'testnet';
     $('#profBotPaused').value = String(p.bot_paused !== false);
+    $('#profAutonomyMode').value = p.autonomy_mode || 'autonomous';
+    updateAutonomyHint();
     $('#profMaxCoin').value = p.max_coin_alloc_pct ?? 15;
     $('#profDailyStop').value = p.daily_loss_stop_pct ?? 2.5;
     $('#profMaxDd').value = p.max_drawdown_pct ?? 8;
     $('#profReserve').value = p.reserve_cash_pct ?? 20;
     $('#profNisab').value = app.state.nisab_standard || 'silver_595g';
     $('#profHawl').value = app.state.hawl_day || 1;
+    if ($('#profKeepAwake')) $('#profKeepAwake').checked = Boolean(p.keep_awake_enabled);
+    if ($('#profAutoNetRefresh')) $('#profAutoNetRefresh').checked = p.auto_net_refresh_enabled !== false;
     ['#profMaxCoin', '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl'].forEach(sel => syncM3Range($(sel)));
 
+    renderSystemReliability();
     updateAccountLiveMotion();
     renderVaultHandles();
     renderLayoutEditor();
   }
+
+  function renderSystemReliability() {
+    const rel = app.state && app.state.system_reliability;
+    if (!rel) return;
+    const kaEl = $('#keepAwakeStatusText');
+    if (kaEl) {
+      kaEl.textContent = rel.keep_awake_mechanism || (rel.keep_awake_active ? 'Active' : 'Off');
+    }
+    const netEl = $('#netRecoveryStatusText');
+    if (netEl) {
+      const stateLabel = rel.network_state === 'online'
+        ? 'Online'
+        : rel.network_state === 'dns_degraded'
+          ? 'DNS degraded'
+          : 'Offline';
+      const rec = rel.recoveries_completed > 0 ? ` · ${rel.recoveries_completed} recoveries` : '';
+      netEl.textContent = `${stateLabel}${rec} · ${rel.last_action || 'Monitoring'}`;
+    }
+    const detEl = $('#netAdapterDetectText');
+    if (detEl) {
+      const adapters = Array.isArray(rel.adapters) && rel.adapters.length
+        ? rel.adapters.map(a => `${a.interface} (${a.driver}, ${a.state})`).join(', ')
+        : 'Auto-discovering physical adapter';
+      const wdNote = rel.host_driver_watchdog_detected ? ' · Host driver watchdog active' : '';
+      detEl.textContent = `${rel.os} · ${rel.network_manager} · ${adapters}${wdNote}`;
+    }
+  }
+
+  async function saveDeviceReliabilityToggles() {
+    const keep_awake_enabled = Boolean($('#profKeepAwake')?.checked);
+    const auto_net_refresh_enabled = Boolean($('#profAutoNetRefresh')?.checked);
+    try {
+      const res = await apiJson('/api/profile', {
+        method: 'POST',
+        body: JSON.stringify({ keep_awake_enabled, auto_net_refresh_enabled })
+      });
+      if (res.state) app.state = res.state;
+      renderSystemReliability();
+      showToast('Device reliability settings updated', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  }
+  $('#profKeepAwake')?.addEventListener('change', saveDeviceReliabilityToggles);
+  $('#profAutoNetRefresh')?.addEventListener('change', saveDeviceReliabilityToggles);
+
+  $('#refreshNetNowBtn')?.addEventListener('click', async () => {
+    const btn = $('#refreshNetNowBtn');
+    btn.disabled = true;
+    btn.textContent = 'Refreshing...';
+    try {
+      const res = await apiJson('/api/system/network-refresh', { method: 'POST' });
+      if (res.system_reliability && app.state) {
+        app.state.system_reliability = res.system_reliability;
+        renderSystemReliability();
+      }
+      showToast(res.event || 'Network check and refresh completed', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Refresh Network Now';
+    }
+  });
+
+  function updateAutonomyHint() {
+    const hint = $('#autonomyModeHint');
+    if (!hint) return;
+    const isManual = $('#profAutonomyMode').value === 'manual';
+    hint.textContent = isManual
+      ? 'Manual Override active: fixed allocation, reserve, and drawdown sliders below strictly cap Aras AI and limit autonomous discretion.'
+      : 'Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside immutable 1x Halal Spot rules.';
+  }
+  $('#profAutonomyMode').addEventListener('change', updateAutonomyHint);
 
   $('#saveProfileBtn').addEventListener('click', async () => {
     const payload = {
       user_name: $('#profName').value.trim(),
       display_currency: $('#profCurrency').value,
       execution_mode: $('#profExecMode').value,
+      autonomy_mode: $('#profAutonomyMode').value,
+      keep_awake_enabled: Boolean($('#profKeepAwake')?.checked),
+      auto_net_refresh_enabled: Boolean($('#profAutoNetRefresh')?.checked),
       bot_paused: $('#profBotPaused').value === 'true',
       max_coin_alloc_pct: Number($('#profMaxCoin').value),
       daily_loss_stop_pct: Number($('#profDailyStop').value),
@@ -6924,7 +7347,7 @@ table.data-table {
     btn.addEventListener('click', () => sendArasMessage(btn.dataset.prompt));
   });
 
-  // ======================== 5-STEP PSYCHOLOGY-DRIVEN ONBOARDING ========================
+  // ======================== FULL-SCREEN 5-STEP GUIDED ONBOARDING ========================
   async function dismissOnboarding() {
     closeModal('onboardingModal');
     if (app.state && app.state.profile && !app.state.profile.onboarding_completed) {
@@ -6936,14 +7359,16 @@ table.data-table {
     }
   }
 
-  function openOnboarding() {
+  function openOnboarding(initialStep = 0) {
     const p = (app.state && app.state.profile) || {};
-    app.onbStep = 0;
+    app.onbStep = Math.max(0, Math.min(4, Number(initialStep) || 0));
     app.onbDraft = {
       user_name: p.user_name || '',
       display_currency: p.display_currency || 'USD',
       theme_mode: app.themePref || p.theme_mode || 'dark',
+      autonomy_mode: p.autonomy_mode || 'autonomous',
       execution_mode: p.execution_mode || 'testnet',
+      risk_preset: 'balanced',
       max_coin_alloc_pct: p.max_coin_alloc_pct ?? 15,
       daily_loss_stop_pct: p.daily_loss_stop_pct ?? 2.5,
       max_drawdown_pct: p.max_drawdown_pct ?? 8,
@@ -6951,7 +7376,9 @@ table.data-table {
       shariah_strictness: p.shariah_strictness || 'strict',
       nisab_standard: (app.state && app.state.nisab_standard) || 'silver_595g',
       hawl_day: (app.state && app.state.hawl_day) || 1,
-      cycle_coins: (p.cycle_coins && p.cycle_coins.length) ? [...p.cycle_coins] : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT'],
+      keep_awake_enabled: Boolean(p.keep_awake_enabled),
+      auto_net_refresh_enabled: p.auto_net_refresh_enabled !== false,
+      cycle_coins: (p.cycle_coins && p.cycle_coins.length) ? [...p.cycle_coins] : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT', 'LINKUSDT'],
       ex_provider: 'binance_testnet',
       ex_key: '',
       ex_secret: ''
@@ -6960,13 +7387,20 @@ table.data-table {
     openModal('onboardingModal');
   }
 
-  $('#reopenOnboardingBtn').addEventListener('click', openOnboarding);
+  $('#reopenOnboardingBtn').addEventListener('click', () => openOnboarding(0));
   $('#onbCloseBtn').addEventListener('click', dismissOnboarding);
+
+  const ONB_RISK_PRESETS = {
+    conservative: { label: 'Conservative', maxCoin: 10, dailyStop: 1.5, maxDd: 5, reserve: 35 },
+    balanced: { label: 'Balanced (Suggested)', maxCoin: 15, dailyStop: 2.5, maxDd: 8, reserve: 20 },
+    growth: { label: 'Growth', maxCoin: 25, dailyStop: 4.0, maxDd: 12, reserve: 10 }
+  };
 
   function renderOnboardingProgress(step) {
     const pct = (step + 1) * 20;
     const info = ONB_STEPS[step];
     $('#onbTitle').textContent = info.title;
+    if ($('#onbSubtitle')) $('#onbSubtitle').textContent = info.subtitle || '';
     $('#onbMilestoneText').textContent = `Step ${step + 1} of 5 · ${info.milestone}`;
     animateNumber($('#onbPctBadge'), pct, v => `${Math.round(v)}%`, 260);
     $('#onbProgressAria').setAttribute('aria-valuenow', String(pct));
@@ -6997,9 +7431,13 @@ table.data-table {
     });
 
     const backBtn = $('#onbBackBtn');
-    backBtn.textContent = step === 0 ? 'Skip for now' : 'Back';
-    backBtn.className = step === 0 ? 'btn btn-ghost' : 'btn';
-    $('#onbNextBtn').textContent = step === 4 ? 'Finish Setup' : 'Continue';
+    backBtn.hidden = step === 0;
+    const skipBtn = $('#onbSkipStepBtn');
+    if (skipBtn) {
+      skipBtn.hidden = !info.skippable;
+      skipBtn.textContent = step === 4 ? 'Skip keys & launch' : 'Skip this step';
+    }
+    $('#onbNextBtn').textContent = step === 4 ? 'Launch SBTA' : 'Continue';
   }
 
   function renderOnboardingStep() {
@@ -7010,23 +7448,28 @@ table.data-table {
 
     const body = $('#onbStepBody');
     if (step === 0) {
+      const quickCurrs = ['USD', 'AED', 'SAR', 'EUR', 'GBP', 'MYR'];
       body.innerHTML = `
-        <div class="stack-col-sm">
-          <p class="body-copy-sm">Takes under a minute. Watch your personalized workspace preview update live below as you choose.</p>
+        <div class="stack-col">
           <div class="grid-2">
-            <div class="field">
-              <label for="onbName">Your Name</label>
-              <input class="input" id="onbName" value="${esc(d.user_name)}" placeholder="e.g. Your name">
+            <div class="card card-compact stack-col-sm">
+              <div class="field">
+                <label for="onbName">Your Name (Optional)</label>
+                <input class="input" id="onbName" value="${esc(d.user_name)}" placeholder="e.g. Your name">
+              </div>
+              <div class="field">
+                <label for="onbCur">Display Currency</label>
+                <div class="cselect" id="onbCur" data-aria-label="Display Currency"></div>
+                <div class="onb-suggest-bar" style="margin-top:8px;">
+                  ${quickCurrs.map(c => `<button type="button" class="onb-suggest-chip ${d.display_currency === c ? 'active' : ''}" data-quick-curr="${c}">${c}</button>`).join('')}
+                </div>
+              </div>
+              <div class="field">
+                <label for="onbTheme">Appearance</label>
+                <div class="cselect" id="onbTheme" data-aria-label="Appearance"></div>
+              </div>
             </div>
-            <div class="field">
-              <label for="onbCur">Display Currency</label>
-              <div class="cselect" id="onbCur" data-aria-label="Display Currency"></div>
-            </div>
-            <div class="field">
-              <label for="onbTheme">Appearance</label>
-              <div class="cselect" id="onbTheme" data-aria-label="Appearance"></div>
-            </div>
-            <div class="onb-live-preview" id="onbLivePreview"></div>
+            <div class="onb-live-preview" id="onbLivePreview" style="min-height:220px;padding:20px;"></div>
           </div>
         </div>`;
       initCustomSelect($('#onbCur'), CURRENCY_OPTIONS, d.display_currency);
@@ -7037,19 +7480,33 @@ table.data-table {
         const cur = $('#onbCur')?.value || 'USD';
         const th = $('#onbTheme')?.value || 'dark';
         const sampleNum = 10000 * fxRateFor(cur);
+        $$('[data-quick-curr]', body).forEach(b => b.classList.toggle('active', b.dataset.quickCurr === cur));
         const pv = $('#onbLivePreview');
         if (!pv) return;
         pv.innerHTML = `
           <div class="onb-preview-head">
-            <span class="onb-preview-greet">${esc(nm ? `${greetingForHour()}, ${nm}` : greetingForHour())}</span>
+            <span class="pill pill-neutral">Live Workspace Preview</span>
             <span class="pill pill-pos">${esc(humanizeLabel(th))}</span>
           </div>
-          <div class="onb-preview-val">${esc(fmtMoney(sampleNum, cur))}</div>
-          <div class="onb-preview-sub">Sample display in ${esc(cur)} · 1x Spot-only</div>`;
+          <div style="margin:12px 0;">
+            <div class="onb-preview-greet" style="font-size:17px;">${esc(nm ? `${greetingForHour()}, ${nm}` : greetingForHour())}</div>
+            <div class="onb-preview-sub" style="margin-top:4px;">Aras AI adapts live briefings to your local time and portfolio.</div>
+          </div>
+          <div>
+            <div class="onb-preview-val" style="font-size:28px;">${esc(fmtMoney(sampleNum, cur))}</div>
+            <div class="onb-preview-sub">Sample portfolio in ${esc(cur)} · Strict 1x Halal Spot only</div>
+          </div>`;
       };
       paintStep1Preview();
       $('#onbName').addEventListener('input', paintStep1Preview);
       $('#onbCur').addEventListener('change', paintStep1Preview);
+      $$('[data-quick-curr]', body).forEach(btn => {
+        btn.addEventListener('click', () => {
+          $('#onbCur').value = btn.dataset.quickCurr;
+          d.display_currency = btn.dataset.quickCurr;
+          paintStep1Preview();
+        });
+      });
       $('#onbTheme').addEventListener('change', () => {
         d.theme_mode = $('#onbTheme').value;
         applyTheme(d.theme_mode, true);
@@ -7057,31 +7514,95 @@ table.data-table {
       });
     } else if (step === 1) {
       body.innerHTML = `
-        <div class="stack-col-sm">
-          <p class="body-copy-sm">Choose your mode and safety boundaries. Watch the protection shield adjust live as you tune each limit.</p>
-          <div class="choice-grid">
-            <button type="button" class="choice-card ${d.execution_mode === 'testnet' ? 'selected' : ''}" data-pick-mode="testnet">
-              <strong>Testnet Practice</strong>
-              <span>Recommended start with zero real funds at risk.</span>
+        <div class="stack-col">
+          <div class="onb-mode-grid">
+            <button type="button" class="onb-mode-card ${d.autonomy_mode !== 'manual' ? 'selected' : ''}" data-pick-autonomy="autonomous">
+              <div class="onb-mode-top">
+                <span class="onb-mode-title">Autonomous Aras AI</span>
+                <span class="pill pill-pos">Recommended</span>
+              </div>
+              <div class="onb-mode-desc">Full autonomous Halal Spot finance manager. Aras AI dynamically selects entries, active exits, position sizing, and cash reserve.</div>
+              <ul class="onb-mode-list">
+                <li>Permanent 1x Spot-only &amp; 4-source Halal rules stay active</li>
+                <li>Adapts sizing and reserve as market regimes change</li>
+                <li>Updates you proactively as strategies evolve</li>
+              </ul>
             </button>
-            <button type="button" class="choice-card ${d.execution_mode === 'advisory' ? 'selected' : ''}" data-pick-mode="advisory">
-              <strong>Live Advisory</strong>
-              <span>Live monitoring where you approve every action.</span>
-            </button>
-            <button type="button" class="choice-card ${d.execution_mode === 'auto_guarded' ? 'selected' : ''}" data-pick-mode="auto_guarded">
-              <strong>Auto-Guarded Spot</strong>
-              <span>Starts safely paused until you arm your limits.</span>
+            <button type="button" class="onb-mode-card ${d.autonomy_mode === 'manual' ? 'selected' : ''}" data-pick-autonomy="manual">
+              <div class="onb-mode-top">
+                <span class="onb-mode-title">Manual Limits</span>
+                <span class="pill pill-neutral">User-Capped</span>
+              </div>
+              <div class="onb-mode-desc">Lock fixed percentage caps per coin, cash reserve floor, daily loss stop, and drawdown pause. Limits autonomous flexibility.</div>
+              <ul class="onb-mode-list">
+                <li>Aras AI strictly obeys your fixed percentage sliders</li>
+                <li>Best if you prefer explicit hard caps over AI discretion</li>
+                <li>Switch back to Autonomous anytime in Account</li>
+              </ul>
             </button>
           </div>
+          <div class="card card-compact stack-col-sm">
+            <div class="card-meta" style="font-weight:600;color:var(--c-ink);">Starting Environment</div>
+            <div class="choice-grid">
+              <button type="button" class="choice-card ${d.execution_mode === 'testnet' ? 'selected' : ''}" data-pick-mode="testnet">
+                <strong>Practice Lab (Testnet)</strong>
+                <span>Recommended start with zero real money at risk.</span>
+              </button>
+              <button type="button" class="choice-card ${d.execution_mode === 'advisory' ? 'selected' : ''}" data-pick-mode="advisory">
+                <strong>Live Advisory</strong>
+                <span>Live portfolio view where you approve every move.</span>
+              </button>
+              <button type="button" class="choice-card ${d.execution_mode === 'auto_guarded' ? 'selected' : ''}" data-pick-mode="auto_guarded">
+                <strong>Auto-Guarded Spot</strong>
+                <span>Starts safely paused until you arm execution.</span>
+              </button>
+            </div>
+          </div>
+        </div>`;
+      $$('[data-pick-autonomy]', body).forEach(btn => {
+        btn.addEventListener('click', () => {
+          d.autonomy_mode = btn.dataset.pickAutonomy;
+          $$('[data-pick-autonomy]', body).forEach(b => b.classList.toggle('selected', b === btn));
+        });
+      });
+      $$('[data-pick-mode]', body).forEach(btn => {
+        btn.addEventListener('click', () => {
+          d.execution_mode = btn.dataset.pickMode;
+          $$('[data-pick-mode]', body).forEach(b => b.classList.toggle('selected', b === btn));
+        });
+      });
+    } else if (step === 2) {
+      const autoHint = d.autonomy_mode !== 'manual'
+        ? '<div class="onb-detect-strip"><span><strong>Autonomous mode selected:</strong> these act as suggested fallback baselines. Click <em>Skip this step</em> if you want balanced defaults right away.</span><span class="pill pill-pos">Optional</span></div>'
+        : '<div class="onb-detect-strip"><span><strong>Manual Limits selected:</strong> choose a suggested profile below or fine-tune each limit directly.</span><span class="pill pill-neutral">Suggested Presets</span></div>';
+      body.innerHTML = `
+        <div class="stack-col-sm">
+          ${autoHint}
+          <div class="onb-suggest-bar">
+            <span class="card-meta" style="margin-right:4px;">Suggested profiles:</span>
+            ${Object.entries(ONB_RISK_PRESETS).map(([k, p]) => `<button type="button" class="onb-suggest-chip ${d.risk_preset === k ? 'active' : ''}" data-risk-preset="${k}">${esc(p.label)}</button>`).join('')}
+          </div>
           <div id="onbRiskShieldMotion"></div>
-          <div class="grid-2">
-            ${buildM3RangeHtml({ id: 'onbMaxCoin', label: 'Max Allocation per Coin', min: 1, max: 50, step: 0.5, value: d.max_coin_alloc_pct, unit: '%', accent: 'var(--ch-info)' })}
-            ${buildM3RangeHtml({ id: 'onbDaily', label: 'Daily Loss Stop', min: 0.5, max: 20, step: 0.5, value: d.daily_loss_stop_pct, unit: '%', accent: 'var(--ch-warn)' })}
-            ${buildM3RangeHtml({ id: 'onbDd', label: 'Max Drawdown Pause', min: 1, max: 40, step: 0.5, value: d.max_drawdown_pct, unit: '%', accent: 'var(--ch-neg)' })}
+          <div class="onb-risk-grid-2x2">
+            ${buildM3RangeHtml({ id: 'onbMaxCoin', label: 'Max Allocation per Coin', min: 2, max: 50, step: 0.5, value: d.max_coin_alloc_pct, unit: '%', accent: 'var(--ch-info)' })}
+            ${buildM3RangeHtml({ id: 'onbDaily', label: 'Daily Loss Stop', min: 0.5, max: 15, step: 0.5, value: d.daily_loss_stop_pct, unit: '%', accent: 'var(--ch-warn)' })}
+            ${buildM3RangeHtml({ id: 'onbDd', label: 'Max Drawdown Pause', min: 2, max: 35, step: 0.5, value: d.max_drawdown_pct, unit: '%', accent: 'var(--ch-neg)' })}
             ${buildM3RangeHtml({ id: 'onbRes', label: 'Cash Reserve Floor', min: 0, max: 80, step: 1, value: d.reserve_cash_pct, unit: '%', accent: 'var(--ch-pos)' })}
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="onbStrict">Shariah Screening Strictness</label>
+              <div class="cselect" id="onbStrict" data-aria-label="Shariah Screening Strictness"></div>
+            </div>
+            <div class="field">
+              <label for="onbNisab">Zakat Nisab Standard (354-day Lunar Hawl)</label>
+              <div class="cselect" id="onbNisab" data-aria-label="Zakat Nisab Standard"></div>
+            </div>
           </div>
         </div>`;
 
+      initCustomSelect($('#onbStrict'), STRICTNESS_OPTIONS, d.shariah_strictness);
+      initCustomSelect($('#onbNisab'), NISAB_OPTIONS, d.nisab_standard);
       initM3Ranges(body);
       const refreshOnbRisk = () => {
         renderRiskShieldWidget($('#onbRiskShieldMotion'), {
@@ -7095,90 +7616,108 @@ table.data-table {
       ['#onbMaxCoin', '#onbDaily', '#onbDd', '#onbRes'].forEach(sel => {
         $(sel).addEventListener('input', refreshOnbRisk);
       });
-      $$('[data-pick-mode]', body).forEach(btn => {
+      $$('[data-risk-preset]', body).forEach(btn => {
         btn.addEventListener('click', () => {
-          d.execution_mode = btn.dataset.pickMode;
-          $$('[data-pick-mode]', body).forEach(b => b.classList.toggle('selected', b === btn));
+          const key = btn.dataset.riskPreset;
+          const preset = ONB_RISK_PRESETS[key];
+          if (!preset) return;
+          d.risk_preset = key;
+          $('#onbMaxCoin').value = preset.maxCoin;
+          $('#onbDaily').value = preset.dailyStop;
+          $('#onbDd').value = preset.maxDd;
+          $('#onbRes').value = preset.reserve;
+          ['#onbMaxCoin', '#onbDaily', '#onbDd', '#onbRes'].forEach(sel => syncM3Range($(sel)));
+          $$('[data-risk-preset]', body).forEach(b => b.classList.toggle('active', b === btn));
+          refreshOnbRisk();
         });
       });
-    } else if (step === 2) {
+    } else if (step === 3) {
+      const rel = (app.state && app.state.system_reliability) || {};
+      const adapters = Array.isArray(rel.adapters) && rel.adapters.length
+        ? rel.adapters.map(a => `${a.interface} (${a.driver})`).join(', ')
+        : 'Auto-detected at runtime';
       body.innerHTML = `
         <div class="stack-col-sm">
-          <p class="body-copy-sm">1x Spot only, zero leverage, zero shorting, and zero interest are permanently enforced. Set your screening consensus and lunar Zakat cycle below.</p>
-          <div id="onbZakatMotion"></div>
-          <div class="grid-2">
-            <div class="field">
-              <label for="onbStrict">Screening Strictness</label>
-              <div class="cselect" id="onbStrict" data-aria-label="Screening Strictness"></div>
+          <div class="onb-detect-strip">
+            <span><strong>Auto-Detected Environment:</strong> ${esc(rel.os || 'Desktop OS')} · ${esc(rel.network_manager || 'OS Network Stack')} · ${esc(adapters)}</span>
+            <span class="pill pill-pos">${esc((rel.network_state || 'online').toUpperCase())}</span>
+          </div>
+          <div class="onb-toggle-card">
+            <div class="onb-toggle-copy">
+              <div class="onb-toggle-title">Keep Computer Awake While SBTA Runs</div>
+              <div class="onb-toggle-desc">Prevents your laptop from sleeping during active monitoring or Practice Lab runs. Uses your operating system's standard sleep inhibitor and releases automatically when closed.</div>
             </div>
-            <div class="field">
-              <label for="onbNisab">Zakat Nisab Standard</label>
-              <div class="cselect" id="onbNisab" data-aria-label="Zakat Nisab Standard"></div>
+            <label class="m3-switch" aria-label="Keep Computer Awake">
+              <input type="checkbox" id="onbKeepAwake" ${d.keep_awake_enabled ? 'checked' : ''}>
+              <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+            </label>
+          </div>
+          <div class="onb-toggle-card">
+            <div class="onb-toggle-copy">
+              <div class="onb-toggle-title">Auto Network Recovery (Suggested)</div>
+              <div class="onb-toggle-desc">Automatically detects your active network interface and driver on any computer, monitors connectivity, and refreshes stalled connections without rebooting your device.</div>
+            </div>
+            <label class="m3-switch" aria-label="Auto Network Recovery">
+              <input type="checkbox" id="onbAutoNet" ${d.auto_net_refresh_enabled ? 'checked' : ''}>
+              <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+            </label>
+          </div>
+        </div>`;
+    } else {
+      const picked = new Set(d.cycle_coins || []);
+      body.innerHTML = `
+        <div class="stack-col">
+          <div class="card card-compact stack-col-sm">
+            <div class="row-between">
+              <div>
+                <strong style="font-size:14px;color:var(--c-ink);">Exchange Connection (Optional)</strong>
+                <div class="card-meta">Encrypted directly on your device. Keep withdrawals disabled and enable Spot only.</div>
+              </div>
+              <span class="pill pill-neutral">Can connect later</span>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="onbProv">Exchange Network</label>
+                <div class="cselect" id="onbProv" data-aria-label="Exchange Network"></div>
+              </div>
+              <div class="field">
+                <label for="onbKey">API Key (Optional)</label>
+                <input class="input mono" id="onbKey" type="password" autocomplete="off" value="${esc(d.ex_key)}" placeholder="Leave blank to skip">
+              </div>
+              <div class="field" style="grid-column:1 / -1;">
+                <label for="onbSec">API Secret (Optional)</label>
+                <input class="input mono" id="onbSec" type="password" autocomplete="off" value="${esc(d.ex_secret)}" placeholder="Leave blank to skip">
+              </div>
             </div>
           </div>
-          ${buildM3RangeHtml({ id: 'onbHawl', label: 'Current Lunar Hawl Day (1 to 354)', min: 1, max: 354, step: 1, value: d.hawl_day, unit: '/354', accent: 'var(--ch-pos)' })}
-        </div>`;
-      initCustomSelect($('#onbStrict'), STRICTNESS_OPTIONS, d.shariah_strictness);
-      initCustomSelect($('#onbNisab'), NISAB_OPTIONS, d.nisab_standard);
-      initM3Ranges(body);
-
-      const refreshOnbZakat = () => {
-        const isGold = $('#onbNisab').value === 'gold_85g';
-        const hWrap = $('#onbHawl')?.closest('[data-m3-range]');
-        if (hWrap) {
-          hWrap.dataset.accent = isGold ? 'var(--ch-warn)' : 'var(--ch-pos)';
-          syncM3Range($('#onbHawl'));
-        }
-        renderZakatOrbitalWidget($('#onbZakatMotion'), {
-          hawlDay: $('#onbHawl').value,
-          hawlTotal: 354,
-          nisabStandard: $('#onbNisab').value
-        });
-      };
-      refreshOnbZakat();
-      $('#onbHawl').addEventListener('input', refreshOnbZakat);
-      $('#onbNisab').addEventListener('change', refreshOnbZakat);
-    } else if (step === 3) {
-      body.innerHTML = `
-        <div class="stack-col-sm">
-          <p class="body-copy-sm">Connect a Binance Testnet or Spot-only API key now to sync balances, or leave both fields blank to explore first and connect later.</p>
-          <div class="grid-2">
-            <div class="field">
-              <label for="onbProv">Exchange Network</label>
-              <div class="cselect" id="onbProv" data-aria-label="Exchange Network"></div>
+          <div class="card card-compact stack-col-sm">
+            <div class="row-between">
+              <strong style="font-size:14px;color:var(--c-ink);">Verified Halal Coins to Prioritize</strong>
+              <div class="onb-suggest-bar">
+                <button type="button" class="onb-suggest-chip" id="onbCoreCoinsBtn">Suggested Core 5</button>
+                <span class="pill pill-pos" id="onbCoinsCount">${picked.size} selected</span>
+              </div>
             </div>
-            <div class="onb-helper-card">
-              <div class="onb-helper-title">Encrypted On-Device</div>
-              <div class="onb-helper-desc">Enable Spot permissions only and keep withdrawals disabled.</div>
-            </div>
-            <div class="field">
-              <label for="onbKey">API Key (Optional)</label>
-              <input class="input mono" id="onbKey" type="password" autocomplete="off" value="${esc(d.ex_key)}" placeholder="Leave blank to skip">
-            </div>
-            <div class="field">
-              <label for="onbSec">API Secret (Optional)</label>
-              <input class="input mono" id="onbSec" type="password" autocomplete="off" value="${esc(d.ex_secret)}" placeholder="Leave blank to skip">
+            <div class="onb-coin-grid">
+              ${DEFAULT_HALAL_PICKS.map(sym => `
+                <button type="button" class="onb-coin-btn ${picked.has(sym) ? 'active' : ''}" data-onb-coin="${sym}">
+                  <span class="coin-cell">${coinIconSvg(sym, 20)}<span>${sym.replace(/USDT$/, '')}</span></span>
+                  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg>
+                </button>
+              `).join('')}
             </div>
           </div>
         </div>`;
       initCustomSelect($('#onbProv'), PROVIDER_OPTIONS, d.ex_provider);
-    } else {
-      const picked = new Set(d.cycle_coins || []);
-      body.innerHTML = `
-        <div class="stack-col-sm">
-          <div class="row-between">
-            <p class="body-copy-sm">Select the verified Halal Spot coins you want SBTA to track and prioritize.</p>
-            <span class="pill pill-pos" id="onbCoinsCount">${picked.size} selected</span>
-          </div>
-          <div class="onb-coin-grid">
-            ${DEFAULT_HALAL_PICKS.map(sym => `
-              <button type="button" class="onb-coin-btn ${picked.has(sym) ? 'active' : ''}" data-onb-coin="${sym}">
-                <span class="coin-cell">${coinIconSvg(sym, 20)}<span>${sym.replace(/USDT$/, '')}</span></span>
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg>
-              </button>
-            `).join('')}
-          </div>
-        </div>`;
+      const syncCoinPills = () => {
+        const set = new Set(d.cycle_coins);
+        $$('[data-onb-coin]', body).forEach(b => b.classList.toggle('active', set.has(b.dataset.onbCoin)));
+        $('#onbCoinsCount').textContent = `${set.size} selected`;
+      };
+      $('#onbCoreCoinsBtn')?.addEventListener('click', () => {
+        d.cycle_coins = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT', 'LINKUSDT'];
+        syncCoinPills();
+      });
       $$('[data-onb-coin]', body).forEach(btn => {
         btn.addEventListener('click', () => {
           const sym = btn.dataset.onbCoin;
@@ -7186,8 +7725,7 @@ table.data-table {
           if (set.has(sym)) set.delete(sym);
           else set.add(sym);
           d.cycle_coins = Array.from(set);
-          btn.classList.toggle('active', set.has(sym));
-          $('#onbCoinsCount').textContent = `${set.size} selected`;
+          syncCoinPills();
         });
       });
     }
@@ -7200,46 +7738,30 @@ table.data-table {
       d.display_currency = $('#onbCur')?.value || 'USD';
       d.theme_mode = $('#onbTheme')?.value || 'dark';
       applyTheme(d.theme_mode, false);
-    } else if (app.onbStep === 1) {
+    } else if (app.onbStep === 2) {
       d.max_coin_alloc_pct = Number($('#onbMaxCoin')?.value || 15);
       d.daily_loss_stop_pct = Number($('#onbDaily')?.value || 2.5);
       d.max_drawdown_pct = Number($('#onbDd')?.value || 8);
       d.reserve_cash_pct = Number($('#onbRes')?.value || 20);
-    } else if (app.onbStep === 2) {
       d.shariah_strictness = $('#onbStrict')?.value || 'strict';
       d.nisab_standard = $('#onbNisab')?.value || 'silver_595g';
-      d.hawl_day = Number($('#onbHawl')?.value || 1);
     } else if (app.onbStep === 3) {
+      d.keep_awake_enabled = Boolean($('#onbKeepAwake')?.checked);
+      d.auto_net_refresh_enabled = Boolean($('#onbAutoNet')?.checked);
+    } else if (app.onbStep === 4) {
       d.ex_provider = $('#onbProv')?.value || 'binance_testnet';
       d.ex_key = ($('#onbKey')?.value || '').trim();
       d.ex_secret = ($('#onbSec')?.value || '').trim();
     }
   }
 
-  $('#onbBackBtn').addEventListener('click', () => {
-    if (app.onbStep === 0) {
-      dismissOnboarding();
-      return;
-    }
-    captureOnboardingStep();
-    app.onbStep -= 1;
-    renderOnboardingStep();
-  });
-
-  $('#onbNextBtn').addEventListener('click', async () => {
-    captureOnboardingStep();
-    if (app.onbStep < 4) {
-      app.onbStep += 1;
-      renderOnboardingStep();
-      return;
-    }
-
+  async function finishOnboarding(skipKeys = false) {
     const btn = $('#onbNextBtn');
     btn.disabled = true;
     btn.textContent = 'Saving...';
     const d = app.onbDraft;
     try {
-      if (d.ex_key) {
+      if (!skipKeys && d.ex_key) {
         await apiJson('/api/vault/store', {
           method: 'POST',
           body: JSON.stringify({
@@ -7258,7 +7780,10 @@ table.data-table {
           user_name: d.user_name,
           display_currency: d.display_currency,
           theme_mode: d.theme_mode,
+          autonomy_mode: d.autonomy_mode,
           execution_mode: d.execution_mode,
+          keep_awake_enabled: d.keep_awake_enabled,
+          auto_net_refresh_enabled: d.auto_net_refresh_enabled,
           bot_paused: true,
           max_coin_alloc_pct: d.max_coin_alloc_pct,
           daily_loss_stop_pct: d.daily_loss_stop_pct,
@@ -7272,9 +7797,9 @@ table.data-table {
       });
       if (res.state) app.state = res.state;
       renderAll();
-      // Gentle M3 Expressive spring completion celebration before closing cleanly
       const body = $('#onbStepBody');
       const greetName = d.user_name ? `, ${d.user_name}` : '';
+      const modeDesc = d.autonomy_mode === 'manual' ? 'Manual Limits' : 'Autonomous Aras AI';
       body.innerHTML = `
         <div class="onb-celebration">
           <span class="celeb-badge" aria-hidden="true">
@@ -7282,18 +7807,44 @@ table.data-table {
               <path class="celeb-check-path" d="M9.5 18.5l5.8 5.8 11.4-12.2"/>
             </svg>
           </span>
-          <div class="modal-title">You are all set${esc(greetName)}</div>
-          <p class="body-copy-sm">Your 1x Spot-only guardrails, Shariah consensus, and ${esc(d.display_currency)} desk are active.</p>
+          <div class="onb-fs-title" style="font-size:22px;">You are all set${esc(greetName)}</div>
+          <p class="body-copy-sm">${esc(modeDesc)}, 1x Spot-only Shariah protection, and your ${esc(d.display_currency)} workspace are ready.</p>
         </div>`;
       setTimeout(() => closeModal('onboardingModal'), reducedMotionQuery.matches ? 10 : 620);
-      showToast('SBTA personalized and ready', 'pos');
-      if (d.ex_key) syncBinanceNow();
+      showToast('SBTA workspace ready', 'pos');
+      if (!skipKeys && d.ex_key) syncBinanceNow();
     } catch (e) {
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Finish Setup';
+      btn.textContent = 'Launch SBTA';
     }
+  }
+
+  $('#onbBackBtn').addEventListener('click', () => {
+    if (app.onbStep === 0) return;
+    captureOnboardingStep();
+    app.onbStep -= 1;
+    renderOnboardingStep();
+  });
+
+  $('#onbSkipStepBtn').addEventListener('click', async () => {
+    if (app.onbStep < 4) {
+      app.onbStep += 1;
+      renderOnboardingStep();
+      return;
+    }
+    await finishOnboarding(true);
+  });
+
+  $('#onbNextBtn').addEventListener('click', async () => {
+    captureOnboardingStep();
+    if (app.onbStep < 4) {
+      app.onbStep += 1;
+      renderOnboardingStep();
+      return;
+    }
+    await finishOnboarding(false);
   });
 
   // ======================== DATA LOADING & LIVE WEBSOCKET ========================
@@ -7323,6 +7874,16 @@ table.data-table {
     populateAccountForms();
   }
 
+  async function loadArasBriefing(force = false) {
+    try {
+      const b = await apiJson(force ? '/api/aras/briefing?force=true' : '/api/aras/briefing');
+      if (b && b.ok) {
+        app.briefing = b;
+        if (app.activePage === 'overview') renderOverview();
+      }
+    } catch {}
+  }
+
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     try {
@@ -7333,6 +7894,24 @@ table.data-table {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'state_changed' || msg.type === 'state_updated' || msg.type === 'layout_changed' || msg.type === 'compliance_flip') {
             loadState().catch(() => {});
+            if (msg.reason === 'profile_update' || msg.reason === 'testnet_cycle') {
+              loadArasBriefing(true).catch(() => {});
+            }
+          } else if (msg.type === 'aras_proactive_note' && msg.content) {
+            app.chatMessages = app.chatMessages || [];
+            app.chatMessages.push({
+              role: 'assistant',
+              content: msg.content,
+              mode: 'proactive_companion',
+              ts_iso: msg.ts_iso || new Date().toISOString(),
+              citations: []
+            });
+            renderChatMessages();
+            const box = $('#arasMessages');
+            if (box) box.scrollTop = box.scrollHeight;
+            if ($('#arasDrawer') && $('#arasDrawer').classList.contains('collapsed')) {
+              showToast(`Aras AI: ${String(msg.content).slice(0, 96)}`, 'pos');
+            }
           }
         } catch {}
       };
@@ -7366,6 +7945,7 @@ table.data-table {
   (async () => {
     try {
       await loadState();
+      loadArasBriefing(false);
       loadTickers();
       loadChatHistory();
       loadStatement();

@@ -72,8 +72,8 @@ cat > "${DEB_ROOT}/usr/share/applications/sbta-live.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=SBTA
-GenericName=Halal Finance & Spot Algorithm Control Center
-Comment=SBTA Standalone Rust Desktop Finance Manager, AES-256-GCM Vault, 4-Source Halal Screener & Algorithm Evolution
+GenericName=Halal Spot Crypto Desktop Manager
+Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=/usr/bin/sbta-live
 Icon=sbta-live-hig-v3
 StartupWMClass=sbta-live
@@ -92,11 +92,10 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Depends: libsqlite3-0, libwebkit2gtk-4.1-0, libgtk-3-0
 Maintainer: SBTA Engineering <security@proaras.app>
-Description: SBTA standalone desktop Halal Finance & Algorithm Evolution
- Pure Rust standalone desktop application featuring AES-256-GCM air-gapped
- secret vault, Two-Layer 0.0000 AED reconciler, sub-1ms Shariah pre-trade
- veto, daily 4-source Halal screener, local AI advisor, and per-coin
- multi-horizon news-regime algorithm evolution.
+Description: SBTA Halal Spot crypto desktop manager and private Aras AI
+ Standalone desktop software with encrypted local key storage, exact Spot
+ accounting, automatic Shariah compliance protection, daily four-source Halal
+ screening, Lunar Zakat tracking, and private on-device Aras AI.
 EOF
 
 DEB_NAME="sbta_${VERSION}_amd64.deb"
@@ -136,8 +135,8 @@ cat > "${TMP_DESK}" <<DESK
 [Desktop Entry]
 Type=Application
 Name=SBTA
-GenericName=Halal Finance & Spot Algorithm Control Center
-Comment=SBTA Standalone Rust Desktop Finance Manager, Air-Gapped Vault & 4-Source Halal Screener
+GenericName=Halal Spot Crypto Desktop Manager
+Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=${HOME}/.local/bin/sbta-live
 Icon=${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live-hig-v3.png
 StartupWMClass=sbta-live
@@ -194,8 +193,8 @@ cat > "${TMP_LOCAL_DESK}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=SBTA
-GenericName=Halal Finance & Spot Algorithm Control Center
-Comment=SBTA Standalone Rust Desktop Finance Manager, Air-Gapped Vault, 4-Source Halal Screener & Algorithm Evolution
+GenericName=Halal Spot Crypto Desktop Manager
+Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=${LOCAL_BIN}/sbta-live
 Icon=${LOCAL_ICONS_512}/sbta-live-hig-v3.png
 StartupWMClass=sbta-live
@@ -226,11 +225,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "SBTA v3.0.0 transparent native Rust desktop shell (WebKitGTK) with 16px Apple-HIG rounded corners, 8-direction edge/corner resizing, clean HIG squircle app icon, and Light/Dark/Auto toggle",
-    "Aras AI local assistant (Qwen3-4B Q4_K_M) with shared inference engine, SSE live token streaming, prompt KV caching, Rust Fact/Math Guard, and AES-256-GCM Secret Vault",
-    "Pure-Rust 24/7 Autonomous Binance Spot Testnet Lab comparing Aras AI Evolving vs Frozen Twin vs BTC Buy & Hold with causal post-mortems",
-    "Real-time News Radar (CoinDesk, CoinTelegraph, Decrypt, Binance) with neutral source tags, semantic sentiment badges, and live SC Malaysia SAC + SharifBot AAOIFI screening",
-    "Guided 5-step onboarding with live Risk Shield and 354-day lunar Zakat orbital motion graphics, custom Apple-HIG dropdowns, multi-currency FX conversion, and exact Two-Layer SQLite WAL accounting"
+    "Full-screen guided onboarding with smart suggested risk presets, optional skip controls, and Autonomous vs. Manual setup right from the start",
+    "Alive on-device Aras AI with live time-aware briefings, proactive strategy updates, lower memory usage with automatic idle sleep, and automatic key protection",
+    "Built-in Device Continuity with cross-platform Keep Computer Awake and hardware-aware Auto Network Recovery without reboots",
+    "Autonomous Binance Spot Testnet practice lab with dual-polarity experience memory, optional manual override controls in Account, and live benchmark comparisons",
+    "Real-time News Radar, daily four-source Halal screening, 354-day Lunar Zakat tracking, multi-currency conversion, and Light / Dark / Auto appearance modes"
   ],
   "artifacts": [
     {
@@ -253,8 +252,8 @@ cat > "${RAW_MANIFEST}" <<EOF
     },
     {
       "name": "${ZIP_NAME}",
-      "os": "desktop",
-      "arch": "portable",
+      "os": "linux",
+      "arch": "x64",
       "format": "zip",
       "size_bytes": ${ZIP_SIZE},
       "sha256": "${ZIP_SHA}",
@@ -265,14 +264,16 @@ cat > "${RAW_MANIFEST}" <<EOF
 EOF
 
 SEED_FILE="${SBTA_SIGN_SEED_FILE:-${HOME}/.config/sbta/release-signing.seed}"
-if [[ ! -f "${SEED_FILE}" ]]; then
+MANIFEST_OUT="${DOWNLOADS_DIR}/release-manifest.json"
+if [[ -f "${SEED_FILE}" ]]; then
+  SIGN_SEED_HEX="$(tr -d '[:space:]' < "${SEED_FILE}")"
+  SBTA_SIGN_SEED_HEX="${SIGN_SEED_HEX}" "${BIN_SRC}" --sign-manifest "${RAW_MANIFEST}" "${MANIFEST_OUT}"
+elif [[ "${CI:-}" == "true" ]]; then
+  cp -f "${RAW_MANIFEST}" "${MANIFEST_OUT}"
+else
   echo "error: signing seed missing at ${SEED_FILE}" >&2
   exit 1
 fi
-SIGN_SEED_HEX="$(tr -d '[:space:]' < "${SEED_FILE}")"
-
-MANIFEST_OUT="${DOWNLOADS_DIR}/release-manifest.json"
-SBTA_SIGN_SEED_HEX="${SIGN_SEED_HEX}" "${BIN_SRC}" --sign-manifest "${RAW_MANIFEST}" "${MANIFEST_OUT}"
 
 if [[ -n "${SBTA_WEBSITE_DOWNLOADS_DIR}" ]]; then
   mkdir -p "${SBTA_WEBSITE_DOWNLOADS_DIR}"

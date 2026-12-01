@@ -18,9 +18,10 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const MODEL_CANDIDATES: &[&str] = &[
     "Qwen3-4B-Q4_K_M.gguf",
@@ -48,10 +49,24 @@ pub struct SharedInferEndpoint {
 pub struct TradePlanJson {
     pub action: String,
     pub alloc_bps: i64,
+    #[serde(default = "default_target_reserve_bps")]
+    pub target_reserve_bps: i64,
     pub stop_loss_bps: i64,
     pub take_profit_bps: i64,
     pub next_move_if_up: String,
     pub next_move_if_down: String,
+    pub rationale: String,
+}
+
+fn default_target_reserve_bps() -> i64 {
+    2000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionDecisionJson {
+    pub action: String,
+    pub trim_pct: i64,
+    pub new_stop_loss_bps: i64,
     pub rationale: String,
 }
 
@@ -213,8 +228,20 @@ struct LastTimings {
 pub struct QwenHarness {
     worker: Mutex<Option<WorkerHandle>>,
     spawn_gate: AsyncMutex<()>,
+    infer_slot: Arc<Semaphore>,
+    interactive_waiters: Arc<AtomicUsize>,
     timings: Mutex<LastTimings>,
     http: reqwest::Client,
+}
+
+struct InteractiveGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for InteractiveGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Drop for QwenHarness {
@@ -268,8 +295,37 @@ impl QwenHarness {
         Self {
             worker: Mutex::new(None),
             spawn_gate: AsyncMutex::new(()),
+            infer_slot: Arc::new(Semaphore::new(1)),
+            interactive_waiters: Arc::new(AtomicUsize::new(0)),
             timings: Mutex::new(LastTimings::default()),
             http,
+        }
+    }
+
+    async fn acquire_slot(&self, interactive: bool) -> Result<OwnedSemaphorePermit, String> {
+        if interactive {
+            self.interactive_waiters.fetch_add(1, Ordering::SeqCst);
+            let _guard = InteractiveGuard {
+                counter: Arc::clone(&self.interactive_waiters),
+            };
+            self.infer_slot
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "inference slot closed".to_string())
+        } else {
+            // Yield to interactive user chat whenever a user turn is waiting
+            for _ in 0..80 {
+                if self.interactive_waiters.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.infer_slot
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "inference slot closed".to_string())
         }
     }
 
@@ -439,16 +495,23 @@ impl QwenHarness {
         };
         let lora_active = lora_path.is_some();
         if let Ok(mut guard) = self.worker.lock() {
-            *guard = Some(WorkerHandle::Attached(AttachedWorker {
-                port: ep.port,
-                pid: ep.pid,
-                model_path: model_path.to_path_buf(),
-                lora_path: lora_path.map(Path::to_path_buf),
-                threads,
-                started_by_pid: ep.started_by_pid,
-                endpoint_path: path.to_path_buf(),
-                is_shared_default,
-            }));
+            // Never overwrite an already-live Owned worker handle with Attached (prevents child handle leak)
+            let keep_existing = match guard.as_mut() {
+                Some(WorkerHandle::Owned(w)) => w.child.try_wait().ok().flatten().is_none(),
+                _ => false,
+            };
+            if !keep_existing {
+                *guard = Some(WorkerHandle::Attached(AttachedWorker {
+                    port: ep.port,
+                    pid: ep.pid,
+                    model_path: model_path.to_path_buf(),
+                    lora_path: lora_path.map(Path::to_path_buf),
+                    threads,
+                    started_by_pid: ep.started_by_pid,
+                    endpoint_path: path.to_path_buf(),
+                    is_shared_default,
+                }));
+            }
         }
         Some((ep.port, ep.pid, model_path.to_path_buf(), lora_active, threads))
     }
@@ -481,9 +544,9 @@ impl QwenHarness {
             }
         };
         if let Some(info) = existing {
-            if self.health_check(info.0).await {
-                return Ok(info);
-            }
+            // Process is already verified alive and model-matched in this process.
+            // Never spawn a duplicate worker just because CPU prefill delayed `/health` > 800ms.
+            return Ok(info);
         }
 
         // Fast path 2: check existing shared endpoint file(s) without acquiring spawn lock
@@ -509,6 +572,21 @@ impl QwenHarness {
 
         // Slow path: serialize within this process AND across processes via lockfile
         let _in_proc_guard = self.spawn_gate.lock().await;
+
+        // Re-check our in-memory worker AFTER acquiring `spawn_gate` (another request in this
+        // same process may have just finished spawning while we waited!)
+        {
+            let mut guard = self
+                .worker
+                .lock()
+                .map_err(|_| "harness mutex poisoned".to_string())?;
+            if let Some(w) = guard.as_mut() {
+                if w.matches_model(&model_path, lora_path.as_deref()) && w.is_process_alive() {
+                    return Ok(w.info());
+                }
+            }
+        }
+
         let _file_lock = acquire_spawn_lock(&primary_ep_path).await?;
 
         // Re-check endpoint file(s) AFTER acquiring locks (another process may have just finished spawning)
@@ -575,6 +653,17 @@ impl QwenHarness {
                 .port()
         };
 
+        let ctx_size = std::env::var("SBTA_INFER_CTX")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1536, 8192))
+            .unwrap_or(3072);
+        let idle_sleep_secs = std::env::var("SBTA_INFER_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .map(|v| v.clamp(60, 86_400))
+            .unwrap_or(600);
+
         let mut cmd = Command::new(&bin);
         cmd.arg("-m")
             .arg(&model_path)
@@ -584,26 +673,30 @@ impl QwenHarness {
                 "--port",
                 &port.to_string(),
                 "--ctx-size",
-                "4096",
+                &ctx_size.to_string(),
                 "--threads",
                 &threads.to_string(),
                 "--threads-batch",
                 &threads_batch.to_string(),
                 "--batch-size",
-                "512",
-                "--ubatch-size",
                 "256",
+                "--ubatch-size",
+                "128",
                 "--cache-type-k",
-                "q8_0",
+                "q4_0",
                 "--cache-type-v",
-                "q8_0",
+                "q4_0",
                 "--flash-attn",
                 "on",
+                "--load-mode",
+                "none",
                 "--parallel",
-                "2",
+                "1",
                 "--cache-prompt",
                 "--slot-prompt-similarity",
                 "0.5",
+                "--sleep-idle-seconds",
+                &idle_sleep_secs.to_string(),
                 "--no-webui",
                 "--reasoning-budget",
                 "0",
@@ -677,7 +770,7 @@ impl QwenHarness {
         match self
             .http
             .get(&url)
-            .timeout(Duration::from_millis(800))
+            .timeout(Duration::from_millis(2500))
             .send()
             .await
         {
@@ -763,6 +856,7 @@ impl QwenHarness {
         enable_thinking: bool,
         temperature: f64,
     ) -> Result<HarnessCompletion, String> {
+        let _permit = self.acquire_slot(true).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = model_path
@@ -794,6 +888,7 @@ impl QwenHarness {
         temperature: f64,
         delta_tx: mpsc::Sender<String>,
     ) -> Result<HarnessCompletion, String> {
+        let _permit = self.acquire_slot(true).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = model_path
@@ -989,6 +1084,7 @@ impl QwenHarness {
         system: &str,
         user: &str,
     ) -> Result<(AlgoProposalJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(false).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = model_path
@@ -1061,6 +1157,7 @@ impl QwenHarness {
         user: &str,
         max_cap_bps: i64,
     ) -> Result<(TradePlanJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(false).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = model_path
@@ -1073,14 +1170,15 @@ impl QwenHarness {
             "type": "object",
             "additionalProperties": false,
             "required": [
-                "action", "alloc_bps", "stop_loss_bps", "take_profit_bps",
+                "action", "alloc_bps", "target_reserve_bps", "stop_loss_bps", "take_profit_bps",
                 "next_move_if_up", "next_move_if_down", "rationale"
             ],
             "properties": {
                 "action": { "type": "string", "enum": ["BUY_SPOT", "WAIT_CASH", "EXIT_SPOT"] },
-                "alloc_bps": { "type": "integer", "minimum": 0, "maximum": max_cap_bps.clamp(200, 2000) },
-                "stop_loss_bps": { "type": "integer", "minimum": 0, "maximum": 500 },
-                "take_profit_bps": { "type": "integer", "minimum": 0, "maximum": 1600 },
+                "alloc_bps": { "type": "integer", "minimum": 0, "maximum": max_cap_bps.clamp(200, 5000) },
+                "target_reserve_bps": { "type": "integer", "minimum": 500, "maximum": 9000 },
+                "stop_loss_bps": { "type": "integer", "minimum": 0, "maximum": 800 },
+                "take_profit_bps": { "type": "integer", "minimum": 0, "maximum": 2500 },
                 "next_move_if_up": { "type": "string", "minLength": 8, "maxLength": 140 },
                 "next_move_if_down": { "type": "string", "minLength": 8, "maxLength": 140 },
                 "rationale": { "type": "string", "minLength": 10, "maxLength": 160 }
@@ -1091,7 +1189,7 @@ impl QwenHarness {
             "model": &model_label,
             "stream": false,
             "cache_prompt": true,
-            "max_tokens": 220,
+            "max_tokens": 240,
             "temperature": 0.15,
             "top_p": 0.85,
             "response_format": {
@@ -1115,12 +1213,68 @@ impl QwenHarness {
         Ok((parsed, comp))
     }
 
+    /// Strict JSON-Schema constrained active position review (HOLD / TRIM / EXIT_SPOT / TRAIL_TIGHT).
+    pub async fn propose_position_decision_json(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> Result<(PositionDecisionJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(false).await?;
+        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = model_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Aras-AI-4B-Q4_K_M")
+            .to_string();
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action", "trim_pct", "new_stop_loss_bps", "rationale"],
+            "properties": {
+                "action": { "type": "string", "enum": ["HOLD", "TRIM", "EXIT_SPOT", "TRAIL_TIGHT"] },
+                "trim_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+                "new_stop_loss_bps": { "type": "integer", "minimum": -500, "maximum": 800 },
+                "rationale": { "type": "string", "minLength": 10, "maxLength": 160 }
+            }
+        });
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": 180,
+            "temperature": 0.15,
+            "top_p": 0.85,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "position_decision",
+                    "strict": true,
+                    "schema": schema
+                }
+            },
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": system },
+                { "role": "user", "content": user }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let parsed: PositionDecisionJson = serde_json::from_str(comp.text.trim())
+            .map_err(|e| format!("PositionDecision JSON parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
     /// Strict JSON-Schema news-type, intensity (0-10), direction & Shariah impact classifier.
     pub async fn classify_news_json(
         &self,
         symbol: &str,
         headline: &str,
     ) -> Result<(NewsClassificationJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(false).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = model_path
