@@ -338,7 +338,12 @@ impl QwenHarness {
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let sibling = dir.join("sbta-infer");
+                let bin_name = if cfg!(target_os = "windows") {
+                    "sbta-infer.exe"
+                } else {
+                    "sbta-infer"
+                };
+                let sibling = dir.join(bin_name);
                 if sibling.is_file() {
                     return Some(sibling);
                 }
@@ -375,6 +380,18 @@ impl QwenHarness {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
                 search_dirs.push(PathBuf::from(trimmed).join(".local/share/sbta/models"));
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join("sbta").join("models"));
+            }
+        }
+        if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+            let trimmed = localappdata.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join("sbta").join("models"));
             }
         }
         if let Ok(exe) = std::env::current_exe() {

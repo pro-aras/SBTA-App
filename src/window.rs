@@ -32,6 +32,7 @@ use tao::platform::unix::WindowExtUnix;
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
 
+#[cfg(target_os = "linux")]
 const TRANSPARENT_SHELL_CSS: &str = "\
 window.sbta-transparent-shell, \
 window.sbta-transparent-shell.background, \
@@ -301,7 +302,14 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
                     *control_flow = ControlFlow::Exit;
                 }
                 WindowCommand::OpenExternal(target) => {
-                    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+                    #[cfg(target_os = "windows")]
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &target])
+                        .spawn();
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("open").arg(&target).spawn();
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
                 }
             },
             _ => {}

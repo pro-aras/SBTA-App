@@ -136,6 +136,10 @@ pub struct TrackSummary {
     pub mean_skill_alpha_bps: f64,
 }
 
+fn default_start_equity() -> f64 {
+    START_EQUITY_USD
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestnetLabStatus {
     pub ok: bool,
@@ -147,6 +151,8 @@ pub struct TestnetLabStatus {
     pub autonomy_mode: String,
     #[serde(default)]
     pub cmm_trained: bool,
+    #[serde(default = "default_start_equity")]
+    pub start_equity_usd: f64,
     pub cycles_completed: i64,
     pub evolution_generation: i64,
     pub real_testnet_orders: i64,
@@ -263,6 +269,7 @@ impl TestnetLab {
         .map_err(|e| format!("failed initializing testnet_lab schema: {e}"))?;
 
         let defaults = [
+            ("start_equity_usd", format!("{START_EQUITY_USD:.4}")),
             ("evolving_cash_usd", format!("{START_EQUITY_USD:.4}")),
             ("evolving_peak_usd", format!("{START_EQUITY_USD:.4}")),
             ("frozen_cash_usd", format!("{START_EQUITY_USD:.4}")),
@@ -537,6 +544,7 @@ impl TestnetLab {
                 },
             );
         }
+        let _ = self.set_practice_budget(profile.practice_budget_usd);
 
         self.manage_open_positions(
             &price_lookup,
@@ -1643,6 +1651,7 @@ impl TestnetLab {
             model_loaded: self.get_meta_str(&c, "last_model_loaded", "Qwen3-4B-Q4_K_M"),
             autonomy_mode: self.get_meta_str(&c, "last_autonomy_mode", "autonomous"),
             cmm_trained: self.get_meta_str(&c, "last_cmm_trained", "false") == "true",
+            start_equity_usd: round2(self.get_meta_f64(&c, "start_equity_usd", START_EQUITY_USD).max(100.0)),
             cycles_completed: self.get_meta_i64(&c, "cycles_completed", 0),
             evolution_generation: self.get_meta_i64(&c, "evolution_generation", 1),
             real_testnet_orders: self.get_meta_i64(&c, "real_testnet_orders", 0),
@@ -1659,7 +1668,44 @@ impl TestnetLab {
         })
     }
 
+    /// Resizes the Practice Lab capital budget cleanly (from $100 up to full synced Testnet wallet)
+    /// while preserving all learned strategies, evolution generation, and historical lessons.
+    pub fn set_practice_budget(&self, new_budget_usd: f64) -> Result<f64, String> {
+        let target = (new_budget_usd.clamp(100.0, 10_000_000.0) * 100.0).round() / 100.0;
+        let c = self.conn()?;
+        let old_start = self
+            .get_meta_f64(&c, "start_equity_usd", START_EQUITY_USD)
+            .max(100.0);
+        if (target - old_start).abs() < 0.01 {
+            return Ok(round2(old_start));
+        }
+        let delta = target - old_start;
+        for (track, cash_key, peak_key) in [
+            ("evolving", "evolving_cash_usd", "evolving_peak_usd"),
+            ("frozen", "frozen_cash_usd", "frozen_peak_usd"),
+        ] {
+            let old_cash = self.get_meta_f64(&c, cash_key, old_start);
+            let holdings: f64 = c
+                .query_row(
+                    "SELECT COALESCE(SUM(qty * current_px), 0.0) FROM lab_positions WHERE track = ?1",
+                    params![track],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0.0);
+            let new_cash = (old_cash + delta).max(0.0);
+            let new_eq = new_cash + holdings;
+            let new_peak = new_eq.max(target);
+            self.set_meta(&c, cash_key, &format!("{new_cash:.4}"));
+            self.set_meta(&c, peak_key, &format!("{new_peak:.4}"));
+        }
+        self.set_meta(&c, "start_equity_usd", &format!("{target:.4}"));
+        Ok(round2(target))
+    }
+
     fn build_track_summary(&self, c: &Connection, track: &str) -> Result<TrackSummary, String> {
+        let start_eq = self
+            .get_meta_f64(c, "start_equity_usd", START_EQUITY_USD)
+            .max(100.0);
         let cash_key = if track == "evolving" {
             "evolving_cash_usd"
         } else {
@@ -1670,8 +1716,8 @@ impl TestnetLab {
         } else {
             "frozen_peak_usd"
         };
-        let cash = self.get_meta_f64(c, cash_key, START_EQUITY_USD);
-        let peak = self.get_meta_f64(c, peak_key, START_EQUITY_USD);
+        let cash = self.get_meta_f64(c, cash_key, start_eq);
+        let peak = self.get_meta_f64(c, peak_key, start_eq);
         let holdings: f64 = c
             .query_row(
                 "SELECT COALESCE(SUM(qty * current_px), 0.0) FROM lab_positions WHERE track = ?1",
@@ -1708,7 +1754,7 @@ impl TestnetLab {
         } else {
             0.0
         };
-        let ret_pct = ((eq - START_EQUITY_USD) / START_EQUITY_USD) * 100.0;
+        let ret_pct = ((eq - start_eq) / start_eq) * 100.0;
         Ok(TrackSummary {
             cash_usd: round2(cash),
             holdings_usd: round2(holdings),
@@ -2044,6 +2090,34 @@ mod tests {
         assert_eq!(neg.len(), 1);
         assert_eq!(pos[0].skill_alpha_bps, 280);
         assert_eq!(neg[0].skill_alpha_bps, -260);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn practice_budget_resizes_up_and_down_preserving_history() {
+        let dir = std::env::temp_dir().join(format!("sbta_budget_test_{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lab = TestnetLab::open(&dir).expect("open lab");
+        // Simulate +$22.37 profit on $2,000 start
+        {
+            let c = lab.conn().expect("conn");
+            lab.set_meta(&c, "evolving_cash_usd", "2022.3700");
+        }
+        // Scale up to $10,000 -> evolving cash becomes $10,022.37 (+0.22% return on $10k)
+        assert_eq!(lab.set_practice_budget(10_000.0).expect("scale up"), 10_000.0);
+        {
+            let c = lab.conn().expect("conn");
+            let s = lab.build_track_summary(&c, "evolving").expect("summary");
+            assert!((s.equity_usd - 10_022.37).abs() < 0.02, "eq={}", s.equity_usd);
+            assert!(s.drawdown_pct == 0.0);
+        }
+        // Scale down to $500 -> evolving cash becomes $522.37
+        assert_eq!(lab.set_practice_budget(500.0).expect("scale down"), 500.0);
+        {
+            let c = lab.conn().expect("conn");
+            let s = lab.build_track_summary(&c, "evolving").expect("summary");
+            assert!((s.equity_usd - 522.37).abs() < 0.02, "eq={}", s.equity_usd);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1432,6 +1432,7 @@ fn try_apply_declarative_harness_request(msg: &str, ledger: &LedgerDb) -> Option
                     autonomy_mode: None,
                     keep_awake_enabled: None,
                     auto_net_refresh_enabled: None,
+                    practice_budget_usd: None,
                     bot_paused: None,
                     max_coin_alloc_pct: None,
                     daily_loss_stop_pct: None,

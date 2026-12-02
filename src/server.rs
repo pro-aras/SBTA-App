@@ -409,6 +409,11 @@ async fn api_profile_update(
             st.brain.invalidate_briefing_cache();
             st.system_guard
                 .apply_preferences(p.keep_awake_enabled, p.auto_net_refresh_enabled);
+            if req.practice_budget_usd.is_some() {
+                if let Ok(lab) = TestnetLab::open(st.vault.vault_dir()) {
+                    let _ = lab.set_practice_budget(p.practice_budget_usd);
+                }
+            }
             if let Some(paused) = req.bot_paused {
                 let _ = st.ledger.record_decision(
                     "ACCOUNT",
@@ -446,6 +451,12 @@ async fn api_profile_update(
                     diffs.push(format!(
                         "AI management mode changed from {} to {}",
                         old.autonomy_mode, p.autonomy_mode
+                    ));
+                }
+                if (old.practice_budget_usd - p.practice_budget_usd).abs() >= 1.0 {
+                    diffs.push(format!(
+                        "Practice Lab budget resized from ${:.0} to ${:.0}",
+                        old.practice_budget_usd, p.practice_budget_usd
                     ));
                 }
                 if old.bot_paused != p.bot_paused {

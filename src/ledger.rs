@@ -244,6 +244,8 @@ pub struct UserProfile {
     pub keep_awake_enabled: bool,
     #[serde(default = "default_auto_net_refresh")]
     pub auto_net_refresh_enabled: bool,
+    #[serde(default = "default_practice_budget_usd")]
+    pub practice_budget_usd: f64,
     pub bot_paused: bool,
     pub max_coin_alloc_pct: f64,
     pub daily_loss_stop_pct: f64,
@@ -263,6 +265,10 @@ fn default_auto_net_refresh() -> bool {
     true
 }
 
+fn default_practice_budget_usd() -> f64 {
+    2000.0
+}
+
 impl Default for UserProfile {
     fn default() -> Self {
         Self {
@@ -274,6 +280,7 @@ impl Default for UserProfile {
             autonomy_mode: "autonomous".to_string(),
             keep_awake_enabled: false,
             auto_net_refresh_enabled: true,
+            practice_budget_usd: 2000.0,
             bot_paused: true,
             max_coin_alloc_pct: 15.0,
             daily_loss_stop_pct: 2.5,
@@ -307,6 +314,7 @@ pub struct UpdateProfileRequest {
     pub autonomy_mode: Option<String>,
     pub keep_awake_enabled: Option<bool>,
     pub auto_net_refresh_enabled: Option<bool>,
+    pub practice_budget_usd: Option<f64>,
     pub bot_paused: Option<bool>,
     pub max_coin_alloc_pct: Option<f64>,
     pub daily_loss_stop_pct: Option<f64>,
@@ -1907,6 +1915,13 @@ impl LedgerDb {
         let autonomy_mode = self.get_meta("autonomy_mode", "autonomous");
         let keep_awake_enabled = self.get_meta("keep_awake_enabled", "0") == "1";
         let auto_net_refresh_enabled = self.get_meta("auto_net_refresh_enabled", "1") != "0";
+        let practice_budget_usd = self
+            .get_meta("practice_budget_usd", "2000.0")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or(2000.0)
+            .clamp(100.0, 10_000_000.0);
         let guard = self
             .conn
             .lock()
@@ -1933,6 +1948,7 @@ impl LedgerDb {
                         autonomy_mode: autonomy_mode.clone(),
                         keep_awake_enabled,
                         auto_net_refresh_enabled,
+                        practice_budget_usd,
                         bot_paused: bp != 0,
                         max_coin_alloc_pct: r.get(6)?,
                         daily_loss_stop_pct: r.get(7)?,
@@ -1955,6 +1971,7 @@ impl LedgerDb {
         };
         out.keep_awake_enabled = keep_awake_enabled;
         out.auto_net_refresh_enabled = auto_net_refresh_enabled;
+        out.practice_budget_usd = practice_budget_usd;
         Ok(out)
     }
 
@@ -1998,6 +2015,11 @@ impl LedgerDb {
         }
         if let Some(v) = req.auto_net_refresh_enabled {
             p.auto_net_refresh_enabled = v;
+        }
+        if let Some(v) = req.practice_budget_usd {
+            if v.is_finite() {
+                p.practice_budget_usd = (v.clamp(100.0, 10_000_000.0) * 100.0).round() / 100.0;
+            }
         }
         if let Some(v) = req.bot_paused {
             p.bot_paused = v;
@@ -2129,6 +2151,11 @@ impl LedgerDb {
             "INSERT INTO app_meta(k, v) VALUES('auto_net_refresh_enabled', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![if p.auto_net_refresh_enabled { "1" } else { "0" }],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('practice_budget_usd', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![format!("{:.2}", p.practice_budget_usd)],
         );
         Ok(p)
     }

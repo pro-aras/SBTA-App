@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 use sbta_app::brain::BrainEngine;
 use sbta_app::ledger::LedgerDb;

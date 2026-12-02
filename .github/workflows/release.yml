@@ -46,34 +46,44 @@ jobs:
       - name: Compile double-click Windows Setup Wizard (.exe)
         shell: pwsh
         run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          New-Item -ItemType Directory -Force -Path target\downloads | Out-Null
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          iscc "/DMyAppVersion=$ver" /O"target\downloads" packaging\windows\sbta-setup.iss
+          & $iscc "/DMyAppVersion=$ver" '/Otarget\downloads' 'packaging\windows\sbta-setup.iss'
+          Get-ChildItem target\downloads
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64-installer
           path: target/downloads/SBTA-*-Windows-x64-Setup.exe
 
   build-macos:
-    strategy:
-      matrix:
-        include:
-          - runner: macos-14
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run tests & build macOS release
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Run tests & build macOS Apple Silicon (arm64) + Intel (x86_64) releases
         run: |
           cargo test
-          cargo build --release
-      - name: Build macOS .dmg installer
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Build macOS .dmg installers (arm64 & x86_64)
         run: |
           chmod +x packaging/macos/build_dmg.sh
-          ./packaging/macos/build_dmg.sh ${{ matrix.arch }}
+          ./packaging/macos/build_dmg.sh arm64 target/aarch64-apple-darwin/release/sbta-live
+          ./packaging/macos/build_dmg.sh x86_64 target/x86_64-apple-darwin/release/sbta-live
+          ls -lh target/downloads/
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.arch }}-installer
+          name: macos-installers
           path: target/downloads/SBTA-*-macOS-*.dmg
 
   publish-release:

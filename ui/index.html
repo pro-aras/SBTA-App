@@ -3615,6 +3615,7 @@ table.data-table {
                 <span class="card-meta" id="testnetLabMeta">Strictly practice mode · Zero real money</span>
               </div>
               <div class="head-actions">
+                <button type="button" class="btn btn-sm" id="editPracticeBudgetBtn">Set Budget</button>
                 <button type="button" class="btn btn-sm" id="runTestnetCycleBtn">Run Cycle</button>
                 <button type="button" class="btn btn-sm btn-primary" id="runTestnetEvolveBtn">Evolve Rules</button>
               </div>
@@ -3851,6 +3852,18 @@ table.data-table {
                 <label for="profAutonomyMode">AI Management Mode</label>
                 <div class="cselect" id="profAutonomyMode" data-aria-label="AI Management Mode"></div>
                 <div class="card-meta" id="autonomyModeHint" style="margin-top:6px;font-size:12px;">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
+              </div>
+              <div class="field">
+                <label for="profPracticeBudget">Practice Lab Capital Budget (USD)</label>
+                <input id="profPracticeBudget" type="number" min="100" max="10000000" step="100" value="2000" placeholder="2000">
+                <div class="head-actions" style="margin-top:8px;flex-wrap:wrap;gap:6px;">
+                  <button type="button" class="btn btn-sm" data-budget-preset="500">$500</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="2000">$2,000</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="10000">$10,000</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="full_cash" id="budgetFullCashBtn">Full Cash</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="full_wallet" id="budgetFullWalletBtn">Full Wallet</button>
+                </div>
+                <div class="card-meta" id="practiceBudgetHint" style="margin-top:6px;font-size:12px;">Choose any starting practice amount ($100 up to your full synced Testnet wallet). Learned strategies stay intact when you resize.</div>
               </div>
               <div class="m3-range-field" data-m3-range data-accent="var(--ch-info)" data-unit="%">
                 <div class="m3-range-top">
@@ -6215,10 +6228,12 @@ table.data-table {
 
     if (tn) {
       const modeLbl = tn.testnet_key_connected ? 'Binance Testnet orders' : 'Live Spot quote tracker';
-      $('#testnetLabMeta').textContent = `Practice only · ${modeLbl} · ${tn.cycles_completed || 0} cycles`;
-      $('#tnEvolvingEq').textContent = `$${Number(tn.evolving?.equity_usd || 2000).toFixed(2)}`;
+      const startBudget = Number(tn.start_equity_usd || 2000);
+      const budgetLbl = `$${startBudget.toLocaleString('en-US', { maximumFractionDigits: 0 })} budget`;
+      $('#testnetLabMeta').textContent = `Practice only · ${budgetLbl} · ${modeLbl} · ${tn.cycles_completed || 0} cycles`;
+      $('#tnEvolvingEq').textContent = `$${Number(tn.evolving?.equity_usd || startBudget).toFixed(2)}`;
       $('#tnEvolvingSub').textContent = `${fmtPct(tn.evolving?.return_pct || 0)} · ${tn.evolving?.total_trades || 0} trades`;
-      $('#tnFrozenEq').textContent = `$${Number(tn.frozen_twin?.equity_usd || 2000).toFixed(2)}`;
+      $('#tnFrozenEq').textContent = `$${Number(tn.frozen_twin?.equity_usd || startBudget).toFixed(2)}`;
       $('#tnFrozenSub').textContent = `${fmtPct(tn.frozen_twin?.return_pct || 0)} · Static control`;
       const btcEl2 = $('#tnBtcVal');
       btcEl2.textContent = fmtPct(tn.btc_buy_hold_return_pct || 0);
@@ -6652,6 +6667,19 @@ table.data-table {
     $('#profBotPaused').value = String(p.bot_paused !== false);
     $('#profAutonomyMode').value = p.autonomy_mode || 'autonomous';
     updateAutonomyHint();
+    if ($('#profPracticeBudget')) {
+      const curBudget = Number(p.practice_budget_usd || app.state.testnet_lab?.start_equity_usd || 2000);
+      $('#profPracticeBudget').value = Math.round(curBudget);
+      const fxAed = Number(app.state.fx_aed_per_usd || 3.6725) || 3.6725;
+      const cashUsd = Math.max(0, Math.round((Number(app.state.cash_balance_subfils || 0) / 10000) / fxAed));
+      const eqUsd = Math.max(0, Math.round((Number(app.state.actual_total_equity_subfils || 0) / 10000) / fxAed));
+      if ($('#budgetFullCashBtn')) {
+        $('#budgetFullCashBtn').textContent = cashUsd >= 100 ? `Full Cash ($${cashUsd.toLocaleString('en-US')})` : 'Full Cash';
+      }
+      if ($('#budgetFullWalletBtn')) {
+        $('#budgetFullWalletBtn').textContent = eqUsd >= 100 ? `Full Wallet ($${eqUsd.toLocaleString('en-US')})` : 'Full Wallet';
+      }
+    }
     $('#profMaxCoin').value = p.max_coin_alloc_pct ?? 15;
     $('#profDailyStop').value = p.daily_loss_stop_pct ?? 2.5;
     $('#profMaxDd').value = p.max_drawdown_pct ?? 8;
@@ -6742,12 +6770,44 @@ table.data-table {
   }
   $('#profAutonomyMode').addEventListener('change', updateAutonomyHint);
 
+  $('#editPracticeBudgetBtn')?.addEventListener('click', () => {
+    switchPage('account');
+    switchAccountTab('profile');
+    setTimeout(() => {
+      const el = $('#profPracticeBudget');
+      if (el) {
+        el.focus();
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 120);
+  });
+
+  $$('[data-budget-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const input = $('#profPracticeBudget');
+      if (!input) return;
+      const mode = btn.dataset.budgetPreset;
+      const fxAed = Number(app.state?.fx_aed_per_usd || 3.6725) || 3.6725;
+      if (mode === 'full_cash') {
+        const cashUsd = Math.round((Number(app.state?.cash_balance_subfils || 0) / 10000) / fxAed);
+        input.value = Math.max(100, cashUsd || 2000);
+      } else if (mode === 'full_wallet') {
+        const eqUsd = Math.round((Number(app.state?.actual_total_equity_subfils || 0) / 10000) / fxAed);
+        input.value = Math.max(100, eqUsd || 2000);
+      } else {
+        input.value = Number(mode) || 2000;
+      }
+      showToast(`Practice budget set to $${Number(input.value).toLocaleString('en-US')}. Click Save Profile to apply.`, 'pos');
+    });
+  });
+
   $('#saveProfileBtn').addEventListener('click', async () => {
     const payload = {
       user_name: $('#profName').value.trim(),
       display_currency: $('#profCurrency').value,
       execution_mode: $('#profExecMode').value,
       autonomy_mode: $('#profAutonomyMode').value,
+      practice_budget_usd: Math.max(100, Number($('#profPracticeBudget')?.value || 2000)),
       keep_awake_enabled: Boolean($('#profKeepAwake')?.checked),
       auto_net_refresh_enabled: Boolean($('#profAutoNetRefresh')?.checked),
       bot_paused: $('#profBotPaused').value === 'true',

@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 VERSION="$(grep -m1 '^version' "${APP_DIR}/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
 ARCH="${1:-$(uname -m)}"
+BIN_PATH="${2:-${APP_DIR}/target/release/sbta-live}"
 OUT_DIR="${APP_DIR}/target/downloads"
 mkdir -p "${OUT_DIR}"
 
@@ -15,11 +16,25 @@ trap 'rm -rf "${STAGE}"' EXIT
 APP_BUNDLE="${STAGE}/SBTA.app"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 
-install -m 0755 "${APP_DIR}/target/release/sbta-live" "${APP_BUNDLE}/Contents/MacOS/sbta-live"
-if [[ -x "${APP_DIR}/target/release/sbta-infer" ]]; then
-  install -m 0755 "${APP_DIR}/target/release/sbta-infer" "${APP_BUNDLE}/Contents/MacOS/sbta-infer"
+install -m 0755 "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/sbta-live"
+INFER_CANDIDATE="$(dirname "${BIN_PATH}")/sbta-infer"
+if [[ -x "${INFER_CANDIDATE}" ]]; then
+  install -m 0755 "${INFER_CANDIDATE}" "${APP_BUNDLE}/Contents/MacOS/sbta-infer"
 fi
 cp "${APP_DIR}/assets/sbta-logo.png" "${APP_BUNDLE}/Contents/Resources/sbta-logo.png"
+
+# Build genuine macOS .icns icon bundle from original PNG logo
+if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  ICONSET="${STAGE}/AppIcon.iconset"
+  mkdir -p "${ICONSET}"
+  for sz in 16 32 128 256 512; do
+    sips -z "${sz}" "${sz}" "${APP_DIR}/assets/sbta-logo.png" --out "${ICONSET}/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "${sz2}" "${sz2}" "${APP_DIR}/assets/sbta-logo.png" --out "${ICONSET}/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "${ICONSET}" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns" || true
+  rm -rf "${ICONSET}"
+fi
 
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -38,6 +53,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>sbta-live</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>NSHighResolutionCapable</key>
