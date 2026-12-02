@@ -205,6 +205,45 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 }
             }
         });
+
+        // Background Binance balance/price auto-sync (first run at 10s, then every 5 min)
+        // so live exchange balances and Spot P&L never go stale.
+        let st_sync = Arc::clone(&state);
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(300));
+            loop {
+                ticker.tick().await;
+                if let Ok(Some((ak, sk, is_testnet))) = st_sync.vault.get_active_binance_credentials() {
+                    if let Ok(snap) = verify_binance_account(&ak, &sk, is_testnet).await {
+                        let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
+                        let fx = st_sync.brain.get_fx_rates(false).await;
+                        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+                        if st_sync
+                            .ledger
+                            .sync_live_binance_balances(&snap, &tickers, usd_to_aed)
+                            .is_ok()
+                        {
+                            st_sync.broadcast_event(json!({
+                                "type": "state_changed",
+                                "reason": "binance_auto_sync",
+                                "ts_iso": Utc::now().to_rfc3339()
+                            }));
+                        }
+                    }
+                }
+            }
+        });
+
+        // Pre-warm Aras AI live greeting cache right after startup so Overview displays it immediately.
+        let st_brief = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = st_brief
+                .brain
+                .generate_live_briefing(&st_brief.ledger, &st_brief.vault, false)
+                .await;
+        });
     }
     Router::new()
         .route("/", get(serve_index))
@@ -1085,6 +1124,46 @@ async fn api_binance_status(State(st): State<Arc<AppState>>) -> Response {
     api_binance_sync(State(st)).await
 }
 
+async fn fetch_tickers_for_snapshot(
+    snap: &crate::binance::BinanceAccountSnapshot,
+    is_testnet: bool,
+) -> Vec<crate::binance::LiveTickerRow> {
+    let mut syms: Vec<String> = vec![
+        "BTCUSDT".into(),
+        "ETHUSDT".into(),
+        "SOLUSDT".into(),
+        "ADAUSDT".into(),
+        "LINKUSDT".into(),
+    ];
+    for b in &snap.balances {
+        let a = b.asset.trim().to_ascii_uppercase();
+        if !matches!(a.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
+            let s = format!("{a}USDT");
+            if !syms.contains(&s) {
+                syms.push(s);
+            }
+        }
+    }
+    let sym_refs: Vec<&str> = syms.iter().map(String::as_str).collect();
+    let mut tickers = fetch_live_tickers(&sym_refs, is_testnet).await;
+    if is_testnet {
+        let have: std::collections::HashSet<String> = tickers
+            .iter()
+            .map(|t| t.symbol.to_ascii_uppercase())
+            .collect();
+        let missing: Vec<&str> = sym_refs
+            .iter()
+            .copied()
+            .filter(|s| !have.contains(&s.to_ascii_uppercase()))
+            .collect();
+        if !missing.is_empty() {
+            let extra = fetch_live_tickers(&missing, false).await;
+            tickers.extend(extra);
+        }
+    }
+    tickers
+}
+
 /// Syncs REAL Binance Testnet or Live Spot balances + tickers into the ledger and records equity snapshot.
 async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
     let creds = match st.vault.get_active_binance_credentials() {
@@ -1108,24 +1187,7 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
     let (ak, sk, is_testnet) = creds;
     match verify_binance_account(&ak, &sk, is_testnet).await {
         Ok(snap) => {
-            let mut syms: Vec<String> = vec![
-                "BTCUSDT".into(),
-                "ETHUSDT".into(),
-                "SOLUSDT".into(),
-                "ADAUSDT".into(),
-                "LINKUSDT".into(),
-            ];
-            for b in &snap.balances {
-                let a = b.asset.trim().to_ascii_uppercase();
-                if !matches!(a.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
-                    let s = format!("{a}USDT");
-                    if !syms.contains(&s) {
-                        syms.push(s);
-                    }
-                }
-            }
-            let sym_refs: Vec<&str> = syms.iter().map(String::as_str).collect();
-            let tickers = fetch_live_tickers(&sym_refs, false).await;
+            let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
             let fx = st.brain.get_fx_rates(false).await;
             let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
             let sync_summary = st

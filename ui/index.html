@@ -4431,6 +4431,7 @@ table.data-table {
     chatMessages: [],
     activePage: 'overview',
     activeAccountTab: 'profile',
+    posFilter: null,
     screeningFilter: 'ALL',
     screeningQuery: '',
     newsFilter: 'all',
@@ -5213,18 +5214,17 @@ table.data-table {
       </div>`;
   }
 
-  // ======================== 7-DAY MICRO-SPARKLINES (REAL 1W CANDLES) ========================
+  // ======================== 7-DAY MICRO-SPARKLINES (REAL 1W CANDLES ONLY) ========================
   function buildSparklineSvg(sym, change24h) {
     const cached = app.sparklines[sym];
-    let pts = (cached && Array.isArray(cached.closes) && cached.closes.length >= 2) ? cached.closes : null;
-    let isUp = Number(change24h || 0) >= 0;
-
-    if (pts) {
-      isUp = pts[pts.length - 1] >= pts[0];
-    } else {
-      const slope = Math.max(-1, Math.min(1, Number(change24h || 0) / 8));
-      pts = [100, 100 + slope * 0.25, 100 + slope * 0.55, 100 + slope * 0.8, 100 + slope * 1.1];
+    const pts = (cached && Array.isArray(cached.closes) && cached.closes.length >= 2) ? cached.closes : null;
+    if (!pts) {
+      return `
+        <svg class="sparkline-svg" viewBox="0 0 74 24" aria-label="Loading ${esc(sym)} 7-day trend">
+          <line x1="4" y1="12" x2="70" y2="12" stroke="var(--border-strong)" stroke-width="1.4" stroke-dasharray="3 3" stroke-linecap="round"/>
+        </svg>`;
     }
+    const isUp = pts[pts.length - 1] >= pts[0];
 
     // Downsample cleanly to <= 20 points for crisp SVG
     const step = Math.max(1, Math.floor(pts.length / 20));
@@ -5272,7 +5272,7 @@ table.data-table {
       if (c && now - c.ts < 300000) return false;
       if (app.sparklineInFlight.has(sym)) return false;
       return true;
-    }).slice(0, 8);
+    }).slice(0, 12);
 
     if (!todo.length) return;
     await Promise.all(todo.map(async (sym) => {
@@ -5654,6 +5654,7 @@ table.data-table {
       : ['hero', 'capital_split', 'positions', 'recent_decisions'];
 
     const positions = st.positions || [];
+    const compliantPositions = positions.filter(p => p.halal_status === 'GREEN');
     const workingSubfils = positions.reduce((acc, p) => acc + Number(p.value_subfils || 0), 0);
     const totalEq = Number(st.actual_total_equity_subfils || 0);
     const cashSubfils = Number(st.cash_balance_subfils || 0);
@@ -5666,17 +5667,26 @@ table.data-table {
     const sparkSymbolsToLoad = [];
 
     const isTestnetNetwork = String(st.exchange_network || '').toLowerCase().includes('testnet');
+    if (app.posFilter == null) {
+      app.posFilter = (isTestnetNetwork && positions.length > 25 && compliantPositions.length > 0) ? 'compliant' : 'all';
+    }
+    const tn = st.testnet_lab;
 
     const blocks = {
       hero: () => {
         const pnlClass = pnlSubfils > 0 ? 'pos' : pnlSubfils < 0 ? 'neg' : '';
         const pnlSign = pnlSubfils > 0 ? '+' : '';
         const needsSetup = !st.has_binance_key && !st.initialized && totalEq === 0;
+        const tnEvoEq = tn && tn.evolving ? fmtMoney(usdToDisplayNum(tn.evolving.equity_usd || 2000)) : '$2,000.00';
+        const tnEvoRet = tn && tn.evolving ? fmtPct(tn.evolving.return_pct || 0) : '+0.00%';
+        const tnFrzRet = tn && tn.frozen_twin ? fmtPct(tn.frozen_twin.return_pct || 0) : '+0.00%';
+        const tnTrades = tn && tn.evolving ? Number(tn.evolving.total_trades || 0) : 0;
+        const tnCycles = tn ? Number(tn.cycles_completed || 0) : 0;
         const testnetNote = isTestnetNetwork ? `
           <div class="testnet-context-note" id="testnetFaucetNote">
             <div class="testnet-context-left">
               <span class="tile-ico info"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-              <span>Binance Spot Testnet pre-seeds ~490 mock practice coins in your synced balance. Your dedicated $2,000 benchmark practice sleeve is tracked separately under Performance.</span>
+              <span><strong>Live Testnet Practice Sleeve:</strong> Aras AI ${esc(tnEvoEq)} (${esc(tnEvoRet)}, ${tnTrades} trades, ${tnCycles} cycles) vs Frozen ${esc(tnFrzRet)}. The ${esc(fmtSubfils(totalEq))} total above includes Binance Testnet's ${positions.length} pre-seeded faucet tokens.</span>
             </div>
             <button type="button" class="btn btn-sm" data-action="go-performance">Open Practice Lab</button>
           </div>` : '';
@@ -5684,7 +5694,7 @@ table.data-table {
           <div class="card">
             <div class="hero-row">
               <div>
-                <div class="stat-label">Worth now (${esc(getDisplayCurrency())})</div>
+                <div class="stat-label">${isTestnetNetwork ? 'Synced Binance Testnet Wallet' : 'Worth now'} (${esc(getDisplayCurrency())})</div>
                 <div class="hero-figure blur-sensitive">${esc(fmtSubfils(totalEq))}</div>
                 <div class="hero-delta">
                   <span class="${pnlClass} mono blur-sensitive">${pnlSign}${esc(fmtSubfils(pnlSubfils))} pure Spot P&amp;L</span>
@@ -5700,7 +5710,12 @@ table.data-table {
             ${testnetNote}
           </div>`;
       },
-      capital_split: () => `
+      capital_split: () => {
+        const nonComp = positions.length - compliantPositions.length;
+        const posSub = nonComp > 0
+          ? `${compliantPositions.length} Halal Compliant · ${nonComp} Under Review`
+          : `${positions.length} Compliant Spot ${positions.length === 1 ? 'position' : 'positions'}`;
+        return `
         <div class="grid-3">
           <div class="stat-tile">
             <div class="tile-head">
@@ -5708,7 +5723,7 @@ table.data-table {
               <span class="tile-ico pos"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zm3.3 5.7l-4 4.1a.9.9 0 0 1-1.3 0L6.7 11a.9.9 0 1 1 1.3-1.3l.7.7 3.3-3.4a.9.9 0 1 1 1.3 1.2z"/></svg></span>
             </div>
             <span class="stat-value blur-sensitive">${esc(fmtSubfils(workingSubfils))}</span>
-            <span class="stat-sub">${positions.length} active Halal Spot ${positions.length === 1 ? 'position' : 'positions'}</span>
+            <span class="stat-sub">${esc(posSub)}</span>
           </div>
           <div class="stat-tile">
             <div class="tile-head">
@@ -5726,15 +5741,18 @@ table.data-table {
             <span class="stat-value blur-sensitive">${esc(fmtSubfils(parkedSubfils))}</span>
             <span class="stat-sub">Target minimum ${Number(prof.reserve_cash_pct || 20).toFixed(0)}%</span>
           </div>
-        </div>`,
+        </div>`;
+      },
       positions: () => {
         if (positions.length > 0) {
-          const shown = positions.slice(0, 12);
+          const filtered = app.posFilter === 'compliant' && compliantPositions.length > 0 ? compliantPositions : positions;
+          const shown = filtered.slice(0, 12);
           const rows = shown.map(p => {
             sparkSymbolsToLoad.push(p.symbol);
             const t = tickerMap.get(p.symbol);
-            const chg = t ? Number(t.change_24h_pct || 0) : (Number(p.pnl_subfils) >= 0 ? 1 : -1);
+            const chg = t ? Number(t.change_24h_pct || 0) : 0;
             const cls = Number(p.pnl_subfils) > 0 ? 'pos' : Number(p.pnl_subfils) < 0 ? 'neg' : '';
+            const pnlSign = Number(p.pnl_subfils) > 0 ? '+' : '';
             const pillCls = p.halal_status === 'GREEN' ? 'pill-pos' : p.halal_status === 'RED' ? 'pill-neg' : 'pill-warn';
             return `
               <tr class="clickable" data-open-coin="${esc(p.symbol)}">
@@ -5743,17 +5761,22 @@ table.data-table {
                 <td data-label="7d Trend" class="text-center"><span class="spark-cell" data-spark-sym="${esc(p.symbol)}" data-spark-chg="${chg}">${buildSparklineSvg(p.symbol, chg)}</span></td>
                 <td data-label="Quantity" class="text-right mono blur-sensitive">${esc(p.qty_fmt)}</td>
                 <td data-label="Value" class="text-right mono blur-sensitive">${esc(fmtSubfils(p.value_subfils))}</td>
-                <td data-label="Spot P&L" class="text-right mono blur-sensitive ${cls}">${esc(fmtSubfils(p.pnl_subfils))}</td>
+                <td data-label="Spot P&L" class="text-right mono blur-sensitive ${cls}">${pnlSign}${esc(fmtSubfils(p.pnl_subfils))}</td>
               </tr>`;
           }).join('');
-          const posMeta = positions.length > 12
-            ? `Showing top 12 of ${positions.length} synced holdings by value · Click any coin for chart`
-            : 'Click any coin to view live chart & screening';
+          const filterToggle = compliantPositions.length > 0 && compliantPositions.length < positions.length ? `
+            <div class="head-actions" style="gap:6px;">
+              <button type="button" class="btn btn-sm ${app.posFilter === 'compliant' ? 'btn-primary' : ''}" data-pos-filter="compliant">Halal Compliant (${compliantPositions.length})</button>
+              <button type="button" class="btn btn-sm ${app.posFilter !== 'compliant' ? 'btn-primary' : ''}" data-pos-filter="all">All Synced (${positions.length})</button>
+            </div>` : `<span class="card-meta">Click any coin to view live chart &amp; screening</span>`;
           return `
             <div class="card">
               <div class="card-head">
-                <h2 class="card-title">Active Spot Positions</h2>
-                <span class="card-meta">${esc(posMeta)}</span>
+                <div>
+                  <h2 class="card-title">Active Spot Positions</h2>
+                  <div class="card-meta">Showing top ${shown.length} of ${filtered.length} synced holdings by live Binance value</div>
+                </div>
+                ${filterToggle}
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -5860,6 +5883,12 @@ table.data-table {
     });
     $$('[data-open-decision]', stack).forEach(el => {
       el.addEventListener('click', () => openDecisionModal(Number(el.dataset.openDecision)));
+    });
+    $$('[data-pos-filter]', stack).forEach(el => {
+      el.addEventListener('click', () => {
+        app.posFilter = el.dataset.posFilter;
+        renderOverview();
+      });
     });
     $$('[data-action="open-onboarding"]', stack).forEach(el => el.addEventListener('click', openOnboarding));
     $$('[data-action="go-screening"]', stack).forEach(el => el.addEventListener('click', () => switchPage('screening')));
@@ -6091,10 +6120,9 @@ table.data-table {
     }
 
     const entries = (app.statement && app.statement.entries) || [];
+    const labTrades = (app.state.testnet_lab && app.state.testnet_lab.recent_trades) || [];
     const tbody = $('#tradesTableBody');
-    if (!entries.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">No ledger entries recorded yet.</td></tr>';
-    } else {
+    if (entries.length) {
       tbody.innerHTML = entries.map(e => `
         <tr>
           <td data-label="Date" class="mono">${esc(fmtLocalTime(e.ts_iso))}</td>
@@ -6104,6 +6132,23 @@ table.data-table {
           <td data-label="Amount" class="text-right mono blur-sensitive">${esc(fmtSubfils(e.amount_subfils))}</td>
           <td data-label="Note" class="muted">${esc(cleanText(e.note))}</td>
         </tr>`).join('');
+    } else if (labTrades.length) {
+      tbody.innerHTML = labTrades.map(t => {
+        const isBuy = String(t.side || '').toUpperCase() === 'BUY';
+        const pillCls = isBuy ? 'pill-pos' : 'pill-warn';
+        const ordTag = t.exchange_order_id && !String(t.exchange_order_id).startsWith('SIM') ? ` (${t.exchange_order_id})` : '';
+        return `
+        <tr>
+          <td data-label="Date" class="mono">${esc(fmtLocalTime(t.ts_iso))}</td>
+          <td data-label="Type"><span class="pill ${pillCls}">Practice ${esc(t.side || 'TRADE')}</span></td>
+          <td data-label="Asset"><div class="coin-cell">${coinIconSvg(t.symbol, 22)}<strong>${esc(t.symbol)}</strong></div></td>
+          <td data-label="Quantity" class="text-right mono">${Number(t.qty || 0).toFixed(4)}</td>
+          <td data-label="Amount" class="text-right mono blur-sensitive">${esc(fmtMoney(usdToDisplayNum(t.notional_usd || 0)))}</td>
+          <td data-label="Note" class="muted">${esc(cleanText((t.rationale || '') + ordTag))}</td>
+        </tr>`;
+      }).join('');
+    } else {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">No trades or cash entries recorded yet.</td></tr>';
     }
   }
 
@@ -6160,9 +6205,14 @@ table.data-table {
     $('#perfShariahVal').textContent = p.shariah_compliant_100pct ? '100%' : 'Review';
     $('#perfBlockedSub').textContent = `${p.blocked_risks || 0} blocked risks`;
     $('#perfWeeklySummary').textContent = cleanText(p.weekly_summary || 'Connect Binance and run sync to start tracking performance.');
-    $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${p.total_trades || 0} trades`;
-
     const tn = app.state.testnet_lab;
+    const tradesLabel = (p.total_trades || 0) > 0
+      ? `${p.total_trades} Spot trades`
+      : (tn && tn.evolving && tn.evolving.total_trades > 0)
+        ? `${tn.evolving.total_trades} Practice Lab trades`
+        : '0 trades';
+    $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${tradesLabel}`;
+
     if (tn) {
       const modeLbl = tn.testnet_key_connected ? 'Binance Testnet orders' : 'Live Spot quote tracker';
       $('#testnetLabMeta').textContent = `Practice only · ${modeLbl} · ${tn.cycles_completed || 0} cycles`;

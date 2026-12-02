@@ -1580,7 +1580,7 @@ impl TestnetLab {
             .prepare(
                 "SELECT id, ts_iso, track, symbol, side, qty, price, notional_usd, net_bps,
                  btc_beta_bps, skill_alpha_bps, execution_mode, exchange_order_id, rationale
-                 FROM lab_trades ORDER BY id DESC LIMIT 15",
+                 FROM lab_trades WHERE track = 'evolving' ORDER BY id DESC LIMIT 15",
             )
             .map_err(|e| e.to_string())?;
         let recent_trades: Vec<LabTradeRow> = tstmt

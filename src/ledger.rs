@@ -2491,7 +2491,7 @@ impl LedgerDb {
         };
 
         let mut cash_usd = 0.0_f64;
-        let mut synced_positions: Vec<(String, i64, i64, i64)> = Vec::new();
+        let mut synced_positions: Vec<(String, i64, i64, i64, f64)> = Vec::new();
         let mut total_pos_usd = 0.0_f64;
 
         for b in &snap.balances {
@@ -2514,8 +2514,8 @@ impl LedgerDb {
                     total_pos_usd += pos_usd;
                     let qty_sats = (qty * SATS_PER_UNIT as f64).round() as i64;
                     let px_subfils = (px_usd * fx * 10_000.0).round() as i64;
-                    let total_subfils = mul_qty_price_subfils(qty_sats, px_subfils);
-                    synced_positions.push((sym, qty_sats, total_subfils, px_subfils));
+                    let mkt_subfils = mul_qty_price_subfils(qty_sats, px_subfils);
+                    synced_positions.push((sym, qty_sats, mkt_subfils, px_subfils, px_usd));
                 }
             }
         }
@@ -2532,12 +2532,98 @@ impl LedgerDb {
             .transaction()
             .map_err(|e| format!("binance sync tx failed: {e}"))?;
 
+        // Read prior exchange network, account config, and existing position cost basis so we
+        // NEVER wipe real P&L to $0.00 or misclassify external deposits/faucet top-ups as return.
+        let prev_network: String = tx
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'active_exchange_network'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        let (prev_init, prev_start_subfils, prev_cash_subfils): (bool, i64, i64) = tx
+            .query_row(
+                "SELECT initialized, starting_capital_subfils, cash_balance_subfils
+                 FROM account_config WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap_or((false, 0, 0));
+
+        let mut prev_positions: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        {
+            let mut ps = tx
+                .prepare(
+                    "SELECT symbol, qty_sats, cost_basis_total_subfils, market_price_subfils
+                     FROM positions",
+                )
+                .map_err(|e| format!("read prior positions failed: {e}"))?;
+            let rows = ps
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| format!("query prior positions failed: {e}"))?;
+            for row in rows.flatten() {
+                prev_positions.insert(row.0, (row.1, row.2, row.3));
+            }
+        }
+
+        let same_network = prev_init && !prev_network.is_empty() && prev_network == snap.network;
+
+        if !same_network && !prev_network.is_empty() && prev_network != snap.network {
+            // Switching between Testnet and Live Spot: isolate history cleanly
+            let _ = tx.execute("DELETE FROM equity_snapshots", []);
+        }
+
         tx.execute("DELETE FROM positions", [])
             .map_err(|e| format!("clear positions failed: {e}"))?;
 
+        let mut seen_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut net_flow_subfils: i64 = if same_network {
+            cash_subfils.saturating_sub(prev_cash_subfils)
+        } else {
+            0
+        };
         let mut total_basis_subfils = 0_i64;
-        for (sym, qty_sats, cost_subfils, px_subfils) in &synced_positions {
-            total_basis_subfils = total_basis_subfils.saturating_add(*cost_subfils);
+
+        for (sym, qty_sats, mkt_subfils, px_subfils, _px_usd) in &synced_positions {
+            seen_syms.insert(sym.clone());
+            let cost_subfils = if same_network {
+                if let Some(&(old_qty, old_cost, _old_px)) = prev_positions.get(sym) {
+                    if *qty_sats == old_qty {
+                        old_cost
+                    } else if *qty_sats > old_qty {
+                        let delta_q = qty_sats.saturating_sub(old_qty);
+                        let delta_v = mul_qty_price_subfils(delta_q, *px_subfils);
+                        net_flow_subfils = net_flow_subfils.saturating_add(delta_v);
+                        old_cost.saturating_add(delta_v)
+                    } else if old_qty > 0 {
+                        let delta_q = old_qty.saturating_sub(*qty_sats);
+                        let delta_v = mul_qty_price_subfils(delta_q, *px_subfils);
+                        net_flow_subfils = net_flow_subfils.saturating_sub(delta_v);
+                        ((old_cost as i128 * *qty_sats as i128) / (old_qty as i128)) as i64
+                    } else {
+                        net_flow_subfils = net_flow_subfils.saturating_add(*mkt_subfils);
+                        *mkt_subfils
+                    }
+                } else {
+                    net_flow_subfils = net_flow_subfils.saturating_add(*mkt_subfils);
+                    *mkt_subfils
+                }
+            } else {
+                *mkt_subfils
+            };
+
+            total_basis_subfils = total_basis_subfils.saturating_add(cost_subfils);
             let halal: String = tx
                 .query_row(
                     "SELECT consensus FROM shariah_audit WHERE symbol = ?1",
@@ -2560,9 +2646,34 @@ impl LedgerDb {
             .map_err(|e| format!("insert synced position {sym}: {e}"))?;
         }
 
-        let starting_cap = cash_subfils.saturating_add(total_basis_subfils);
-        tx.execute("DELETE FROM ledger_entries", [])
-            .map_err(|e| format!("reset entries on live sync: {e}"))?;
+        if same_network {
+            for (old_sym, (old_qty, _old_cost, old_px)) in &prev_positions {
+                if !seen_syms.contains(old_sym) && *old_qty > 0 {
+                    let ref_px = price_map
+                        .get(old_sym)
+                        .map(|&p| (p * fx * 10_000.0).round() as i64)
+                        .unwrap_or(*old_px);
+                    let removed_v = mul_qty_price_subfils(*old_qty, ref_px);
+                    net_flow_subfils = net_flow_subfils.saturating_sub(removed_v);
+                }
+            }
+        }
+
+        let starting_cap = if same_network {
+            prev_start_subfils.saturating_add(net_flow_subfils).max(0)
+        } else {
+            cash_subfils.saturating_add(total_basis_subfils)
+        };
+        let net_flow_usd = if same_network {
+            (net_flow_subfils as f64) / (fx * 10_000.0)
+        } else {
+            0.0
+        };
+
+        if !same_network {
+            tx.execute("DELETE FROM ledger_entries", [])
+                .map_err(|e| format!("reset entries on network switch: {e}"))?;
+        }
         tx.execute(
             "UPDATE account_config
              SET initialized = 1,
@@ -2574,11 +2685,32 @@ impl LedgerDb {
         .map_err(|e| format!("update account_config on live sync: {e}"))?;
 
         if total_equity_usd > 0.0 {
-            let _ = tx.execute(
-                "INSERT INTO equity_snapshots(ts_iso, equity_usd, btc_price_usd, net_flow_usd)
-                 VALUES (?1, ?2, ?3, 0.0)",
-                params![now, total_equity_usd, btc_usd],
-            );
+            let last_snap: Option<(String, f64)> = tx
+                .query_row(
+                    "SELECT ts_iso, equity_usd FROM equity_snapshots ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let should_insert = match last_snap {
+                None => true,
+                Some((ts_s, prev_eq)) => {
+                    let secs = chrono::DateTime::parse_from_rfc3339(&ts_s)
+                        .ok()
+                        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
+                        .unwrap_or(999);
+                    secs >= 60 || (total_equity_usd - prev_eq).abs() >= 0.50 || net_flow_usd.abs() >= 1.0
+                }
+            };
+            if should_insert {
+                let _ = tx.execute(
+                    "INSERT INTO equity_snapshots(ts_iso, equity_usd, btc_price_usd, net_flow_usd)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![now, total_equity_usd, btc_usd, net_flow_usd],
+                );
+            }
         }
 
         let _ = tx.execute(
@@ -3173,6 +3305,83 @@ mod tests {
             after_flip.reconciliation.purification_owed_subfils,
             flip.purification_routed_subfils
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn sync_live_binance_preserves_cost_basis_and_strips_faucet_inflows_from_twr() -> Result<(), String> {
+        use crate::binance::{BinanceAccountSnapshot, BinanceBalanceRow, LiveTickerRow};
+
+        let dir = std::env::temp_dir().join(format!("sbta_sync_flow_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        let mk_snap = |bals: Vec<(&str, &str)>| BinanceAccountSnapshot {
+            ok: true,
+            network: "binance_testnet".to_string(),
+            base_url: "https://testnet.binance.vision".to_string(),
+            can_trade: true,
+            account_type: "SPOT".to_string(),
+            spot_only: true,
+            withdrawals_disabled: true,
+            test_order_verified: true,
+            server_time_ms: 1_764_690_000_000,
+            balances: bals
+                .into_iter()
+                .map(|(a, f)| BinanceBalanceRow {
+                    asset: a.to_string(),
+                    free: f.to_string(),
+                    locked: "0.0".to_string(),
+                })
+                .collect(),
+            note: "test".to_string(),
+        };
+        let mk_tick = |sym: &str, px: f64| LiveTickerRow {
+            symbol: sym.to_string(),
+            price: px,
+            change_24h_pct: 0.0,
+        };
+
+        // Sync 1: 1 BTC @ $60,000 + $10,000 USDT = $70,000 baseline
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "10000.0")]),
+            &[mk_tick("BTCUSDT", 60_000.0)],
+            3.6725,
+        )?;
+        let st1 = db.compute_statement()?;
+        assert_eq!(st1.reconciliation.trading_pnl_subfils, 0);
+
+        // Sync 2: BTC rises to $63,000 (no qty change) -> +$3,000 real P&L & +4.29% TWR
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "10000.0")]),
+            &[mk_tick("BTCUSDT", 63_000.0)],
+            3.6725,
+        )?;
+        let st2 = db.compute_statement()?;
+        let pos2 = db.list_positions()?;
+        assert_eq!(pos2.len(), 1);
+        assert!(pos2[0].pnl_subfils > 0, "BTC P&L must be positive after price rise");
+        assert!(st2.reconciliation.trading_pnl_subfils > 0);
+        assert_eq!(st2.reconciliation.discrepancy_subfils, 0);
+        let perf2 = db.compute_performance()?;
+        assert!((perf2.twr_pct - 4.2857).abs() < 0.05, "got twr={}", perf2.twr_pct);
+
+        // Sync 3: External faucet drops +$50,000 MOCKUSDT while BTC stays $63,000 -> TWR MUST NOT SPIKE!
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "10000.0"), ("MOCK", "50000.0")]),
+            &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
+            3.6725,
+        )?;
+        let perf3 = db.compute_performance()?;
+        assert!(
+            (perf3.twr_pct - perf2.twr_pct).abs() < 0.05,
+            "external faucet drop must NOT fabricate profit: before={} after={}",
+            perf2.twr_pct,
+            perf3.twr_pct
+        );
+        let st3 = db.compute_statement()?;
+        assert_eq!(st3.reconciliation.discrepancy_subfils, 0);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

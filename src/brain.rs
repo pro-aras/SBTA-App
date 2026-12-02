@@ -214,7 +214,7 @@ impl BrainEngine {
             profile.autonomy_mode,
             profile.bot_paused,
             profile.display_currency,
-            lab_cycles
+            lab_cycles / 4
         );
         if !force {
             if let Ok(g) = self.cached_briefing.lock() {
