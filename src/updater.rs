@@ -160,6 +160,45 @@ fn parse_semver(v: &str) -> (u64, u64, u64) {
     )
 }
 
+/// Selects the best matching release artifact for a given OS (`linux`, `windows`, `macos`)
+/// and architecture (`x64`, `arm64`).
+pub fn select_artifact_for_platform<'a>(
+    manifest: &'a ReleaseManifestPayload,
+    os: &str,
+    arch: &str,
+) -> Option<&'a ReleaseArtifact> {
+    let norm_os = match os {
+        "macos" | "darwin" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    };
+    let norm_arch = match arch {
+        "aarch64" | "arm64" => "arm64",
+        _ => "x64",
+    };
+    manifest
+        .artifacts
+        .iter()
+        .find(|a| a.os.eq_ignore_ascii_case(norm_os) && a.arch.eq_ignore_ascii_case(norm_arch))
+        .or_else(|| {
+            // Windows ARM64 runs x64 native setup cleanly
+            if norm_os == "windows" {
+                manifest
+                    .artifacts
+                    .iter()
+                    .find(|a| a.os.eq_ignore_ascii_case("windows"))
+            } else {
+                None
+            }
+        })
+}
+
+pub fn select_artifact_for_current_platform(
+    manifest: &ReleaseManifestPayload,
+) -> Option<&ReleaseArtifact> {
+    select_artifact_for_platform(manifest, std::env::consts::OS, std::env::consts::ARCH)
+}
+
 /// Ensures SQLite `current_version` catches up whenever a newer binary (`APP_VERSION`) is installed.
 pub fn sync_installed_binary_version(ledger: &LedgerDb) {
     let stored = ledger.get_meta("current_version", APP_VERSION);
@@ -377,5 +416,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn platform_artifact_selector_matches_os_and_arch() {
+        let payload = ReleaseManifestPayload {
+            app: "sbta-live".into(),
+            version: "3.1.0".into(),
+            published_at_iso: "2026-12-02T00:00:00Z".into(),
+            notes: vec![],
+            artifacts: vec![
+                ReleaseArtifact {
+                    name: "sbta_3.1.0_amd64.deb".into(),
+                    os: "linux".into(),
+                    arch: "x64".into(),
+                    format: "deb".into(),
+                    size_bytes: 100,
+                    sha256: "a".into(),
+                    url: "/downloads/sbta_3.1.0_amd64.deb".into(),
+                },
+                ReleaseArtifact {
+                    name: "SBTA-3.1.0-Windows-x64-Setup.exe".into(),
+                    os: "windows".into(),
+                    arch: "x64".into(),
+                    format: "exe".into(),
+                    size_bytes: 100,
+                    sha256: "b".into(),
+                    url: "/downloads/SBTA-3.1.0-Windows-x64-Setup.exe".into(),
+                },
+                ReleaseArtifact {
+                    name: "SBTA-3.1.0-macOS-arm64.dmg".into(),
+                    os: "macos".into(),
+                    arch: "arm64".into(),
+                    format: "dmg".into(),
+                    size_bytes: 100,
+                    sha256: "c".into(),
+                    url: "/downloads/SBTA-3.1.0-macOS-arm64.dmg".into(),
+                },
+                ReleaseArtifact {
+                    name: "SBTA-3.1.0-macOS-x86_64.dmg".into(),
+                    os: "macos".into(),
+                    arch: "x64".into(),
+                    format: "dmg".into(),
+                    size_bytes: 100,
+                    sha256: "d".into(),
+                    url: "/downloads/SBTA-3.1.0-macOS-x86_64.dmg".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            select_artifact_for_platform(&payload, "windows", "x86_64").map(|a| a.name.as_str()),
+            Some("SBTA-3.1.0-Windows-x64-Setup.exe")
+        );
+        assert_eq!(
+            select_artifact_for_platform(&payload, "windows", "aarch64").map(|a| a.name.as_str()),
+            Some("SBTA-3.1.0-Windows-x64-Setup.exe")
+        );
+        assert_eq!(
+            select_artifact_for_platform(&payload, "macos", "aarch64").map(|a| a.name.as_str()),
+            Some("SBTA-3.1.0-macOS-arm64.dmg")
+        );
+        assert_eq!(
+            select_artifact_for_platform(&payload, "macos", "x86_64").map(|a| a.name.as_str()),
+            Some("SBTA-3.1.0-macOS-x86_64.dmg")
+        );
+        assert_eq!(
+            select_artifact_for_platform(&payload, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("sbta_3.1.0_amd64.deb")
+        );
     }
 }

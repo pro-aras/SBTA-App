@@ -705,22 +705,27 @@ impl BrainEngine {
             "1x Spot-Only Shariah screening active.".to_string()
         };
 
+        let fmt_usd_disp = |usd: f64| -> String {
+            let val = usd * disp_rate;
+            format!("{:.2} {}", val, profile.display_currency)
+        };
         let testnet_context = TestnetLab::open(vault.vault_dir())
             .ok()
             .and_then(|lab| lab.status(vault).ok())
             .map(|st| {
                 format!(
-                    "Testnet Lab (practice, zero real money): cycles={}, gen={}, \
-                     Evolving=${:.2} ({:+.2}%, {} trades, open={}, alpha={:+.1}bps), \
-                     Frozen=${:.2} ({:+.2}%), BTC_BH={:+.2}%, backend={}.",
+                    "Testnet Lab (practice, zero real money, budget {}): cycles={}, gen={}, \
+                     Evolving={} ({:+.2}%, {} trades, open={}, alpha={:+.1}bps), \
+                     Frozen={} ({:+.2}%), BTC_BH={:+.2}%, backend={}.",
+                    fmt_usd_disp(st.start_equity_usd),
                     st.cycles_completed,
                     st.evolution_generation,
-                    st.evolving.equity_usd,
+                    fmt_usd_disp(st.evolving.equity_usd),
                     st.evolving.return_pct,
                     st.evolving.total_trades,
                     st.evolving.open_positions,
                     st.evolving.mean_skill_alpha_bps,
-                    st.frozen_twin.equity_usd,
+                    fmt_usd_disp(st.frozen_twin.equity_usd),
                     st.frozen_twin.return_pct,
                     st.btc_buy_hold_return_pct,
                     st.execution_backend
@@ -745,10 +750,20 @@ impl BrainEngine {
                     let formatted: Vec<String> = tickers
                         .iter()
                         .map(|t| {
-                            format!(
-                                "{}=${:.2} ({:+.2}% 24h)",
-                                t.symbol, t.price, t.change_24h_pct
-                            )
+                            if profile.display_currency == "USD" || profile.display_currency == "USDT" {
+                                format!(
+                                    "{}=${:.2} ({:+.2}% 24h)",
+                                    t.symbol, t.price, t.change_24h_pct
+                                )
+                            } else {
+                                format!(
+                                    "{}={} (${:.2}, {:+.2}% 24h)",
+                                    t.symbol,
+                                    fmt_usd_disp(t.price),
+                                    t.price,
+                                    t.change_24h_pct
+                                )
+                            }
                         })
                         .collect();
                     live_quotes_context = format!(

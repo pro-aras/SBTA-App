@@ -218,6 +218,35 @@ ZIP_SHA="$(sha256sum "${ZIP_OUT}" | awk '{print $1}')"
 ZIP_SIZE="$(stat -c%s "${ZIP_OUT}")"
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+EXTRA_ARTIFACTS=""
+append_extra_artifact() {
+  local fname="$1" os="$2" arch="$3" fmt="$4"
+  local fpath=""
+  if [[ -f "${DOWNLOADS_DIR}/${fname}" ]]; then
+    fpath="${DOWNLOADS_DIR}/${fname}"
+  elif [[ -n "${SBTA_WEBSITE_DOWNLOADS_DIR}" && -f "${SBTA_WEBSITE_DOWNLOADS_DIR}/${fname}" ]]; then
+    fpath="${SBTA_WEBSITE_DOWNLOADS_DIR}/${fname}"
+  fi
+  if [[ -n "${fpath}" ]]; then
+    local fsha fsize
+    fsha="$(sha256sum "${fpath}" | awk '{print $1}')"
+    fsize="$(stat -c%s "${fpath}")"
+    EXTRA_ARTIFACTS="${EXTRA_ARTIFACTS},
+    {
+      \"name\": \"${fname}\",
+      \"os\": \"${os}\",
+      \"arch\": \"${arch}\",
+      \"format\": \"${fmt}\",
+      \"size_bytes\": ${fsize},
+      \"sha256\": \"${fsha}\",
+      \"url\": \"/downloads/${fname}\"
+    }"
+  fi
+}
+append_extra_artifact "SBTA-${VERSION}-Windows-x64-Setup.exe" "windows" "x64" "exe"
+append_extra_artifact "SBTA-${VERSION}-macOS-arm64.dmg" "macos" "arm64" "dmg"
+append_extra_artifact "SBTA-${VERSION}-macOS-x86_64.dmg" "macos" "x64" "dmg"
+
 RAW_MANIFEST="${WORK_DIR}/manifest_payload.json"
 cat > "${RAW_MANIFEST}" <<EOF
 {
@@ -225,11 +254,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Full-screen guided onboarding with smart suggested risk presets, optional skip controls, and Autonomous vs. Manual setup right from the start",
+    "Full-screen guided onboarding with smart suggested risk presets, currency-aware Practice Budget, optional skip controls, and Autonomous vs. Manual setup right from the start",
     "Alive on-device Aras AI with live time-aware briefings, proactive strategy updates, lower memory usage with automatic idle sleep, and automatic key protection",
     "Built-in Device Continuity with cross-platform Keep Computer Awake and hardware-aware Auto Network Recovery without reboots",
-    "Autonomous Binance Spot Testnet practice lab with dual-polarity experience memory, optional manual override controls in Account, and live benchmark comparisons",
-    "Real-time News Radar, daily four-source Halal screening, 354-day Lunar Zakat tracking, multi-currency conversion, and Light / Dark / Auto appearance modes"
+    "Autonomous Binance Spot Testnet practice lab with customizable practice capital in your preferred currency, dual-polarity experience memory, and live benchmark comparisons",
+    "Real-time News Radar, daily four-source Halal screening, 354-day Lunar Zakat tracking, live multi-currency conversion everywhere, and Light / Dark / Auto appearance modes"
   ],
   "artifacts": [
     {
@@ -258,7 +287,7 @@ cat > "${RAW_MANIFEST}" <<EOF
       "size_bytes": ${ZIP_SIZE},
       "sha256": "${ZIP_SHA}",
       "url": "/downloads/${ZIP_NAME}"
-    }
+    }${EXTRA_ARTIFACTS}
   ]
 }
 EOF

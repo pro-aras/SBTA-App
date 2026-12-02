@@ -3854,16 +3854,16 @@ table.data-table {
                 <div class="card-meta" id="autonomyModeHint" style="margin-top:6px;font-size:12px;">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
               </div>
               <div class="field">
-                <label for="profPracticeBudget">Practice Lab Capital Budget (USD)</label>
-                <input id="profPracticeBudget" type="number" min="100" max="10000000" step="100" value="2000" placeholder="2000">
+                <label for="profPracticeBudget" id="profPracticeBudgetLabel">Practice Lab Capital Budget</label>
+                <input class="input" id="profPracticeBudget" type="number" min="1" max="1000000000" step="any" value="2000" placeholder="2000">
                 <div class="head-actions" style="margin-top:8px;flex-wrap:wrap;gap:6px;">
-                  <button type="button" class="btn btn-sm" data-budget-preset="500">$500</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="2000">$2,000</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="10000">$10,000</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="500" id="budgetPresetLow">$500</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="2000" id="budgetPresetMid">$2,000</button>
+                  <button type="button" class="btn btn-sm" data-budget-preset="10000" id="budgetPresetHigh">$10,000</button>
                   <button type="button" class="btn btn-sm" data-budget-preset="full_cash" id="budgetFullCashBtn">Full Cash</button>
                   <button type="button" class="btn btn-sm" data-budget-preset="full_wallet" id="budgetFullWalletBtn">Full Wallet</button>
                 </div>
-                <div class="card-meta" id="practiceBudgetHint" style="margin-top:6px;font-size:12px;">Choose any starting practice amount ($100 up to your full synced Testnet wallet). Learned strategies stay intact when you resize.</div>
+                <div class="card-meta" id="practiceBudgetHint" style="margin-top:6px;font-size:12px;">Shown in your selected display currency. Set any amount up to your full synced Testnet wallet without losing learned strategies.</div>
               </div>
               <div class="m3-range-field" data-m3-range data-accent="var(--ch-info)" data-unit="%">
                 <div class="m3-range-top">
@@ -3911,6 +3911,11 @@ table.data-table {
                   </div>
                 </div>
                 <input class="m3-slider" type="range" min="0" max="80" step="1" value="20" aria-label="Cash Reserve Minimum slider">
+              </div>
+
+              <div class="field">
+                <label for="profStrictness">Shariah Screening Strictness</label>
+                <div class="cselect" id="profStrictness" data-aria-label="Shariah Screening Strictness"></div>
               </div>
 
               <div class="field">
@@ -4084,7 +4089,7 @@ table.data-table {
         <button type="button" class="aras-suggest-btn" data-prompt="Hey Aras">Hey Aras</button>
         <button type="button" class="aras-suggest-btn" data-prompt="Review my portfolio and risk limits">Review portfolio</button>
         <button type="button" class="aras-suggest-btn" data-prompt="Move positions to top">Positions first</button>
-        <button type="button" class="aras-suggest-btn" data-prompt="Switch currency to USD">Use USD</button>
+        <button type="button" class="aras-suggest-btn" id="arasSuggestCurBtn" data-prompt="Switch currency to AED">Use AED</button>
       </div>
 
       <div class="aras-composer-wrap">
@@ -4228,7 +4233,7 @@ table.data-table {
             <input class="input mono" id="manQty" placeholder="0.01">
           </div>
           <div class="field">
-            <label for="manAmount">Amount or Price (in AED)</label>
+            <label for="manAmount" id="manAmountLabel">Amount or Price</label>
             <input class="input mono" id="manAmount" placeholder="1000.00" required>
           </div>
         </div>
@@ -4588,9 +4593,26 @@ table.data-table {
     return usd * fxRateFor(cur);
   }
 
-  function usdToDisplayNum(usd) {
-    const cur = getDisplayCurrency();
+  function usdToDisplayNum(usd, currencyCode) {
+    const cur = currencyCode || getDisplayCurrency();
     return Number(usd || 0) * fxRateFor(cur);
+  }
+
+  function displayToUsdNum(dispVal, currencyCode) {
+    const cur = currencyCode || getDisplayCurrency();
+    const rate = fxRateFor(cur) || 1;
+    return Number(dispVal || 0) / rate;
+  }
+
+  function displayToAedNum(dispVal, currencyCode) {
+    return displayToUsdNum(dispVal, currencyCode) * fxRateFor('AED');
+  }
+
+  function fmtWholeMoney(val, currencyCode) {
+    const cur = currencyCode || getDisplayCurrency();
+    const prefix = CURRENCY_SYMBOLS[cur] || (cur + ' ');
+    const n = Math.round(Number(val || 0));
+    return `${prefix}${Math.abs(n).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
   }
 
   function fmtMoney(val, currencyCode) {
@@ -4842,6 +4864,7 @@ table.data-table {
   initCustomSelect($('#profExecMode'), EXEC_MODE_OPTIONS, 'testnet');
   initCustomSelect($('#profBotPaused'), BOT_STATE_OPTIONS, 'true');
   initCustomSelect($('#profAutonomyMode'), AUTONOMY_MODE_OPTIONS, 'autonomous');
+  initCustomSelect($('#profStrictness'), STRICTNESS_OPTIONS, 'strict');
   initCustomSelect($('#profNisab'), NISAB_OPTIONS, 'silver_595g');
   initCustomSelect($('#exProvider'), PROVIDER_OPTIONS, 'binance_testnet');
   initCustomSelect($('#layDensity'), DENSITY_OPTIONS, 'comfortable');
@@ -5690,7 +5713,8 @@ table.data-table {
         const pnlClass = pnlSubfils > 0 ? 'pos' : pnlSubfils < 0 ? 'neg' : '';
         const pnlSign = pnlSubfils > 0 ? '+' : '';
         const needsSetup = !st.has_binance_key && !st.initialized && totalEq === 0;
-        const tnEvoEq = tn && tn.evolving ? fmtMoney(usdToDisplayNum(tn.evolving.equity_usd || 2000)) : '$2,000.00';
+        const tnStartUsd = Number(tn?.start_equity_usd || 2000);
+        const tnEvoEq = tn && tn.evolving ? fmtMoney(usdToDisplayNum(tn.evolving.equity_usd || tnStartUsd)) : fmtMoney(usdToDisplayNum(tnStartUsd));
         const tnEvoRet = tn && tn.evolving ? fmtPct(tn.evolving.return_pct || 0) : '+0.00%';
         const tnFrzRet = tn && tn.frozen_twin ? fmtPct(tn.frozen_twin.return_pct || 0) : '+0.00%';
         const tnTrades = tn && tn.evolving ? Number(tn.evolving.total_trades || 0) : 0;
@@ -6228,12 +6252,12 @@ table.data-table {
 
     if (tn) {
       const modeLbl = tn.testnet_key_connected ? 'Binance Testnet orders' : 'Live Spot quote tracker';
-      const startBudget = Number(tn.start_equity_usd || 2000);
-      const budgetLbl = `$${startBudget.toLocaleString('en-US', { maximumFractionDigits: 0 })} budget`;
+      const startBudgetUsd = Number(tn.start_equity_usd || 2000);
+      const budgetLbl = `${fmtWholeMoney(usdToDisplayNum(startBudgetUsd))} budget`;
       $('#testnetLabMeta').textContent = `Practice only · ${budgetLbl} · ${modeLbl} · ${tn.cycles_completed || 0} cycles`;
-      $('#tnEvolvingEq').textContent = `$${Number(tn.evolving?.equity_usd || startBudget).toFixed(2)}`;
+      $('#tnEvolvingEq').textContent = fmtMoney(usdToDisplayNum(tn.evolving?.equity_usd || startBudgetUsd));
       $('#tnEvolvingSub').textContent = `${fmtPct(tn.evolving?.return_pct || 0)} · ${tn.evolving?.total_trades || 0} trades`;
-      $('#tnFrozenEq').textContent = `$${Number(tn.frozen_twin?.equity_usd || startBudget).toFixed(2)}`;
+      $('#tnFrozenEq').textContent = fmtMoney(usdToDisplayNum(tn.frozen_twin?.equity_usd || startBudgetUsd));
       $('#tnFrozenSub').textContent = `${fmtPct(tn.frozen_twin?.return_pct || 0)} · Static control`;
       const btcEl2 = $('#tnBtcVal');
       btcEl2.textContent = fmtPct(tn.btc_buy_hold_return_pct || 0);
@@ -6583,21 +6607,33 @@ table.data-table {
     }
   }
 
+  function openManualEntryModal() {
+    const cur = getDisplayCurrency();
+    if ($('#manAmountLabel')) $('#manAmountLabel').textContent = `Amount or Price (in ${cur})`;
+    openModal('manualEntryModal');
+  }
   $('#printStmtBtn').addEventListener('click', () => window.print());
-  $('#openManualEntryBtn').addEventListener('click', () => openModal('manualEntryModal'));
-  $('#stmtManualBtn').addEventListener('click', () => openModal('manualEntryModal'));
+  $('#openManualEntryBtn').addEventListener('click', openManualEntryModal);
+  $('#stmtManualBtn').addEventListener('click', openManualEntryModal);
 
   $('#manualEntryForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const txType = $('#manType').value;
     const isSpot = txType === 'spot_buy' || txType === 'spot_sell';
+    const cur = getDisplayCurrency();
+    const rawNum = Number(String($('#manAmount').value || '').replace(/,/g, '').trim());
+    if (!Number.isFinite(rawNum) || rawNum <= 0) {
+      showToast(`Enter a valid positive amount in ${cur}`, 'warn');
+      return;
+    }
+    const aedConverted = displayToAedNum(rawNum, cur).toFixed(4);
     const payload = {
       tx_type: txType,
-      symbol: isSpot ? $('#manSymbol').value.trim().toUpperCase() : 'AED',
+      symbol: isSpot ? $('#manSymbol').value.trim().toUpperCase() : cur,
       qty_fmt: isSpot ? ($('#manQty').value.trim() || '0.01') : undefined,
-      price_aed: isSpot ? $('#manAmount').value.trim() : undefined,
-      amount_aed: !isSpot ? $('#manAmount').value.trim() : undefined,
-      note: $('#manNote').value.trim() || 'Manual entry'
+      price_aed: isSpot ? aedConverted : undefined,
+      amount_aed: !isSpot ? aedConverted : undefined,
+      note: $('#manNote').value.trim() || `Manual entry (${fmtMoney(rawNum, cur)})`
     };
     try {
       const res = await apiJson('/api/ledger/entry', { method: 'POST', body: JSON.stringify(payload) });
@@ -6657,33 +6693,77 @@ table.data-table {
   });
   $('#profNisab').addEventListener('change', updateAccountLiveMotion);
 
+  let _lastBudgetCur = null;
+  function syncPracticeBudgetCurrencyUi(targetCur, convertExistingInput = false) {
+    const cur = targetCur || getDisplayCurrency();
+    const input = $('#profPracticeBudget');
+    if (convertExistingInput && input && _lastBudgetCur && _lastBudgetCur !== cur) {
+      const curNum = Number(input.value);
+      if (Number.isFinite(curNum) && curNum > 0) {
+        const usdVal = displayToUsdNum(curNum, _lastBudgetCur);
+        input.value = Math.max(1, Math.round(usdToDisplayNum(usdVal, cur)));
+      }
+    }
+    _lastBudgetCur = cur;
+    if ($('#profPracticeBudgetLabel')) {
+      $('#profPracticeBudgetLabel').textContent = `Practice Lab Capital Budget (${cur})`;
+    }
+    const presetMap = [
+      ['#budgetPresetLow', 500],
+      ['#budgetPresetMid', 2000],
+      ['#budgetPresetHigh', 10000]
+    ];
+    presetMap.forEach(([sel, usdBase]) => {
+      const el = $(sel);
+      if (el) el.textContent = fmtWholeMoney(usdToDisplayNum(usdBase, cur), cur);
+    });
+    const cashDisp = Math.max(0, Math.round(usdToDisplayNum(subfilsToDisplayNum(app.state?.cash_balance_subfils || 0) / (fxRateFor(getDisplayCurrency()) || 1), cur)));
+    const eqDisp = Math.max(0, Math.round(usdToDisplayNum(subfilsToDisplayNum(app.state?.actual_total_equity_subfils || 0) / (fxRateFor(getDisplayCurrency()) || 1), cur)));
+    if ($('#budgetFullCashBtn')) {
+      $('#budgetFullCashBtn').textContent = cashDisp > 0 ? `Full Cash (${fmtWholeMoney(cashDisp, cur)})` : 'Full Cash';
+    }
+    if ($('#budgetFullWalletBtn')) {
+      $('#budgetFullWalletBtn').textContent = eqDisp > 0 ? `Full Wallet (${fmtWholeMoney(eqDisp, cur)})` : 'Full Wallet';
+    }
+    const minLocal = fmtWholeMoney(usdToDisplayNum(100, cur), cur);
+    if ($('#practiceBudgetHint')) {
+      $('#practiceBudgetHint').textContent = `Shown in ${cur}. Choose any amount from ${minLocal} up to your full synced Testnet wallet without losing learned strategies.`;
+    }
+  }
+
+  $('#profCurrency').addEventListener('change', () => {
+    syncPracticeBudgetCurrencyUi($('#profCurrency').value, true);
+  });
+
   function populateAccountForms() {
     if (!app.state) return;
     const p = app.state.profile || {};
+    const curBtn = $('#arasSuggestCurBtn');
+    if (curBtn) {
+      const nextCur = (p.display_currency || 'USD') === 'USD' ? 'AED' : 'USD';
+      curBtn.dataset.prompt = `Switch currency to ${nextCur}`;
+      curBtn.textContent = `Use ${nextCur}`;
+    }
     if (document.activeElement && document.activeElement.closest('#acc-tab-profile')) return;
     $('#profName').value = p.user_name || '';
-    $('#profCurrency').value = p.display_currency || 'USD';
+    const cur = p.display_currency || 'USD';
+    $('#profCurrency').value = cur;
     $('#profExecMode').value = p.execution_mode || 'testnet';
     $('#profBotPaused').value = String(p.bot_paused !== false);
     $('#profAutonomyMode').value = p.autonomy_mode || 'autonomous';
     updateAutonomyHint();
     if ($('#profPracticeBudget')) {
-      const curBudget = Number(p.practice_budget_usd || app.state.testnet_lab?.start_equity_usd || 2000);
-      $('#profPracticeBudget').value = Math.round(curBudget);
-      const fxAed = Number(app.state.fx_aed_per_usd || 3.6725) || 3.6725;
-      const cashUsd = Math.max(0, Math.round((Number(app.state.cash_balance_subfils || 0) / 10000) / fxAed));
-      const eqUsd = Math.max(0, Math.round((Number(app.state.actual_total_equity_subfils || 0) / 10000) / fxAed));
-      if ($('#budgetFullCashBtn')) {
-        $('#budgetFullCashBtn').textContent = cashUsd >= 100 ? `Full Cash ($${cashUsd.toLocaleString('en-US')})` : 'Full Cash';
-      }
-      if ($('#budgetFullWalletBtn')) {
-        $('#budgetFullWalletBtn').textContent = eqUsd >= 100 ? `Full Wallet ($${eqUsd.toLocaleString('en-US')})` : 'Full Wallet';
-      }
+      const curBudgetUsd = Number(p.practice_budget_usd || app.state.testnet_lab?.start_equity_usd || 2000);
+      $('#profPracticeBudget').value = Math.max(1, Math.round(usdToDisplayNum(curBudgetUsd, cur)));
+      syncPracticeBudgetCurrencyUi(cur, false);
     }
     $('#profMaxCoin').value = p.max_coin_alloc_pct ?? 15;
     $('#profDailyStop').value = p.daily_loss_stop_pct ?? 2.5;
     $('#profMaxDd').value = p.max_drawdown_pct ?? 8;
     $('#profReserve').value = p.reserve_cash_pct ?? 20;
+    if ($('#profStrictness')) {
+      $('#profStrictness').value = p.shariah_strictness === 'majority' ? 'balanced' : (p.shariah_strictness || 'strict');
+    }
     $('#profNisab').value = app.state.nisab_standard || 'silver_595g';
     $('#profHawl').value = app.state.hawl_day || 1;
     if ($('#profKeepAwake')) $('#profKeepAwake').checked = Boolean(p.keep_awake_enabled);
@@ -6786,28 +6866,34 @@ table.data-table {
     btn.addEventListener('click', () => {
       const input = $('#profPracticeBudget');
       if (!input) return;
+      const cur = $('#profCurrency')?.value || getDisplayCurrency();
       const mode = btn.dataset.budgetPreset;
-      const fxAed = Number(app.state?.fx_aed_per_usd || 3.6725) || 3.6725;
+      let targetUsd = 2000;
       if (mode === 'full_cash') {
-        const cashUsd = Math.round((Number(app.state?.cash_balance_subfils || 0) / 10000) / fxAed);
-        input.value = Math.max(100, cashUsd || 2000);
+        targetUsd = (Number(app.state?.cash_balance_subfils || 0) / 10000) / (fxRateFor('AED') || 3.6725);
+        if (targetUsd < 100) targetUsd = 2000;
       } else if (mode === 'full_wallet') {
-        const eqUsd = Math.round((Number(app.state?.actual_total_equity_subfils || 0) / 10000) / fxAed);
-        input.value = Math.max(100, eqUsd || 2000);
+        targetUsd = (Number(app.state?.actual_total_equity_subfils || 0) / 10000) / (fxRateFor('AED') || 3.6725);
+        if (targetUsd < 100) targetUsd = 2000;
       } else {
-        input.value = Number(mode) || 2000;
+        targetUsd = Number(mode) || 2000;
       }
-      showToast(`Practice budget set to $${Number(input.value).toLocaleString('en-US')}. Click Save Profile to apply.`, 'pos');
+      const dispVal = Math.max(1, Math.round(usdToDisplayNum(targetUsd, cur)));
+      input.value = dispVal;
+      showToast(`Practice budget set to ${fmtWholeMoney(dispVal, cur)}. Click Save Profile to apply.`, 'pos');
     });
   });
 
   $('#saveProfileBtn').addEventListener('click', async () => {
+    const selectedCur = $('#profCurrency').value || getDisplayCurrency();
+    const budgetDisp = Number($('#profPracticeBudget')?.value || 0);
+    const budgetUsd = budgetDisp > 0 ? Math.max(100, displayToUsdNum(budgetDisp, selectedCur)) : 2000;
     const payload = {
       user_name: $('#profName').value.trim(),
-      display_currency: $('#profCurrency').value,
+      display_currency: selectedCur,
       execution_mode: $('#profExecMode').value,
       autonomy_mode: $('#profAutonomyMode').value,
-      practice_budget_usd: Math.max(100, Number($('#profPracticeBudget')?.value || 2000)),
+      practice_budget_usd: Number(budgetUsd.toFixed(2)),
       keep_awake_enabled: Boolean($('#profKeepAwake')?.checked),
       auto_net_refresh_enabled: Boolean($('#profAutoNetRefresh')?.checked),
       bot_paused: $('#profBotPaused').value === 'true',
@@ -6815,6 +6901,7 @@ table.data-table {
       daily_loss_stop_pct: Number($('#profDailyStop').value),
       max_drawdown_pct: Number($('#profMaxDd').value),
       reserve_cash_pct: Number($('#profReserve').value),
+      shariah_strictness: $('#profStrictness')?.value || 'strict',
       nisab_standard: $('#profNisab').value,
       hawl_day: Number($('#profHawl').value)
     };
@@ -7538,12 +7625,13 @@ table.data-table {
       theme_mode: app.themePref || p.theme_mode || 'dark',
       autonomy_mode: p.autonomy_mode || 'autonomous',
       execution_mode: p.execution_mode || 'testnet',
+      practice_budget_usd: Number(p.practice_budget_usd || app.state?.testnet_lab?.start_equity_usd || 2000),
       risk_preset: 'balanced',
       max_coin_alloc_pct: p.max_coin_alloc_pct ?? 15,
       daily_loss_stop_pct: p.daily_loss_stop_pct ?? 2.5,
       max_drawdown_pct: p.max_drawdown_pct ?? 8,
       reserve_cash_pct: p.reserve_cash_pct ?? 20,
-      shariah_strictness: p.shariah_strictness || 'strict',
+      shariah_strictness: p.shariah_strictness === 'majority' ? 'balanced' : (p.shariah_strictness || 'strict'),
       nisab_standard: (app.state && app.state.nisab_standard) || 'silver_595g',
       hawl_day: (app.state && app.state.hawl_day) || 1,
       keep_awake_enabled: Boolean(p.keep_awake_enabled),
@@ -7813,10 +7901,24 @@ table.data-table {
               <div class="cselect" id="onbNisab" data-aria-label="Zakat Nisab Standard"></div>
             </div>
           </div>
+          <div class="field">
+            <label for="onbBudget">Practice Lab Capital Budget (${esc(d.display_currency)})</label>
+            <input class="input" id="onbBudget" type="number" min="1" max="1000000000" step="any" value="${Math.max(1, Math.round(usdToDisplayNum(d.practice_budget_usd || 2000, d.display_currency)))}">
+            <div class="onb-suggest-bar" style="margin-top:8px;">
+              ${[500, 2000, 10000].map(u => `<button type="button" class="onb-suggest-chip" data-onb-budget="${u}">${esc(fmtWholeMoney(usdToDisplayNum(u, d.display_currency), d.display_currency))}</button>`).join('')}
+            </div>
+          </div>
         </div>`;
 
       initCustomSelect($('#onbStrict'), STRICTNESS_OPTIONS, d.shariah_strictness);
       initCustomSelect($('#onbNisab'), NISAB_OPTIONS, d.nisab_standard);
+      $$('[data-onb-budget]', body).forEach(btn => {
+        btn.addEventListener('click', () => {
+          const usdVal = Number(btn.dataset.onbBudget) || 2000;
+          d.practice_budget_usd = usdVal;
+          if ($('#onbBudget')) $('#onbBudget').value = Math.max(1, Math.round(usdToDisplayNum(usdVal, d.display_currency)));
+        });
+      });
       initM3Ranges(body);
       const refreshOnbRisk = () => {
         renderRiskShieldWidget($('#onbRiskShieldMotion'), {
@@ -7999,6 +8101,10 @@ table.data-table {
       d.reserve_cash_pct = Number($('#onbRes')?.value || 20);
       d.shariah_strictness = $('#onbStrict')?.value || 'strict';
       d.nisab_standard = $('#onbNisab')?.value || 'silver_595g';
+      const onbBudDisp = Number($('#onbBudget')?.value || 0);
+      if (onbBudDisp > 0) {
+        d.practice_budget_usd = Math.max(100, Number(displayToUsdNum(onbBudDisp, d.display_currency).toFixed(2)));
+      }
     } else if (app.onbStep === 3) {
       d.keep_awake_enabled = Boolean($('#onbKeepAwake')?.checked);
       d.auto_net_refresh_enabled = Boolean($('#onbAutoNet')?.checked);
@@ -8036,6 +8142,7 @@ table.data-table {
           theme_mode: d.theme_mode,
           autonomy_mode: d.autonomy_mode,
           execution_mode: d.execution_mode,
+          practice_budget_usd: d.practice_budget_usd || 2000,
           keep_awake_enabled: d.keep_awake_enabled,
           auto_net_refresh_enabled: d.auto_net_refresh_enabled,
           bot_paused: true,

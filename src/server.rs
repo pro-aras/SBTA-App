@@ -454,9 +454,14 @@ async fn api_profile_update(
                     ));
                 }
                 if (old.practice_budget_usd - p.practice_budget_usd).abs() >= 1.0 {
+                    let fx = st.brain.cached_fx_or_default();
+                    let rate = *fx.rates.get(&p.display_currency).unwrap_or(&1.0);
                     diffs.push(format!(
-                        "Practice Lab budget resized from ${:.0} to ${:.0}",
-                        old.practice_budget_usd, p.practice_budget_usd
+                        "Practice Lab budget resized from {:.0} {} to {:.0} {}",
+                        old.practice_budget_usd * rate,
+                        p.display_currency,
+                        p.practice_budget_usd * rate,
+                        p.display_currency
                     ));
                 }
                 if old.bot_paused != p.bot_paused {
@@ -1205,13 +1210,22 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
                 .ledger
                 .sync_live_binance_balances(&snap, &tickers, usd_to_aed);
             if let Ok((pos_n, eq_usd)) = sync_summary {
+                let disp_cur = st
+                    .ledger
+                    .get_profile()
+                    .map(|pr| pr.display_currency)
+                    .unwrap_or_else(|_| "USD".to_string());
+                let disp_rate = *fx.rates.get(&disp_cur).unwrap_or(&1.0);
                 let _ = st.ledger.record_decision(
                     "BINANCE",
                     "SYNCED",
                     if is_testnet { "testnet" } else { "live" },
                     &format!(
-                        "Synced {} ({} positions, ${:.2} equity)",
-                        snap.network, pos_n, eq_usd
+                        "Synced {} ({} positions, {:.2} {} equity)",
+                        snap.network,
+                        pos_n,
+                        eq_usd * disp_rate,
+                        disp_cur
                     ),
                     "Verified live Spot balances directly from Binance API using encrypted Vault credentials.",
                     &snap.note,

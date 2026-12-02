@@ -174,6 +174,16 @@ impl CmmEngine {
                 dirs.push(PathBuf::from(home.trim()).join(".local/share/sbta/models"));
             }
         }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                dirs.push(PathBuf::from(appdata.trim()).join("sbta").join("models"));
+            }
+        }
+        if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+            if !localappdata.trim().is_empty() {
+                dirs.push(PathBuf::from(localappdata.trim()).join("sbta").join("models"));
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 dirs.push(dir.join("models"));

@@ -156,40 +156,79 @@ pub fn audit_reply_grounding(reply: &str, live_context: &str, has_live_prices: b
         }
     }
 
-    // 2. Check dollar figures ($123.45) against verified live context tokens
-    let bytes = reply.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_digit() || bytes[end] == b',' || bytes[end] == b'.')
+    // 2. Check currency figures ($123.45, €123.45, £123.45, AED 123.45, SAR 123.45, etc.) against verified live context tokens
+    let mut check_numeric_token = |label: &str, raw_num: &str| {
+        let trimmed = raw_num.trim_end_matches('.');
+        let clean_num = trimmed.replace(',', "");
+        let val = clean_num.parse::<f64>().unwrap_or(0.0);
+        checked_numbers += 1;
+        if val > 0.0 {
+            let in_ctx_exact = norm_ctx.contains(&clean_num)
+                || live_context.contains(trimmed)
+                || norm_ctx.contains(&format!("{val:.2}"));
+            let in_ctx_rounded = has_live_prices
+                && (norm_ctx.contains(&format!("{:.0}", val.trunc()))
+                    || norm_ctx.contains(&format!("{:.0}", val.round())));
+            if !in_ctx_exact && !in_ctx_rounded {
+                warnings.push(format!(
+                    "ungrounded currency figure {label}{trimmed} not in live context"
+                ));
+            }
+        }
+    };
+
+    let chars: Vec<(usize, char)> = reply.char_indices().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let (_, ch) = chars[idx];
+        if ch == '$' || ch == '€' || ch == '£' {
+            let mut j = idx + 1;
+            while j < chars.len() && chars[j].1 == ' ' {
+                j += 1;
+            }
+            let num_start = j;
+            while j < chars.len()
+                && (chars[j].1.is_ascii_digit() || chars[j].1 == ',' || chars[j].1 == '.')
             {
-                end += 1;
+                j += 1;
             }
-            if end > start {
-                let raw_num = reply[start..end].trim_end_matches('.');
-                let clean_num = raw_num.replace(',', "");
-                let val = clean_num.parse::<f64>().unwrap_or(0.0);
-                checked_numbers += 1;
-                if val > 0.0 {
-                    let in_ctx_exact = norm_ctx.contains(&clean_num)
-                        || live_context.contains(raw_num)
-                        || norm_ctx.contains(&format!("{val:.2}"));
-                    let in_ctx_rounded = has_live_prices
-                        && (norm_ctx.contains(&format!("{:.0}", val.trunc()))
-                            || norm_ctx.contains(&format!("{:.0}", val.round())));
-                    if !in_ctx_exact && !in_ctx_rounded {
-                        warnings.push(format!(
-                            "ungrounded dollar figure ${raw_num} not in live context"
-                        ));
-                    }
+            if j > num_start {
+                let s_byte = chars[num_start].0;
+                let e_byte = if j < chars.len() { chars[j].0 } else { reply.len() };
+                check_numeric_token(&ch.to_string(), &reply[s_byte..e_byte]);
+            }
+            idx = j.max(idx + 1);
+            continue;
+        }
+        // Check ISO currency prefix: "AED 1,234.56", "SAR 500", "EUR 200", etc.
+        let byte_pos = chars[idx].0;
+        let rest = &reply[byte_pos..];
+        let mut matched_iso = false;
+        for iso in ["AED ", "SAR ", "EUR ", "GBP ", "USD ", "PKR ", "INR ", "MYR ", "TRY "] {
+            if rest.starts_with(iso) {
+                let after_byte = byte_pos + iso.len();
+                let mut k = idx;
+                while k < chars.len() && chars[k].0 < after_byte {
+                    k += 1;
                 }
+                let num_start = k;
+                while k < chars.len()
+                    && (chars[k].1.is_ascii_digit() || chars[k].1 == ',' || chars[k].1 == '.')
+                {
+                    k += 1;
+                }
+                if k > num_start {
+                    let s_byte = chars[num_start].0;
+                    let e_byte = if k < chars.len() { chars[k].0 } else { reply.len() };
+                    check_numeric_token(iso, &reply[s_byte..e_byte]);
+                    idx = k;
+                    matched_iso = true;
+                }
+                break;
             }
-            i = end;
-        } else {
-            i += 1;
+        }
+        if !matched_iso {
+            idx += 1;
         }
     }
 
@@ -433,6 +472,19 @@ mod tests {
             false,
         );
         assert!(refusal_ok.grounded);
+        // Non-USD currency grounding (AED / EUR)
+        let bad_aed = audit_reply_grounding(
+            "Your Testnet equity is AED 999,999.00 right now.",
+            "Evolving=7345.00 AED (+1.12%)",
+            true,
+        );
+        assert!(!bad_aed.grounded);
+        let good_aed = audit_reply_grounding(
+            "Your Testnet equity is AED 7,345.00 right now.",
+            "Evolving=7345.00 AED (+1.12%)",
+            true,
+        );
+        assert!(good_aed.grounded);
     }
 
     #[test]

@@ -2046,8 +2046,10 @@ impl LedgerDb {
         }
         if let Some(ref v) = req.shariah_strictness {
             let s = v.trim().to_ascii_lowercase();
-            if matches!(s.as_str(), "strict" | "majority") {
-                p.shariah_strictness = s;
+            if s == "strict" {
+                p.shariah_strictness = "strict".to_string();
+            } else if matches!(s.as_str(), "balanced" | "majority") {
+                p.shariah_strictness = "balanced".to_string();
             }
         }
         if let Some(ref coins) = req.cycle_coins {

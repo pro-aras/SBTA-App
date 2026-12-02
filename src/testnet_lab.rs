@@ -401,10 +401,22 @@ impl TestnetLab {
             .iter()
             .map(|s| s.to_ascii_uppercase())
             .collect();
+        let strict_shariah = profile.shariah_strictness != "balanced" && profile.shariah_strictness != "majority";
         if let Some(a) = &audit {
             for t in &a.tokens {
                 let sym_u = t.symbol.to_ascii_uppercase();
-                if t.consensus == "RED" {
+                let any_source_red = [
+                    t.ifg.as_str(),
+                    t.cryptohalal.as_str(),
+                    t.musaffa.as_str(),
+                    t.aaoifi.as_str(),
+                ]
+                .iter()
+                .any(|v| {
+                    let u = v.trim().to_ascii_uppercase();
+                    u == "RED" || u == "HARAM" || u == "NON-COMPLIANT"
+                });
+                if t.consensus == "RED" || (strict_shariah && any_source_red) {
                     red_set.insert(sym_u);
                 } else if t.consensus == "GREEN" && sym_u.ends_with("USDT") {
                     if is_autonomous {
@@ -568,16 +580,33 @@ impl TestnetLab {
         // Sort candidates by highest positive fee-adjusted net edge first
         quants.sort_by(|a, b| b.0.net_edge_bps.cmp(&a.0.net_edge_bps));
 
-        // Pre-compute evolving portfolio snapshot so Autonomous Aras AI knows its exact cash & exposure
-        let (evo_cash_now, evo_eq_now, evo_open_cnt) = {
+        // Pre-compute evolving portfolio snapshot & UTC daily-loss circuit breaker
+        let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+        let (evo_cash_now, evo_eq_now, evo_open_cnt, daily_stop_hit) = {
             let c = self.conn()?;
             let sum = self.build_track_summary(&c, "evolving")?;
-            (sum.cash_usd, sum.equity_usd.max(1.0), sum.open_positions)
+            let eq = sum.equity_usd.max(1.0);
+            let stored_day = self.get_meta_str(&c, "evolving_day_utc", "");
+            let day_start = if stored_day != today_utc {
+                self.set_meta(&c, "evolving_day_utc", &today_utc);
+                self.set_meta(&c, "evolving_day_start_usd", &format!("{eq:.4}"));
+                eq
+            } else {
+                self.get_meta_f64(&c, "evolving_day_start_usd", eq).max(1.0)
+            };
+            let day_loss_pct = ((day_start - eq) / day_start) * 100.0;
+            let daily_stop_cap = if is_autonomous {
+                profile.daily_loss_stop_pct.clamp(0.5, 15.0).max(8.0)
+            } else {
+                profile.daily_loss_stop_pct.clamp(0.5, 15.0)
+            };
+            (sum.cash_usd, eq, sum.open_positions, day_loss_pct >= daily_stop_cap)
         };
         let mut llm_evals_this_cycle = 0usize;
 
         for (snap, news_sig) in &quants {
             // Layer 1: Hard deterministic Shariah Veto first! (Never bypassed in any mode)
+            // Pass signed 24h change directly so drops <= -12.0% trigger FALLING_KNIFE_VETO.
             let veto = evaluate_pre_trade_veto(
                 &PreTradeVetoRequest {
                     symbol: snap.symbol.clone(),
@@ -585,7 +614,7 @@ impl TestnetLab {
                     leverage: 1.0,
                     is_short: false,
                     uses_riba: false,
-                    price_drop_24h_pct: (-snap.change_24h_pct).max(0.0),
+                    price_drop_24h_pct: snap.change_24h_pct,
                 },
                 &red_set,
             );
@@ -619,6 +648,10 @@ impl TestnetLab {
             }
 
             // Track 2: Aras AI Self-Evolving Finance Manager
+            // Honor user's Pause Execution lock & Daily Loss Stop guardrail cleanly!
+            if profile.bot_paused || daily_stop_hit {
+                continue;
+            }
             if news_sig.shariah_alert || news_sig.action_bias == "block_coin_shariah" {
                 continue;
             }
@@ -1699,6 +1732,14 @@ impl TestnetLab {
             self.set_meta(&c, peak_key, &format!("{new_peak:.4}"));
         }
         self.set_meta(&c, "start_equity_usd", &format!("{target:.4}"));
+        let old_day_start = self.get_meta_f64(&c, "evolving_day_start_usd", 0.0);
+        if old_day_start > 0.0 {
+            self.set_meta(
+                &c,
+                "evolving_day_start_usd",
+                &format!("{:.4}", (old_day_start + delta).max(1.0)),
+            );
+        }
         Ok(round2(target))
     }
 
