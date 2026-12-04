@@ -155,14 +155,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Build Apple Silicon AI engine (sbta-infer with Metal)
+      - name: Build Apple Silicon AI engine (sbta-infer with Accelerate)
         run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
           cmake -S /tmp/llama.cpp -B /tmp/llama-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
-            -DCMAKE_ASM_FLAGS="-arch arm64" \
             -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -171,8 +170,8 @@ jobs:
             -DLLAMA_CURL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF \
-            -DGGML_METAL=ON \
-            -DGGML_METAL_EMBED_LIBRARY=ON
+            -DGGML_METAL=OFF \
+            -DGGML_ACCELERATE=ON
           cmake --build /tmp/llama-build --target llama-server -j "$(sysctl -n hw.logicalcpu)"
           mkdir -p target/aarch64-apple-darwin/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/aarch64-apple-darwin/release/sbta-infer
@@ -236,7 +235,7 @@ jobs:
 
   publish-release:
     needs: [build-linux, build-linux-arm64, build-windows, build-macos-arm64, build-macos-intel]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-linux-arm64.result == 'success' || needs.build-macos-arm64.result == 'success' || needs.build-macos-intel.result == 'success')
+    if: (!cancelled()) && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-linux-arm64.result == 'success' || needs.build-macos-arm64.result == 'success' || needs.build-macos-intel.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
