@@ -161,6 +161,8 @@ jobs:
           cmake -S /tmp/llama.cpp -B /tmp/llama-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
+            -DCMAKE_ASM_FLAGS="-arch arm64" \
             -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -171,9 +173,10 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DGGML_METAL=ON \
             -DGGML_METAL_EMBED_LIBRARY=ON
-          cmake --build /tmp/llama-build --target llama-server -j
+          cmake --build /tmp/llama-build --target llama-server -j "$(sysctl -n hw.logicalcpu)"
           mkdir -p target/aarch64-apple-darwin/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/aarch64-apple-darwin/release/sbta-infer
+          file target/aarch64-apple-darwin/release/sbta-infer | grep -q arm64
           ls -lh target/aarch64-apple-darwin/release/sbta-infer
       - name: Build macOS Apple Silicon (arm64) release
         run: |
@@ -202,6 +205,7 @@ jobs:
           cmake -S /tmp/llama.cpp -B /tmp/llama-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
             -DBUILD_SHARED_LIBS=OFF \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
@@ -212,7 +216,7 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DGGML_METAL=OFF \
             -DGGML_ACCELERATE=ON
-          cmake --build /tmp/llama-build --target llama-server -j
+          cmake --build /tmp/llama-build --target llama-server -j "$(sysctl -n hw.logicalcpu)"
           mkdir -p target/x86_64-apple-darwin/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/x86_64-apple-darwin/release/sbta-infer
           ls -lh target/x86_64-apple-darwin/release/sbta-infer
