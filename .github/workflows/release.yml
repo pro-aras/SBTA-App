@@ -103,8 +103,9 @@ jobs:
       - name: Build standalone Windows AI engine (sbta-infer.exe)
         shell: pwsh
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git C:\llama
-          cmake -S C:\llama -B C:\llama-build -G "Visual Studio 17 2022" -A x64 `
+          git clone --quiet --depth 1 https://github.com/ggml-org/llama.cpp.git C:\llama
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed: $LASTEXITCODE" }
+          cmake -S C:\llama -B C:\llama-build -A x64 `
             -DBUILD_SHARED_LIBS=OFF `
             -DLLAMA_BUILD_TESTS=OFF `
             -DLLAMA_BUILD_EXAMPLES=OFF `
@@ -114,9 +115,13 @@ jobs:
             -DGGML_NATIVE=OFF `
             -DGGML_OPENMP=OFF `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed: $LASTEXITCODE" }
           cmake --build C:\llama-build --config Release --target llama-server --parallel
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed: $LASTEXITCODE" }
+          $srv = Get-ChildItem -Path C:\llama-build -Filter "llama-server.exe" -Recurse | Select-Object -First 1
+          if (-not $srv) { throw "llama-server.exe not found" }
           New-Item -ItemType Directory -Force -Path target\release | Out-Null
-          Copy-Item C:\llama-build\bin\Release\llama-server.exe target\release\sbta-infer.exe -Force
+          Copy-Item $srv.FullName target\release\sbta-infer.exe -Force
           Get-Item target\release\sbta-infer.exe
       - name: Run tests & build Windows release
         run: |
@@ -143,7 +148,7 @@ jobs:
           path: target/downloads/SBTA-*-Windows-x64-Setup.exe
 
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -170,9 +175,8 @@ jobs:
           mkdir -p target/aarch64-apple-darwin/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/aarch64-apple-darwin/release/sbta-infer
           ls -lh target/aarch64-apple-darwin/release/sbta-infer
-      - name: Run tests & build macOS Apple Silicon (arm64) release
+      - name: Build macOS Apple Silicon (arm64) release
         run: |
-          cargo test
           cargo build --release --target aarch64-apple-darwin
       - name: Build macOS ARM64 .dmg installer
         run: |
