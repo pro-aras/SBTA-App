@@ -21,8 +21,15 @@ LOCAL_ICONS_512="${HOME}/.local/share/icons/hicolor/512x512/apps"
 LOCAL_ICONS_192="${HOME}/.local/share/icons/hicolor/192x192/apps"
 
 VERSION="$(grep -m1 '^version' "${APP_DIR}/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+DEB_ARCH="${SBTA_DEB_ARCH:-amd64}"
+TAR_ARCH="${SBTA_TAR_ARCH:-x64}"
 BIN_SRC="${APP_DIR}/target/release/sbta-live"
-INFER_BIN_SRC="${LOCAL_BIN}/sbta-infer"
+if [[ -x "${APP_DIR}/target/release/sbta-infer" ]]; then
+  INFER_BIN_SRC="${APP_DIR}/target/release/sbta-infer"
+else
+  INFER_BIN_SRC="${LOCAL_BIN}/sbta-infer"
+fi
+CMM_SRC="${APP_DIR}/assets/aras-cmm-v1.bin"
 ICON_512_SRC="${APP_DIR}/assets/sbta-logo.png"
 ICON_192_SRC="${APP_DIR}/assets/sbta-logo-192.png"
 
@@ -51,12 +58,16 @@ mkdir -p \
   "${DEB_ROOT}/usr/share/applications" \
   "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps" \
   "${DEB_ROOT}/usr/share/icons/hicolor/192x192/apps" \
+  "${DEB_ROOT}/usr/share/sbta/models" \
   "${DEB_ROOT}/usr/share/doc/sbta"
 
 install -m 0755 "${BIN_SRC}" "${DEB_ROOT}/usr/bin/sbta-live"
 ln -sf sbta-live "${DEB_ROOT}/usr/bin/sbta-app"
 if [[ -x "${INFER_BIN_SRC}" ]]; then
   install -m 0755 "${INFER_BIN_SRC}" "${DEB_ROOT}/usr/bin/sbta-infer"
+fi
+if [[ -f "${CMM_SRC}" ]]; then
+  install -m 0644 "${CMM_SRC}" "${DEB_ROOT}/usr/share/sbta/models/aras-cmm-v1.bin"
 fi
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -88,7 +99,7 @@ Package: sbta
 Version: ${VERSION}
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Depends: libsqlite3-0, libwebkit2gtk-4.1-0, libgtk-3-0
 Maintainer: SBTA Engineering <security@proaras.app>
@@ -98,18 +109,21 @@ Description: SBTA Halal Spot crypto desktop manager and private Aras AI
  screening, Lunar Zakat tracking, and private on-device Aras AI.
 EOF
 
-DEB_NAME="sbta_${VERSION}_amd64.deb"
+DEB_NAME="sbta_${VERSION}_${DEB_ARCH}.deb"
 DEB_OUT="${DOWNLOADS_DIR}/${DEB_NAME}"
 dpkg-deb --root-owner-group --build "${DEB_ROOT}" "${DEB_OUT}"
 
 # ---------------------------------------------------------------------------
-# 2. Build portable Linux x64 tarball (.tar.gz) and desktop bundle (.zip)
+# 2. Build portable Linux tarball (.tar.gz) and desktop bundle (.zip)
 # ---------------------------------------------------------------------------
-TAR_STAGE="${WORK_DIR}/sbta-${VERSION}-linux-x64"
-mkdir -p "${TAR_STAGE}"
+TAR_STAGE="${WORK_DIR}/sbta-${VERSION}-linux-${TAR_ARCH}"
+mkdir -p "${TAR_STAGE}/models"
 install -m 0755 "${BIN_SRC}" "${TAR_STAGE}/sbta-live"
 if [[ -x "${INFER_BIN_SRC}" ]]; then
   install -m 0755 "${INFER_BIN_SRC}" "${TAR_STAGE}/sbta-infer"
+fi
+if [[ -f "${CMM_SRC}" ]]; then
+  install -m 0644 "${CMM_SRC}" "${TAR_STAGE}/models/aras-cmm-v1.bin"
 fi
 install -m 0644 "${ICON_512_SRC}" "${TAR_STAGE}/sbta-logo.png"
 install -m 0644 "${APP_DIR}/API_CONTRACT.md" "${TAR_STAGE}/API_CONTRACT.md"
@@ -118,11 +132,14 @@ cat > "${TAR_STAGE}/install-user.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/applications" "${HOME}/.local/share/icons/hicolor/512x512/apps"
+mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/applications" "${HOME}/.local/share/icons/hicolor/512x512/apps" "${HOME}/.local/share/sbta/models"
 install -m 0755 "${HERE}/sbta-live" "${HOME}/.local/bin/sbta-live"
 ln -sf sbta-live "${HOME}/.local/bin/sbta-app"
 if [[ -x "${HERE}/sbta-infer" ]]; then
   install -m 0755 "${HERE}/sbta-infer" "${HOME}/.local/bin/sbta-infer"
+fi
+if [[ -f "${HERE}/models/aras-cmm-v1.bin" ]]; then
+  install -m 0644 "${HERE}/models/aras-cmm-v1.bin" "${HOME}/.local/share/sbta/models/aras-cmm-v1.bin"
 fi
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -152,17 +169,17 @@ echo "Installed SBTA to ${HOME}/.local/bin/sbta-live"
 EOF
 chmod 0755 "${TAR_STAGE}/install-user.sh"
 
-TAR_NAME="sbta-linux-x64.tar.gz"
+TAR_NAME="sbta-linux-${TAR_ARCH}.tar.gz"
 TAR_OUT="${DOWNLOADS_DIR}/${TAR_NAME}"
-tar -C "${WORK_DIR}" -czf "${TAR_OUT}" "sbta-${VERSION}-linux-x64"
+tar -C "${WORK_DIR}" -czf "${TAR_OUT}" "sbta-${VERSION}-linux-${TAR_ARCH}"
 
 ZIP_NAME="sbta-desktop.zip"
 ZIP_OUT="${DOWNLOADS_DIR}/${ZIP_NAME}"
 rm -f "${ZIP_OUT}"
 if command -v zip >/dev/null 2>&1; then
-  (cd "${WORK_DIR}" && zip -qr "${ZIP_OUT}" "sbta-${VERSION}-linux-x64")
+  (cd "${WORK_DIR}" && zip -qr "${ZIP_OUT}" "sbta-${VERSION}-linux-${TAR_ARCH}")
 else
-  bsdtar -C "${WORK_DIR}" -a -cf "${ZIP_OUT}" "sbta-${VERSION}-linux-x64" 2>/dev/null || cp -f "${TAR_OUT}" "${ZIP_OUT}"
+  bsdtar -C "${WORK_DIR}" -a -cf "${ZIP_OUT}" "sbta-${VERSION}-linux-${TAR_ARCH}" 2>/dev/null || cp -f "${TAR_OUT}" "${ZIP_OUT}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -229,7 +246,12 @@ append_extra_artifact() {
   fi
   if [[ -n "${fpath}" ]]; then
     local fsha fsize
-    fsha="$(sha256sum "${fpath}" | awk '{print $1}')"
+    if [[ -f "${fpath}.sha256" && ! "${fpath}" -nt "${fpath}.sha256" ]]; then
+      fsha="$(awk '{print $1}' "${fpath}.sha256" | tr -d '[:space:]')"
+    else
+      fsha="$(sha256sum "${fpath}" | awk '{print $1}')"
+      printf '%s  %s\n' "${fsha}" "${fname}" > "${fpath}.sha256" || true
+    fi
     fsize="$(stat -c%s "${fpath}")"
     EXTRA_ARTIFACTS="${EXTRA_ARTIFACTS},
     {
@@ -246,6 +268,12 @@ append_extra_artifact() {
 append_extra_artifact "SBTA-${VERSION}-Windows-x64-Setup.exe" "windows" "x64" "exe"
 append_extra_artifact "SBTA-${VERSION}-macOS-arm64.dmg" "macos" "arm64" "dmg"
 append_extra_artifact "SBTA-${VERSION}-macOS-x86_64.dmg" "macos" "x64" "dmg"
+if [[ "${DEB_ARCH}" != "arm64" ]]; then
+  append_extra_artifact "sbta_${VERSION}_arm64.deb" "linux" "arm64" "deb"
+  append_extra_artifact "sbta-linux-arm64.tar.gz" "linux" "arm64" "tar.gz"
+fi
+append_extra_artifact "aras-ai-4b-q4_k_m.gguf" "all" "universal" "gguf"
+append_extra_artifact "aras-cmm-v1.bin" "all" "universal" "cmm"
 
 RAW_MANIFEST="${WORK_DIR}/manifest_payload.json"
 cat > "${RAW_MANIFEST}" <<EOF
@@ -254,17 +282,17 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Full-screen guided onboarding with smart suggested risk presets, currency-aware Practice Budget, optional skip controls, and Autonomous vs. Manual setup right from the start",
-    "Alive on-device Aras AI with live time-aware briefings, proactive strategy updates, lower memory usage with automatic idle sleep, and automatic key protection",
-    "Built-in Device Continuity with cross-platform Keep Computer Awake and hardware-aware Auto Network Recovery without reboots",
-    "Autonomous Binance Spot Testnet practice lab with customizable practice capital in your preferred currency, dual-polarity experience memory, and live benchmark comparisons",
-    "Real-time News Radar, daily four-source Halal screening, 354-day Lunar Zakat tracking, live multi-currency conversion everywhere, and Light / Dark / Auto appearance modes"
+    "Bundled private on-device AI engine and trained Market Memory across Windows, macOS (Apple Silicon and Intel), and Linux packages with 1-click resumable AI Brain download inside Setup",
+    "Required Binance API key activation guardrails so trading cannot start without matching Testnet or Official Spot credentials",
+    "Eliminated silent Windows console flashes and sleep-blocker triggers using native Windows execution-state power management",
+    "Unified multi-factor strategy evolution across 15m/1h/4h/1d horizons, Bitcoin relative strength, volume surges, candle demand, and News Radar plus persistent user personalization memory",
+    "Continuous 10-minute Testnet Practice Lab scheduler built directly into the desktop app with full Halal 1x Spot and Lunar Zakat tracking"
   ],
   "artifacts": [
     {
       "name": "${DEB_NAME}",
       "os": "linux",
-      "arch": "x64",
+      "arch": "${TAR_ARCH}",
       "format": "deb",
       "size_bytes": ${DEB_SIZE},
       "sha256": "${DEB_SHA}",
@@ -273,7 +301,7 @@ cat > "${RAW_MANIFEST}" <<EOF
     {
       "name": "${TAR_NAME}",
       "os": "linux",
-      "arch": "x64",
+      "arch": "${TAR_ARCH}",
       "format": "tar.gz",
       "size_bytes": ${TAR_SIZE},
       "sha256": "${TAR_SHA}",
@@ -282,7 +310,7 @@ cat > "${RAW_MANIFEST}" <<EOF
     {
       "name": "${ZIP_NAME}",
       "os": "linux",
-      "arch": "x64",
+      "arch": "${TAR_ARCH}",
       "format": "zip",
       "size_bytes": ${ZIP_SIZE},
       "sha256": "${ZIP_SHA}",

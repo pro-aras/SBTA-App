@@ -14,14 +14,20 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 
 APP_BUNDLE="${STAGE}/SBTA.app"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources/models"
 
 install -m 0755 "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/sbta-live"
 INFER_CANDIDATE="$(dirname "${BIN_PATH}")/sbta-infer"
 if [[ -x "${INFER_CANDIDATE}" ]]; then
   install -m 0755 "${INFER_CANDIDATE}" "${APP_BUNDLE}/Contents/MacOS/sbta-infer"
+elif [[ "${ALLOW_NO_INFER:-0}" != "1" ]]; then
+  echo "error: required sbta-infer binary not found next to ${BIN_PATH}" >&2
+  exit 1
 fi
 cp "${APP_DIR}/assets/sbta-logo.png" "${APP_BUNDLE}/Contents/Resources/sbta-logo.png"
+if [[ -f "${APP_DIR}/assets/aras-cmm-v1.bin" ]]; then
+  cp "${APP_DIR}/assets/aras-cmm-v1.bin" "${APP_BUNDLE}/Contents/Resources/models/aras-cmm-v1.bin"
+fi
 
 # Build genuine macOS .icns icon bundle from original PNG logo
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then

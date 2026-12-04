@@ -303,9 +303,12 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
                 }
                 WindowCommand::OpenExternal(target) => {
                     #[cfg(target_os = "windows")]
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", "", &target])
-                        .spawn();
+                    {
+                        let mut cmd = std::process::Command::new("rundll32.exe");
+                        cmd.args(["url.dll,FileProtocolHandler", &target]);
+                        crate::system_guard::configure_no_window(&mut cmd);
+                        let _ = cmd.spawn();
+                    }
                     #[cfg(target_os = "macos")]
                     let _ = std::process::Command::new("open").arg(&target).spawn();
                     #[cfg(all(unix, not(target_os = "macos")))]

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 pub const CMM_MAGIC: &[u8; 8] = b"SBTACMM1";
 pub const CMM_FORMAT_VERSION: u32 = 1;
 const CMM_WEIGHT_CANDIDATES: &[&str] = &["aras-cmm-v1.bin", "sbta-cmm-v1.bin"];
+pub const EMBEDDED_CMM_BIN: &[u8] = include_bytes!("../assets/aras-cmm-v1.bin");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CmmConfig {
@@ -136,6 +137,13 @@ impl CmmEngine {
                 };
             }
         }
+        if let Ok(weights) = load_cmm_bytes(EMBEDDED_CMM_BIN) {
+            return Self {
+                weights: Some(weights),
+                weights_path: Some(PathBuf::from("embedded://aras-cmm-v1.bin")),
+                states: HashMap::new(),
+            };
+        }
         Self {
             weights: None,
             weights_path: None,
@@ -149,6 +157,14 @@ impl CmmEngine {
             weights_path: None,
             states: HashMap::new(),
         }
+    }
+
+    pub fn export_states(&self) -> HashMap<String, CmmRecurrentState> {
+        self.states.clone()
+    }
+
+    pub fn import_states(&mut self, states: HashMap<String, CmmRecurrentState>) {
+        self.states = states;
     }
 
     pub fn resolve_weights_path() -> Option<PathBuf> {
@@ -187,6 +203,10 @@ impl CmmEngine {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 dirs.push(dir.join("models"));
+                if let Some(parent) = dir.parent() {
+                    dirs.push(parent.join("Resources/models"));
+                    dirs.push(parent.join("share/sbta/models"));
+                }
             }
         }
         for fname in CMM_WEIGHT_CANDIDATES {
@@ -591,9 +611,14 @@ pub fn save_cmm_binary(path: &Path, w: &CmmWeights) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("failed renaming CMM binary: {e}"))
 }
 
-/// Loads & verifies CRC32C-checked `SBTA_CMM1` binary weights (fail-closed on any corruption).
+/// Loads & verifies CRC32C-checked `SBTA_CMM1` binary weights from a file path.
 pub fn load_cmm_binary(path: &Path) -> Result<CmmWeights, String> {
     let raw = fs::read(path).map_err(|e| format!("failed reading CMM file: {e}"))?;
+    load_cmm_bytes(&raw)
+}
+
+/// Loads & verifies CRC32C-checked `SBTA_CMM1` binary weights from raw bytes (fail-closed on any corruption).
+pub fn load_cmm_bytes(raw: &[u8]) -> Result<CmmWeights, String> {
     if raw.len() < 16 {
         return Err("CMM binary truncated (<16 bytes)".to_string());
     }
@@ -892,5 +917,23 @@ mod tests {
         }
         // Linear EMA denominator converges smoothly instead of growing without bound like sqrt(t)
         assert!(st.sync_den[0] < 10.0);
+    }
+
+    #[test]
+    fn embedded_cmm_weights_load_and_step_cleanly() {
+        let weights = load_cmm_bytes(EMBEDDED_CMM_BIN).expect("embedded CMM binary must decode cleanly");
+        let mut eng = CmmEngine::from_weights(weights);
+        let sig = eng
+            .step_symbol("BTCUSDT", &[0.5, 0.8, 1.2, 2.0, 0.4, 1.1, 0.6, 0.3, 0.4, -0.2, 0.5, 0.0])
+            .expect("trained CMM signal");
+        assert!(sig.trained);
+        assert!(sig.bull_edge_prob.is_finite());
+        assert!(sig.risk_off_score.is_finite());
+        assert_eq!(sig.step_count, 1);
+
+        let exported = eng.export_states();
+        let mut eng2 = CmmEngine::load_default();
+        eng2.import_states(exported);
+        assert_eq!(eng2.status().tracked_symbols, 1);
     }
 }

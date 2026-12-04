@@ -40,7 +40,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 
 pub const EMBEDDED_UI_HTML: &str = include_str!("../ui/index.html");
 pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/sbta-logo.png");
@@ -54,6 +54,7 @@ pub struct AppState {
     pub brain: BrainEngine,
     pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
+    pub lab_cycle_gate: Arc<AsyncMutex<()>>,
 }
 
 impl AppState {
@@ -71,6 +72,7 @@ impl AppState {
             brain: BrainEngine::new(),
             system_guard,
             ws_tx,
+            lab_cycle_gate: Arc::new(AsyncMutex::new(())),
         })
     }
 
@@ -100,12 +102,14 @@ impl AppState {
         let testnet_lab = TestnetLab::open(self.vault.vault_dir())
             .ok()
             .and_then(|lab| lab.status(&self.vault).ok());
-        let has_binance_key = self
+        let (has_testnet_key, has_mainnet_key) = self
             .vault
-            .get_active_binance_credentials()
-            .ok()
-            .flatten()
-            .is_some();
+            .has_binance_keys_by_network()
+            .unwrap_or((false, false));
+        let has_binance_key = has_testnet_key || has_mainnet_key;
+        let model_setup = self.brain.model_setup_status();
+        let cmm_status = self.brain.cmm_status(&self.ledger);
+        let user_memories = self.ledger.list_user_memories(16).unwrap_or_default();
 
         let elapsed_mod = self.started_at.elapsed().as_secs() % 60;
         let next_pulse = 60 - elapsed_mod;
@@ -119,6 +123,11 @@ impl AppState {
             "layout": layout,
             "layout_revisions": layout_revisions,
             "has_binance_key": has_binance_key,
+            "has_testnet_key": has_testnet_key,
+            "has_mainnet_key": has_mainnet_key,
+            "model_setup": model_setup,
+            "cmm": cmm_status,
+            "user_memories": user_memories,
             "last_exchange_sync_iso": last_sync,
             "exchange_network": exchange_network,
             "base_currency": cfg.base_currency,
@@ -244,6 +253,71 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .generate_live_briefing(&st_brief.ledger, &st_brief.vault, false)
                 .await;
         });
+
+        // Built-in Practice Lab scheduler inside `sbta-live`: runs a 10-minute Testnet cycle ONLY
+        // when onboarding is complete, automation is unpaused, mode is `testnet`, a Testnet API key
+        // is stored, and no external daemon already wrote a fresh cycle (< 540s old).
+        let st_lab = Arc::clone(&state);
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+            let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                let Ok(profile) = st_lab.ledger.get_profile() else {
+                    continue;
+                };
+                if !profile.onboarding_completed
+                    || profile.bot_paused
+                    || profile.execution_mode != "testnet"
+                {
+                    continue;
+                }
+                let has_testnet = st_lab
+                    .vault
+                    .has_binance_keys_by_network()
+                    .map(|(t, _)| t)
+                    .unwrap_or(false);
+                if !has_testnet {
+                    continue;
+                }
+                let Ok(lab) = TestnetLab::open(st_lab.vault.vault_dir()) else {
+                    continue;
+                };
+                let stale = match lab.status(&st_lab.vault) {
+                    Ok(st) => {
+                        if st.last_cycle_iso.trim().is_empty() {
+                            true
+                        } else if let Ok(dt) =
+                            chrono::DateTime::parse_from_rfc3339(&st.last_cycle_iso)
+                        {
+                            Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_seconds()
+                                >= 600
+                        } else {
+                            true
+                        }
+                    }
+                    Err(_) => false,
+                };
+                if !stale {
+                    continue;
+                }
+                let Ok(_guard) = st_lab.lab_cycle_gate.try_lock() else {
+                    continue;
+                };
+                if lab
+                    .run_cycle(&st_lab.ledger, &st_lab.vault, &st_lab.brain)
+                    .await
+                    .is_ok()
+                {
+                    st_lab.brain.invalidate_briefing_cache();
+                    st_lab.broadcast_event(json!({
+                        "type": "state_changed",
+                        "reason": "testnet_cycle",
+                        "ts_iso": Utc::now().to_rfc3339()
+                    }));
+                }
+            }
+        });
     }
     Router::new()
         .route("/", get(serve_index))
@@ -278,6 +352,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/algorithms", get(api_algorithms))
         .route("/api/harness/status", get(api_harness_status))
         .route("/api/harness/bench", post(api_harness_bench))
+        .route("/api/harness/model-setup", get(api_harness_model_setup))
+        .route("/api/harness/model-download", post(api_harness_model_download))
+        .route("/api/harness/model-cancel", post(api_harness_model_cancel))
+        .route(
+            "/api/user-memory",
+            get(api_user_memory_list).post(api_user_memory_upsert),
+        )
+        .route("/api/user-memory/:key", delete(api_user_memory_delete))
         .route("/api/binance/status", get(api_binance_status))
         .route("/api/binance/sync", post(api_binance_sync))
         .route("/api/vault/status", get(api_vault_status))
@@ -394,9 +476,9 @@ async fn api_aras_briefing(
     Json(b).into_response()
 }
 
-async fn api_cmm_status() -> Response {
-    let eng = crate::cmm::CmmEngine::load_default();
-    Json(json!({ "ok": true, "cmm": eng.status() })).into_response()
+async fn api_cmm_status(State(st): State<Arc<AppState>>) -> Response {
+    let status = st.brain.cmm_status(&st.ledger);
+    Json(json!({ "ok": true, "cmm": status })).into_response()
 }
 
 async fn api_profile_update(
@@ -404,9 +486,61 @@ async fn api_profile_update(
     Json(req): Json<UpdateProfileRequest>,
 ) -> Response {
     let prev = st.ledger.get_profile().ok();
-    match st.ledger.update_profile(&req) {
+    let prev_mode = prev
+        .as_ref()
+        .map(|p| p.execution_mode.clone())
+        .unwrap_or_else(|| "testnet".to_string());
+    let prev_paused = prev.as_ref().map(|p| p.bot_paused).unwrap_or(true);
+    let target_mode = req
+        .execution_mode
+        .as_deref()
+        .unwrap_or(&prev_mode)
+        .trim()
+        .to_ascii_lowercase();
+    let mut target_paused = req.bot_paused.unwrap_or(prev_paused);
+
+    let (has_testnet, has_mainnet) = st
+        .vault
+        .has_binance_keys_by_network()
+        .unwrap_or((false, false));
+    let (required_provider, has_required_key) = if target_mode == "testnet" {
+        ("binance_testnet", has_testnet)
+    } else {
+        ("binance", has_mainnet)
+    };
+
+    let mut effective_req = req.clone();
+    if !target_paused && !has_required_key {
+        if req.bot_paused == Some(false) {
+            let network_label = if target_mode == "testnet" {
+                "Binance Testnet"
+            } else {
+                "Binance Official Spot"
+            };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "API_KEY_REQUIRED",
+                    "required_provider": required_provider,
+                    "execution_mode": target_mode,
+                    "error": format!(
+                        "Connect a verified {network_label} API Key and API Secret before activating automation."
+                    )
+                })),
+            )
+                .into_response();
+        }
+        // Switching execution mode into a network without credentials safely auto-pauses execution
+        target_paused = true;
+        effective_req.bot_paused = Some(true);
+    }
+
+    match st.ledger.update_profile(&effective_req) {
         Ok(p) => {
             st.brain.invalidate_briefing_cache();
+            st.brain
+                .observe_and_personalize_from_profile(prev.as_ref(), &p, &st.ledger);
             st.system_guard
                 .apply_preferences(p.keep_awake_enabled, p.auto_net_refresh_enabled);
             if req.practice_budget_usd.is_some() {
@@ -414,7 +548,8 @@ async fn api_profile_update(
                     let _ = lab.set_practice_budget(p.practice_budget_usd);
                 }
             }
-            if let Some(paused) = req.bot_paused {
+            if effective_req.bot_paused.is_some() || target_paused != prev_paused {
+                let paused = p.bot_paused;
                 let _ = st.ledger.record_decision(
                     "ACCOUNT",
                     if paused { "STAND_DOWN" } else { "GUARD_PLACED" },
@@ -1136,6 +1271,97 @@ async fn api_harness_bench(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ModelDownloadReq {
+    url: Option<String>,
+}
+
+async fn api_harness_model_setup(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "ok": true,
+        "setup": st.brain.model_setup_status()
+    }))
+    .into_response()
+}
+
+async fn api_harness_model_download(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<ModelDownloadReq>>,
+) -> Response {
+    let url = body.and_then(|j| j.0.url);
+    let setup = st.brain.start_model_download(url);
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "model_download",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    Json(json!({ "ok": true, "setup": setup })).into_response()
+}
+
+async fn api_harness_model_cancel(State(st): State<Arc<AppState>>) -> Response {
+    let setup = st.brain.cancel_model_download();
+    Json(json!({ "ok": true, "setup": setup })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UserMemoryReq {
+    key: String,
+    #[serde(default)]
+    category: String,
+    value: String,
+}
+
+async fn api_user_memory_list(State(st): State<Arc<AppState>>) -> Response {
+    match st.ledger.list_user_memories(32) {
+        Ok(memories) => Json(json!({ "ok": true, "memories": memories })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_user_memory_upsert(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<UserMemoryReq>,
+) -> Response {
+    let cat = if req.category.trim().is_empty() {
+        "preference"
+    } else {
+        req.category.trim()
+    };
+    if let Err(e) = st
+        .ledger
+        .upsert_user_memory(&req.key, cat, &req.value, "user_explicit", 1.0)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response();
+    }
+    let memories = st.ledger.list_user_memories(32).unwrap_or_default();
+    Json(json!({ "ok": true, "memories": memories })).into_response()
+}
+
+async fn api_user_memory_delete(
+    State(st): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> Response {
+    match st.ledger.delete_user_memory(&key) {
+        Ok(deleted) => {
+            let memories = st.ledger.list_user_memories(32).unwrap_or_default();
+            Json(json!({ "ok": true, "deleted": deleted, "memories": memories })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_binance_status(State(st): State<Arc<AppState>>) -> Response {
     api_binance_sync(State(st)).await
 }
@@ -1292,6 +1518,25 @@ async fn api_vault_store(
     State(st): State<Arc<AppState>>,
     Json(req): Json<StoreSecretReq>,
 ) -> Response {
+    let prov_norm = req.provider.trim().to_ascii_lowercase();
+    if matches!(prov_norm.as_str(), "binance" | "binance_testnet") {
+        let sec_ok = req
+            .api_secret
+            .as_deref()
+            .map(|s| s.trim().len() >= 12)
+            .unwrap_or(false);
+        if !sec_ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "API_SECRET_REQUIRED",
+                    "error": "Both Binance API Key and API Secret (>= 12 characters) are required for Spot account access."
+                })),
+            )
+                .into_response();
+        }
+    }
     match st
         .vault
         .store_secret(
@@ -1332,12 +1577,64 @@ async fn api_vault_delete(
 ) -> Response {
     match st.vault.delete_handle(&id) {
         Ok(_) => {
+            let mut auto_paused = false;
+            if let Ok(prof) = st.ledger.get_profile() {
+                if !prof.bot_paused {
+                    let (has_testnet, has_mainnet) = st
+                        .vault
+                        .has_binance_keys_by_network()
+                        .unwrap_or((false, false));
+                    let missing = if prof.execution_mode == "testnet" {
+                        !has_testnet
+                    } else {
+                        !has_mainnet
+                    };
+                    if missing {
+                        let pause_req = UpdateProfileRequest {
+                            onboarding_completed: None,
+                            user_name: None,
+                            display_currency: None,
+                            theme_mode: None,
+                            execution_mode: None,
+                            autonomy_mode: None,
+                            keep_awake_enabled: None,
+                            auto_net_refresh_enabled: None,
+                            practice_budget_usd: None,
+                            bot_paused: Some(true),
+                            max_coin_alloc_pct: None,
+                            daily_loss_stop_pct: None,
+                            max_drawdown_pct: None,
+                            reserve_cash_pct: None,
+                            shariah_strictness: None,
+                            nisab_standard: None,
+                            hawl_day: None,
+                            cycle_coins: None,
+                            watchlist_coins: None,
+                        };
+                        if st.ledger.update_profile(&pause_req).is_ok() {
+                            auto_paused = true;
+                            let _ = st.ledger.record_decision(
+                                "ACCOUNT",
+                                "STAND_DOWN",
+                                &prof.execution_mode,
+                                "Automation auto-paused after API key deletion",
+                                "Active Binance API key for this mode was removed; zero orders can run until reconnected.",
+                                &format!("Mode: {}", prof.execution_mode),
+                                "Deterministic <1ms Shariah pre-trade veto active.",
+                                "Connect an API key + secret to re-arm automation.",
+                                "HALAL_PASS",
+                                10,
+                            );
+                        }
+                    }
+                }
+            }
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "vault_update",
                 "ts_iso": Utc::now().to_rfc3339()
             }));
-            Json(json!({"ok": true, "deleted_id": id})).into_response()
+            Json(json!({"ok": true, "deleted_id": id, "auto_paused": auto_paused})).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1439,6 +1736,11 @@ async fn api_chat_post(
             "handles": handle_ids,
             "ts_iso": Utc::now().to_rfc3339()
         }));
+    }
+
+    if !secret_intercepted {
+        st.brain
+            .observe_and_personalize_from_chat(&intercept.redacted_text, &st.ledger);
     }
 
     // STEP 3: Route redacted message through Aras AI (natural chat + tools + safe harness customization)
@@ -1594,6 +1896,12 @@ async fn api_chat_stream(
     let redacted_text = intercept.redacted_text;
     let redacted_count = intercept.redacted_count;
     let st_task = Arc::clone(&st);
+
+    if !secret_intercepted {
+        st_task
+            .brain
+            .observe_and_personalize_from_chat(&redacted_text, &st_task.ledger);
+    }
 
     tokio::spawn(async move {
         let start_payload = json!({
@@ -1911,6 +2219,7 @@ async fn api_testnet_status(State(st): State<Arc<AppState>>) -> Response {
 }
 
 async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
+    let _guard = st.lab_cycle_gate.lock().await;
     let lab = match TestnetLab::open(st.vault.vault_dir()) {
         Ok(l) => l,
         Err(e) => {
@@ -2254,6 +2563,105 @@ mod tests {
         assert_eq!(csv_resp.status().as_u16(), 200);
         let csv_body = csv_resp.text().await.map_err(|e| e.to_string())?;
         assert!(csv_body.starts_with("id,timestamp_utc,layer,type,symbol"));
+
+        // 8. API Key Activation Guardrails, CMM Trained Embedded Weights & Personalization Memory
+        assert_eq!(health["db_schema_version"], 5);
+        let cmm_resp: Value = client
+            .get(format!("{base}/api/cmm/status"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(cmm_resp["cmm"]["trained"], true);
+
+        // Activating automation without any API key+secret MUST return 400 API_KEY_REQUIRED
+        let unpause_fail = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "execution_mode": "testnet", "bot_paused": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unpause_fail.status().as_u16(), 400);
+        let unpause_err: Value = unpause_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(unpause_err["code"], "API_KEY_REQUIRED");
+        assert_eq!(unpause_err["required_provider"], "binance_testnet");
+
+        // Storing Binance Testnet key WITHOUT secret MUST be rejected cleanly
+        let missing_sec_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance_testnet",
+                "label": "Testnet Key Only",
+                "api_key": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "verify_live": false
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(missing_sec_resp.status().as_u16(), 400);
+
+        // Storing valid Testnet Key + Secret enables activation, and deleting auto-pauses
+        let ok_store: Value = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance_testnet",
+                "label": "Testnet Pair",
+                "api_key": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210ZxYwVuTsRqPoNmLkJiHgFeDcBa",
+                "verify_live": false
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ok_store["ok"], true);
+        let tn_handle_id = ok_store["handle"]["id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(!tn_handle_id.is_empty());
+
+        let unpause_ok = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "execution_mode": "testnet", "bot_paused": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unpause_ok.status().as_u16(), 200);
+
+        let del_resp: Value = client
+            .delete(format!("{base}/api/vault/handle/{tn_handle_id}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(del_resp["ok"], true);
+        assert_eq!(del_resp["auto_paused"], true);
+
+        let mem_set: Value = client
+            .post(format!("{base}/api/user-memory"))
+            .json(&json!({
+                "key": "horizon_preference",
+                "category": "strategy",
+                "value": "Prefers 1h and 4h Spot confirmation"
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(mem_set["ok"], true);
+        assert!(mem_set["memories"]
+            .as_array()
+            .map(|a| a.iter().any(|m| m["key"] == "horizon_preference"))
+            .unwrap_or(false));
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

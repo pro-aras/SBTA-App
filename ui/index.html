@@ -3191,6 +3191,59 @@ table.data-table {
   }
 }
 
+.onb-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.onb-pillar {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.onb-pillar-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+.onb-pillar-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--c-ink-2);
+}
+.ai-setup-card {
+  padding: 13px 15px;
+  border-radius: var(--r-md);
+  background: var(--bg-well);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-prog-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.ai-prog-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--ch-pos);
+  transition: width 220ms ease;
+}
+@media (max-width: 760px) {
+  .onb-pillars {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition: none !important;
@@ -3655,6 +3708,27 @@ table.data-table {
               </div>
             </div>
             <p id="tnLessonNote" class="card-meta body-copy-sm">Waiting for first autonomous Testnet cycle.</p>
+            <div class="divider-top" style="margin-top:12px;">
+              <div class="card-head" style="margin-bottom:8px;">
+                <h3 class="card-title" style="font-size:14px;">Discovered Multi-Factor Strategy Champions</h3>
+                <span class="card-meta" id="tnStratMeta">Candles · Relative Strength · Volume · News</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Coin</th>
+                      <th>Horizon</th>
+                      <th>Strategy</th>
+                      <th>Filters</th>
+                      <th class="text-right">OOS Return</th>
+                      <th class="text-right">Win Rate</th>
+                    </tr>
+                  </thead>
+                  <tbody id="practiceStratTableBody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -3971,6 +4045,29 @@ table.data-table {
                     </label>
                   </div>
                   <div class="card-meta" id="netAdapterDetectText" style="font-size:11.5px;">Auto-detecting active network adapter...</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- On-Device AI Brain & Adaptive Personalization -->
+            <div style="margin-top:18px;padding-top:18px;border-top:1px solid var(--border);">
+              <div class="card-head" style="margin-bottom:8px;">
+                <div>
+                  <h3 class="card-title" style="font-size:15px;">On-Device AI Brain &amp; Personalization</h3>
+                  <div class="card-meta">Runs privately on your computer and remembers your preferences over time.</div>
+                </div>
+                <span class="pill pill-neutral" id="accCmmStatusPill">Market Memory</span>
+              </div>
+              <div class="ai-setup-card" id="accAiBrainCard"></div>
+              <div class="stack-col-sm" style="margin-top:12px;">
+                <div class="row-between">
+                  <span class="stat-label">Learned Preferences &amp; Trading Habits</span>
+                  <span class="card-meta" id="accMemCount">0 saved traits</span>
+                </div>
+                <div class="row-list" id="accUserMemoriesList"></div>
+                <div class="head-actions" style="gap:8px;margin-top:4px;flex-wrap:wrap;">
+                  <input class="input" id="teachArasInput" placeholder="Teach Aras AI a lasting preference (e.g. Keep summaries brief and focus on BTC/SOL)" style="flex:1;min-width:220px;">
+                  <button type="button" class="btn btn-sm btn-primary" id="teachArasSaveBtn">Save Preference</button>
                 </div>
               </div>
             </div>
@@ -4301,6 +4398,53 @@ table.data-table {
     </div>
   </div>
 
+  <!-- Required Exchange API Key Activation Gate Modal -->
+  <div class="modal-backdrop" id="apiKeyRequiredModal" role="dialog" aria-modal="true" aria-labelledby="apiReqTitle">
+    <div class="modal-panel" style="max-width:520px;">
+      <div class="modal-head">
+        <div>
+          <h2 class="modal-title" id="apiReqTitle">Connect Binance API Key First</h2>
+          <div class="card-meta" id="apiReqSub">Automation cannot start until matching Spot API credentials are verified locally.</div>
+        </div>
+        <button type="button" class="modal-close" data-close-modal="apiKeyRequiredModal" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
+        </button>
+      </div>
+      <div class="stack-col-sm">
+        <div class="safety-summary-box">
+          <div class="chip-bar" style="margin-bottom:6px;">
+            <span class="pill pill-warn" id="apiReqNetworkPill">Binance Testnet</span>
+            <span class="pill pill-neutral">AES-256 Encrypted Locally</span>
+          </div>
+          <p class="body-copy-sm" id="apiReqExplain">Enter your API Key and API Secret with Spot trading enabled and withdrawals disabled.</p>
+        </div>
+        <div class="field">
+          <label for="apiReqProvider">Network</label>
+          <div class="cselect" id="apiReqProvider" data-aria-label="Required Binance Network"></div>
+        </div>
+        <div class="field">
+          <label for="apiReqKey">API Key</label>
+          <input class="input mono" id="apiReqKey" type="password" autocomplete="off" placeholder="Paste API key">
+        </div>
+        <div class="field">
+          <label for="apiReqSecret">API Secret</label>
+          <input class="input mono" id="apiReqSecret" type="password" autocomplete="off" placeholder="Paste API secret">
+        </div>
+        <label class="m3-switch-row" for="apiReqVerifyLive">
+          <span class="m3-switch">
+            <input type="checkbox" id="apiReqVerifyLive" checked>
+            <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+          </span>
+          <span>Verify Spot-only permissions live before activating</span>
+        </label>
+      </div>
+      <div class="modal-footer-2" style="margin-top:16px;">
+        <button type="button" class="btn" id="apiReqOpenPortalBtn">Get Key on Binance</button>
+        <button type="button" class="btn btn-primary" id="apiReqSaveBtn">Verify &amp; Activate</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Floating Custom Dropdown Portal (clipped inside rounded shell, never clipped by modal scroll) -->
   <div class="dropdown-portal" id="dropdownPortal"></div>
 
@@ -4330,9 +4474,9 @@ table.data-table {
   ];
 
   const EXEC_MODE_OPTIONS = [
-    { value: 'testnet', label: 'Testnet Practice (Safe)' },
-    { value: 'advisory', label: 'Live Advisory (Manual Approval)' },
-    { value: 'auto_guarded', label: 'Live Auto-Guarded (Strict Limits)' }
+    { value: 'testnet', label: 'Binance Testnet Auto-Trading (Practice)' },
+    { value: 'advisory', label: 'Official Binance Spot (Manual Approval)' },
+    { value: 'auto_guarded', label: 'Official Binance Spot (Guarded Limits)' }
   ];
 
   const BOT_STATE_OPTIONS = [
@@ -4401,9 +4545,9 @@ table.data-table {
   const ONB_STEPS = [
     {
       short: 'Welcome',
-      title: 'Personalize your workspace',
-      subtitle: 'Pick your name, home currency, and appearance. Everything can be changed later in Account.',
-      milestone: 'Workspace preferences',
+      title: 'Welcome to SBTA: Private Halal Spot & AI Desk',
+      subtitle: 'Screen every coin for 1x Halal Spot, track exact Zakat & Hawl, test strategies in Practice Lab, and run Aras AI privately on your device.',
+      milestone: 'Workspace & Local AI setup',
       skippable: false
     },
     {
@@ -4664,7 +4808,11 @@ table.data-table {
     });
     const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
     if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.code = data.code || '';
+      err.required_provider = data.required_provider || '';
+      err.execution_mode = data.execution_mode || '';
+      throw err;
     }
     return data;
   }
@@ -5624,23 +5772,122 @@ table.data-table {
   });
   safetyBtnEl.addEventListener('blur', cancelSafetyHold);
 
+  function hasKeyForMode(modeCode) {
+    if (!app.state) return false;
+    const mode = String(modeCode || app.state.profile?.execution_mode || 'testnet').toLowerCase();
+    if (mode === 'testnet') {
+      if (typeof app.state.has_testnet_key === 'boolean') return app.state.has_testnet_key;
+    } else {
+      if (typeof app.state.has_mainnet_key === 'boolean') return app.state.has_mainnet_key;
+    }
+    const handles = (app.state.vault && app.state.vault.handles) || [];
+    return handles.some(h => {
+      if (h.status !== 'ACTIVE_AIRGAPPED') return false;
+      const isTn = h.provider === 'binance_testnet' || String(h.label || '').toLowerCase().includes('testnet');
+      return mode === 'testnet' ? isTn : (h.provider === 'binance' && !isTn);
+    });
+  }
+
+  let apiKeyReqState = { mode: 'testnet', onReady: null };
+  initCustomSelect($('#apiReqProvider'), PROVIDER_OPTIONS, 'binance_testnet');
+
+  function openApiKeyRequiredModal(modeOverride, onReadyCommit) {
+    const mode = String(modeOverride || app.state?.profile?.execution_mode || 'testnet').toLowerCase();
+    const prov = mode === 'testnet' ? 'binance_testnet' : 'binance';
+    const isTn = mode === 'testnet';
+    apiKeyReqState = { mode, onReady: onReadyCommit || null };
+    $('#apiReqProvider').value = prov;
+    $('#apiReqNetworkPill').textContent = isTn ? 'Binance Testnet' : 'Official Binance Spot';
+    $('#apiReqSub').textContent = isTn
+      ? 'Automation in Testnet Practice requires a Binance Testnet API Key and Secret.'
+      : 'Official Binance Spot activation requires a Binance Spot-only API Key and Secret.';
+    $('#apiReqExplain').textContent = isTn
+      ? 'Create free Binance Testnet Spot keys at testnet.binance.vision, or enter existing Testnet keys below. Your secret stays encrypted locally.'
+      : 'Create a Spot-only Binance API key with withdrawals disabled. Keys are encrypted locally and never sent to AI or external servers.';
+    $('#apiReqKey').value = '';
+    $('#apiReqSecret').value = '';
+    openModal('apiKeyRequiredModal');
+  }
+
+  $('#apiReqOpenPortalBtn')?.addEventListener('click', () => {
+    const prov = $('#apiReqProvider').value;
+    openExternalUrl(prov === 'binance_testnet'
+      ? 'https://testnet.binance.vision/'
+      : 'https://www.binance.com/en/my/settings/api-management');
+  });
+
+  $('#apiReqSaveBtn')?.addEventListener('click', async () => {
+    const prov = $('#apiReqProvider').value;
+    const key = ($('#apiReqKey').value || '').trim();
+    const sec = ($('#apiReqSecret').value || '').trim();
+    if (!key || sec.length < 12) {
+      showToast('Enter both Binance API Key and API Secret before activating', 'warn');
+      return;
+    }
+    const btn = $('#apiReqSaveBtn');
+    btn.disabled = true;
+    btn.textContent = 'Verifying...';
+    try {
+      const storeRes = await apiJson('/api/vault/store', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: prov,
+          label: prov === 'binance_testnet' ? 'Testnet Spot Key' : 'Official Spot Key',
+          api_key: key,
+          api_secret: sec,
+          verify_live: $('#apiReqVerifyLive').checked
+        })
+      });
+      await loadState();
+      closeModal('apiKeyRequiredModal');
+      showToast(storeRes.verification_note || 'API credentials encrypted and verified locally', 'pos');
+      if (typeof apiKeyReqState.onReady === 'function') {
+        const nextFn = apiKeyReqState.onReady;
+        apiKeyReqState.onReady = null;
+        await nextFn(prov === 'binance_testnet' ? 'testnet' : apiKeyReqState.mode);
+      }
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Verify & Activate';
+    }
+  });
+
+  function requestTradingToggle(targetPaused, modeOverride) {
+    if (!app.state) return;
+    const mode = modeOverride || app.state.profile.execution_mode || 'testnet';
+    const commitToggle = async (resolvedMode) => {
+      const nextMode = resolvedMode || mode;
+      openExecSafetyModal(targetPaused, nextMode, async () => {
+        try {
+          const res = await apiJson('/api/profile', {
+            method: 'POST',
+            body: JSON.stringify({ execution_mode: nextMode, bot_paused: targetPaused })
+          });
+          if (res.state) app.state = res.state;
+          renderAll();
+          showToast(targetPaused ? 'Execution paused safely' : 'Guarded execution activated', 'pos');
+        } catch (e) {
+          if (e.code === 'API_KEY_REQUIRED') {
+            openApiKeyRequiredModal(nextMode, commitToggle);
+          } else {
+            showToast(e.message, 'neg');
+          }
+        }
+      });
+    };
+    if (!targetPaused && !hasKeyForMode(mode)) {
+      openApiKeyRequiredModal(mode, commitToggle);
+      return;
+    }
+    commitToggle(mode);
+  }
+
   $('#modePillBtn').addEventListener('click', () => {
     if (!app.state) return;
     const currentlyPaused = app.state.profile.bot_paused !== false;
-    const targetPaused = !currentlyPaused;
-    openExecSafetyModal(targetPaused, app.state.profile.execution_mode, async () => {
-      try {
-        const res = await apiJson('/api/profile', {
-          method: 'POST',
-          body: JSON.stringify({ bot_paused: targetPaused })
-        });
-        if (res.state) app.state = res.state;
-        renderAll();
-        showToast(targetPaused ? 'Execution paused safely' : 'Guarded execution activated', 'pos');
-      } catch (e) {
-        showToast(e.message, 'neg');
-      }
-    });
+    requestTradingToggle(!currentlyPaused, app.state.profile.execution_mode);
   });
 
   // ======================== 1. OVERVIEW ========================
@@ -5713,6 +5960,8 @@ table.data-table {
         const pnlClass = pnlSubfils > 0 ? 'pos' : pnlSubfils < 0 ? 'neg' : '';
         const pnlSign = pnlSubfils > 0 ? '+' : '';
         const needsSetup = !st.has_binance_key && !st.initialized && totalEq === 0;
+        const pausedNow = prof.bot_paused !== false;
+        const hasActiveKey = hasKeyForMode(prof.execution_mode);
         const tnStartUsd = Number(tn?.start_equity_usd || 2000);
         const tnEvoEq = tn && tn.evolving ? fmtMoney(usdToDisplayNum(tn.evolving.equity_usd || tnStartUsd)) : fmtMoney(usdToDisplayNum(tnStartUsd));
         const tnEvoRet = tn && tn.evolving ? fmtPct(tn.evolving.return_pct || 0) : '+0.00%';
@@ -5736,11 +5985,12 @@ table.data-table {
                 <div class="hero-delta">
                   <span class="${pnlClass} mono blur-sensitive">${pnlSign}${esc(fmtSubfils(pnlSubfils))} pure Spot P&amp;L</span>
                   <span class="muted">·</span>
-                  <span>${st.has_binance_key ? esc(humanizeLabel(st.exchange_network) || 'Binance Connected') : 'Zero balances until synced'}</span>
+                  <span>${st.has_binance_key ? esc(humanizeLabel(st.exchange_network) || 'Binance Connected') : 'Connect a Binance API key to sync & trade'}</span>
                 </div>
               </div>
               <div class="head-actions">
                 ${needsSetup ? '<button type="button" class="btn btn-primary btn-sm" data-action="open-onboarding">Complete Setup</button>' : ''}
+                <button type="button" class="btn btn-sm ${pausedNow && hasActiveKey ? 'btn-primary' : ''}" data-action="toggle-trading">${pausedNow ? (hasActiveKey ? 'Activate Trading' : 'Connect Key & Activate') : 'Pause Trading'}</button>
                 <button type="button" class="btn btn-sm" data-action="go-screening">Shariah List</button>
               </div>
             </div>
@@ -5928,6 +6178,11 @@ table.data-table {
       });
     });
     $$('[data-action="open-onboarding"]', stack).forEach(el => el.addEventListener('click', openOnboarding));
+    $$('[data-action="toggle-trading"]', stack).forEach(el => el.addEventListener('click', () => {
+      if (!app.state) return;
+      const pausedNow = app.state.profile.bot_paused !== false;
+      requestTradingToggle(!pausedNow, app.state.profile.execution_mode);
+    }));
     $$('[data-action="go-screening"]', stack).forEach(el => el.addEventListener('click', () => switchPage('screening')));
     $$('[data-action="go-activity"]', stack).forEach(el => el.addEventListener('click', () => switchPage('activity')));
     $$('[data-action="go-performance"]', stack).forEach(el => el.addEventListener('click', () => switchPage('performance')));
@@ -6251,10 +6506,17 @@ table.data-table {
     $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${tradesLabel}`;
 
     if (tn) {
-      const modeLbl = tn.testnet_key_connected ? 'Binance Testnet orders' : 'Live Spot quote tracker';
+      const paused = app.state.profile?.bot_paused !== false;
+      const hasTnKey = Boolean(app.state.has_testnet_key || tn.testnet_key_connected);
+      const modeLbl = !hasTnKey
+        ? 'API key required to activate auto-cycles'
+        : paused
+          ? 'Paused (Testnet key ready)'
+          : 'Auto-running every 10m (Binance Testnet)';
+      const cmmBadge = (app.state.cmm?.trained || tn.cmm_trained) ? ' · Market Memory Active' : '';
       const startBudgetUsd = Number(tn.start_equity_usd || 2000);
       const budgetLbl = `${fmtWholeMoney(usdToDisplayNum(startBudgetUsd))} budget`;
-      $('#testnetLabMeta').textContent = `Practice only · ${budgetLbl} · ${modeLbl} · ${tn.cycles_completed || 0} cycles`;
+      $('#testnetLabMeta').textContent = `${modeLbl} · ${budgetLbl}${cmmBadge} · ${tn.cycles_completed || 0} cycles`;
       $('#tnEvolvingEq').textContent = fmtMoney(usdToDisplayNum(tn.evolving?.equity_usd || startBudgetUsd));
       $('#tnEvolvingSub').textContent = `${fmtPct(tn.evolving?.return_pct || 0)} · ${tn.evolving?.total_trades || 0} trades`;
       $('#tnFrozenEq').textContent = fmtMoney(usdToDisplayNum(tn.frozen_twin?.equity_usd || startBudgetUsd));
@@ -6267,7 +6529,31 @@ table.data-table {
       $('#tnCyclesSub').textContent = `${tn.evolving?.open_positions || 0} open · ${tn.real_testnet_orders || 0} Testnet fills`;
       const lastLesson = (tn.recent_lessons && tn.recent_lessons[0]) ? tn.recent_lessons[0].lesson : '';
       const lastTrade = (tn.recent_trades && tn.recent_trades[0]) ? `${tn.recent_trades[0].side} ${tn.recent_trades[0].symbol}: ${tn.recent_trades[0].rationale}` : '';
-      $('#tnLessonNote').textContent = cleanText(lastLesson || lastTrade || 'Active 24/7 on live Binance Spot candles and News Radar. Zero real funds at risk.');
+      $('#tnLessonNote').textContent = cleanText(lastLesson || lastTrade || 'Active on live Binance Spot candles, relative strength, volume surges, News Radar, and Market Memory. Zero real funds at risk.');
+
+      const ptBody = $('#practiceStratTableBody');
+      if (ptBody) {
+        const strats = tn.strategies || [];
+        if (!strats.length) {
+          ptBody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">Waiting for Practice Lab evolution cycle.</td></tr>';
+        } else {
+          ptBody.innerHTML = strats.slice(0, 10).map(s => {
+            const ret = Number(s.oos_net_bps || 0) / 100;
+            const wr = Number(s.oos_win_rate_bps || 0) / 100;
+            const rsTxt = Number(s.min_rel_btc_bps || 0) >= 0 ? `RS+${s.min_rel_btc_bps}` : `RS${s.min_rel_btc_bps}`;
+            const vzTxt = `VolZ${(Number(s.min_vol_z_bps || 0) / 100).toFixed(1)}`;
+            return `
+              <tr>
+                <td data-label="Coin"><div class="coin-cell">${coinIconSvg(s.symbol, 22)}<strong>${esc(s.symbol.replace(/USDT$/, ''))}</strong></div></td>
+                <td data-label="Horizon" class="mono">${esc(s.horizon || '1h')}</td>
+                <td data-label="Strategy">${esc(humanizeLabel(s.family))} <span class="card-meta mono">Gen ${s.generation || 1}</span></td>
+                <td data-label="Filters" class="mono card-meta">${esc(rsTxt)} · ${esc(vzTxt)}</td>
+                <td data-label="OOS Return" class="text-right mono ${ret >= 0 ? 'pos' : 'neg'}">${esc(fmtPct(ret))}</td>
+                <td data-label="Win Rate" class="text-right mono">${wr.toFixed(1)}%</td>
+              </tr>`;
+          }).join('');
+        }
+      }
     }
 
     drawPerformanceChart();
@@ -6771,10 +7057,191 @@ table.data-table {
     ['#profMaxCoin', '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl'].forEach(sel => syncM3Range($(sel)));
 
     renderSystemReliability();
+    renderAiSetupAndMemory();
     updateAccountLiveMotion();
     renderVaultHandles();
     renderLayoutEditor();
   }
+
+  let modelPollTimer = null;
+  function stopModelDownloadPolling() {
+    if (modelPollTimer) {
+      clearInterval(modelPollTimer);
+      modelPollTimer = null;
+    }
+  }
+  function ensureModelDownloadPolling(onUpdate) {
+    if (modelPollTimer) return;
+    modelPollTimer = setInterval(async () => {
+      try {
+        const res = await apiJson('/api/harness/model-setup');
+        if (res.setup && app.state) {
+          app.state.model_setup = res.setup;
+        }
+        renderAiSetupAndMemory();
+        if (typeof onUpdate === 'function') onUpdate();
+        if (!res.setup || !res.setup.downloading) {
+          stopModelDownloadPolling();
+          await loadState();
+        }
+      } catch {
+        stopModelDownloadPolling();
+      }
+    }, 1200);
+  }
+
+  function formatBytesCompact(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return `${b} B`;
+  }
+
+  function renderAiBrainSetupMarkup(setup, prefix) {
+    const ms = setup || {};
+    const present = Boolean(ms.model_present);
+    const downloading = Boolean(ms.downloading);
+    const pct = Math.min(100, Math.max(0, Number(ms.progress_pct || 0)));
+    const statusPill = present
+      ? '<span class="pill pill-pos">Ready On-Device</span>'
+      : downloading
+        ? `<span class="pill pill-info">Downloading ${pct.toFixed(1)}%</span>`
+        : '<span class="pill pill-warn">Optional AI Pack (~2.5 GB)</span>';
+    const progressText = present
+      ? 'Full private local AI model verified on your device (zero cloud fees).'
+      : downloading
+        ? `Downloading private AI model (${formatBytesCompact(ms.downloaded_bytes)}${ms.total_bytes > 0 ? ' of ' + formatBytesCompact(ms.total_bytes) : ''}). You can keep using SBTA while it finishes.`
+        : (ms.last_error
+            ? `${esc(cleanText(ms.last_error))} Click Resume Download anytime.`
+            : 'Core screening, Practice Lab, Market Memory, and Zakat already work offline. Download the private conversational AI pack once to unlock natural local chat.');
+    const btnHtml = present
+      ? ''
+      : downloading
+        ? `<button type="button" class="btn btn-sm" id="${prefix}AiPauseBtn">Pause Download</button>`
+        : `<button type="button" class="btn btn-sm btn-primary" id="${prefix}AiDownloadBtn">${ms.downloaded_bytes > 0 ? 'Resume AI Brain Download' : 'Download AI Brain Pack'}</button>`;
+    return `
+      <div class="row-between">
+        <div>
+          <strong style="font-size:13.5px;color:var(--c-ink);">Aras AI On-Device Pack</strong>
+          <div class="card-meta" style="margin-top:2px;">${progressText}</div>
+        </div>
+        <div class="head-actions" style="gap:8px;">
+          ${statusPill}
+          ${btnHtml}
+        </div>
+      </div>
+      ${(!present && (downloading || pct > 0)) ? `
+        <div class="ai-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}">
+          <div class="ai-prog-fill" style="width:${pct.toFixed(1)}%;"></div>
+        </div>` : ''}`;
+  }
+
+  function bindAiBrainButtons(container, prefix, onRefresh) {
+    const dlBtn = $(`#${prefix}AiDownloadBtn`, container);
+    if (dlBtn) {
+      dlBtn.addEventListener('click', async () => {
+        dlBtn.disabled = true;
+        try {
+          const res = await apiJson('/api/harness/model-download', { method: 'POST', body: '{}' });
+          if (app.state && res.setup) app.state.model_setup = res.setup;
+          renderAiSetupAndMemory();
+          if (typeof onRefresh === 'function') onRefresh();
+          ensureModelDownloadPolling(onRefresh);
+          showToast('Started resumable On-Device AI Brain download', 'pos');
+        } catch (e) {
+          showToast(e.message, 'neg');
+          dlBtn.disabled = false;
+        }
+      });
+    }
+    const pauseBtn = $(`#${prefix}AiPauseBtn`, container);
+    if (pauseBtn) {
+      pauseBtn.addEventListener('click', async () => {
+        try {
+          const res = await apiJson('/api/harness/model-cancel', { method: 'POST' });
+          stopModelDownloadPolling();
+          if (app.state && res.setup) app.state.model_setup = res.setup;
+          renderAiSetupAndMemory();
+          if (typeof onRefresh === 'function') onRefresh();
+          showToast('Download paused cleanly (resumable anytime)', 'neutral');
+        } catch (e) {
+          showToast(e.message, 'neg');
+        }
+      });
+    }
+  }
+
+  function renderAiSetupAndMemory() {
+    if (!app.state) return;
+    const ms = app.state.model_setup || {};
+    const cmm = app.state.cmm || {};
+    const cmmPill = $('#accCmmStatusPill');
+    if (cmmPill) {
+      cmmPill.className = `pill ${cmm.trained ? 'pill-pos' : 'pill-neutral'}`;
+      cmmPill.textContent = cmm.trained ? `Market Memory Active (${Number(cmm.param_count || 0).toLocaleString()} weights)` : 'Market Memory Standby';
+    }
+    const brainCard = $('#accAiBrainCard');
+    if (brainCard) {
+      brainCard.innerHTML = renderAiBrainSetupMarkup(ms, 'acc');
+      bindAiBrainButtons(brainCard, 'acc');
+    }
+    if (ms.downloading) ensureModelDownloadPolling();
+
+    const mems = app.state.user_memories || [];
+    const cntEl = $('#accMemCount');
+    if (cntEl) cntEl.textContent = `${mems.length} saved ${mems.length === 1 ? 'trait' : 'traits'}`;
+    const list = $('#accUserMemoriesList');
+    if (list) {
+      if (!mems.length) {
+        list.innerHTML = '<div class="empty-state"><p>No custom preferences stored yet. As you chat or adjust settings, Aras AI remembers your style automatically.</p></div>';
+      } else {
+        list.innerHTML = mems.map(m => `
+          <div class="list-row">
+            <div class="list-row-main">
+              <div class="list-row-title">${esc(cleanText(m.value))}</div>
+              <div class="list-row-sub">${esc(humanizeLabel(m.key))} · ${esc(humanizeLabel(m.category))} · Updated ${esc(fmtLocalTime(m.updated_iso))}</div>
+            </div>
+            <div class="list-row-right">
+              <button type="button" class="btn btn-sm" data-del-mem="${esc(m.key)}">Forget</button>
+            </div>
+          </div>`).join('');
+        $$('[data-del-mem]', list).forEach(btn => {
+          btn.addEventListener('click', async () => {
+            try {
+              const res = await apiJson(`/api/user-memory/${encodeURIComponent(btn.dataset.delMem)}`, { method: 'DELETE' });
+              if (app.state) app.state.user_memories = res.memories || [];
+              renderAiSetupAndMemory();
+              showToast('Preference removed', 'neutral');
+            } catch (e) {
+              showToast(e.message, 'neg');
+            }
+          });
+        });
+      }
+    }
+  }
+
+  $('#teachArasSaveBtn')?.addEventListener('click', async () => {
+    const inp = $('#teachArasInput');
+    const val = (inp?.value || '').trim();
+    if (!val) {
+      showToast('Enter a preference to save', 'warn');
+      return;
+    }
+    try {
+      const res = await apiJson('/api/user-memory', {
+        method: 'POST',
+        body: JSON.stringify({ key: 'custom_user_note', category: 'preference', value: val })
+      });
+      if (inp) inp.value = '';
+      if (app.state) app.state.user_memories = res.memories || [];
+      renderAiSetupAndMemory();
+      showToast('Preference saved for Aras AI', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  });
 
   function renderSystemReliability() {
     const rel = app.state && app.state.system_reliability;
@@ -6905,22 +7372,33 @@ table.data-table {
       nisab_standard: $('#profNisab').value,
       hawl_day: Number($('#profHawl').value)
     };
-    const commitProfile = async () => {
+    const commitProfile = async (overrideMode) => {
+      const nextPayload = overrideMode ? { ...payload, execution_mode: overrideMode } : payload;
       try {
         const res = await apiJson('/api/profile', {
           method: 'POST',
-          body: JSON.stringify(payload)
+          body: JSON.stringify(nextPayload)
         });
         if (res.state) app.state = res.state;
         renderAll();
         showToast('Profile and risk limits saved', 'pos');
       } catch (e) {
-        showToast(e.message, 'neg');
+        if (e.code === 'API_KEY_REQUIRED') {
+          openApiKeyRequiredModal(nextPayload.execution_mode, (resolvedMode) => commitProfile(resolvedMode));
+        } else {
+          showToast(e.message, 'neg');
+        }
       }
     };
     const currentPaused = (app.state && app.state.profile) ? (app.state.profile.bot_paused !== false) : true;
+    if (!payload.bot_paused && !hasKeyForMode(payload.execution_mode)) {
+      openApiKeyRequiredModal(payload.execution_mode, (resolvedMode) => {
+        openExecSafetyModal(false, resolvedMode || payload.execution_mode, () => commitProfile(resolvedMode));
+      });
+      return;
+    }
     if (payload.bot_paused !== currentPaused) {
-      openExecSafetyModal(payload.bot_paused, payload.execution_mode, commitProfile);
+      openExecSafetyModal(payload.bot_paused, payload.execution_mode, () => commitProfile());
     } else {
       await commitProfile();
     }
@@ -6953,28 +7431,44 @@ table.data-table {
       list.innerHTML = '<div class="empty-state"><p>No exchange API keys stored yet. Add a Binance Testnet key first to practice safely.</p></div>';
       return;
     }
-    list.innerHTML = handles.map(h => `
+    list.innerHTML = handles.map(h => {
+      const isQuarantined = h.status && h.status !== 'ACTIVE_AIRGAPPED';
+      const vMode = String(h.verified_mode || '');
+      const isVerified = Boolean(
+        !isQuarantined &&
+        h.spot_only &&
+        h.withdrawals_disabled &&
+        vMode.includes('verified') &&
+        !vMode.includes('failed')
+      );
+      const pillCls = isQuarantined ? 'pill-neg' : isVerified ? 'pill-pos' : 'pill-warn';
+      const pillLbl = isQuarantined ? 'Quarantined' : isVerified ? 'Verified Spot-Only' : 'Encrypted Locally';
+      const stampText = h.verified_at_iso
+        ? `${isVerified ? 'Verified' : 'Saved'} ${fmtLocalTime(h.verified_at_iso)}`
+        : 'Encrypted locally';
+      return `
       <div class="list-row">
         <div class="list-row-main">
           <div class="list-row-title">${esc(cleanText(h.label || humanizeLabel(h.provider)))}</div>
-          <div class="list-row-sub mono">${esc(humanizeLabel(h.provider))} · ${esc(h.masked_hint)} · Added ${esc(fmtLocalTime(h.created_iso))}</div>
+          <div class="list-row-sub mono">${esc(humanizeLabel(h.provider))} · ${esc(h.masked_hint)} · ${esc(stampText)}</div>
         </div>
         <div class="list-row-right">
-          <span class="pill ${h.verified ? 'pill-pos' : 'pill-neutral'}">${h.verified ? 'Verified Spot-Only' : 'Stored'}</span>
+          <span class="pill ${pillCls}">${pillLbl}</span>
           <button type="button" class="btn btn-sm btn-danger hold-btn" data-delete-handle="${esc(h.id)}">
             <span class="hold-fill"></span>
             <span class="hold-btn-label">Hold to Remove</span>
           </button>
         </div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
 
     $$('[data-delete-handle]', list).forEach(btn => {
       attachPressAndHold(btn, async () => {
         try {
-          await apiJson(`/api/vault/handle/${encodeURIComponent(btn.dataset.deleteHandle)}`, { method: 'DELETE' });
+          const delRes = await apiJson(`/api/vault/handle/${encodeURIComponent(btn.dataset.deleteHandle)}`, { method: 'DELETE' });
           await loadState();
           renderVaultHandles();
-          showToast('Encrypted key removed permanently', 'warn');
+          showToast(delRes.auto_paused ? 'Encrypted key removed and automation paused safely' : 'Encrypted key removed permanently', 'warn');
         } catch (e) {
           showToast(e.message, 'neg');
         }
@@ -6983,10 +7477,15 @@ table.data-table {
   }
 
   $('#saveExchangeKeyBtn').addEventListener('click', async () => {
+    const prov = $('#exProvider').value;
     const apiKey = $('#exApiKey').value.trim();
     const apiSecret = $('#exApiSecret').value.trim();
     if (!apiKey) {
       showToast('Enter an API key first', 'warn');
+      return;
+    }
+    if ((prov === 'binance' || prov === 'binance_testnet') && apiSecret.length < 12) {
+      showToast('Both Binance API Key and API Secret are required', 'warn');
       return;
     }
     const btn = $('#saveExchangeKeyBtn');
@@ -7148,11 +7647,12 @@ table.data-table {
     if (!app.updates) return;
     const u = app.updates;
     const notes = (u.changelog || []).map(c => `<div class="list-row-sub">• ${esc(cleanText(c))}</div>`).join('');
+    const dlUrl = u.recommended_download_url || 'https://shariah.proaras.app/#download';
     $('#updatesInfoList').innerHTML = `
       <div class="list-row">
         <div class="list-row-main">
           <div class="list-row-title">Installed Version</div>
-          <div class="list-row-sub">Signed release verification enabled</div>
+          <div class="list-row-sub">Cryptographic signed release verification enabled</div>
         </div>
         <div class="list-row-right"><span class="pill pill-neutral mono">v${esc(u.current_version)}</span></div>
       </div>
@@ -7161,10 +7661,14 @@ table.data-table {
           <div class="list-row-title">Latest Available</div>
           ${notes}
         </div>
-        <div class="list-row-right">
+        <div class="list-row-right" style="gap:8px;">
           <span class="pill ${u.update_available ? 'pill-info' : 'pill-pos'}">${u.update_available ? 'v' + esc(u.latest_version) + ' available' : 'Up to date'}</span>
+          <button type="button" class="btn btn-sm ${u.update_available ? 'btn-primary' : ''}" id="downloadSignedUpdateBtn">${u.update_available ? 'Download Signed Update' : 'Download Installer'}</button>
         </div>
       </div>`;
+    $('#downloadSignedUpdateBtn')?.addEventListener('click', () => {
+      openExternalUrl(dlUrl);
+    });
   }
 
   $('#checkUpdatesBtn').addEventListener('click', async () => {
@@ -7709,6 +8213,21 @@ table.data-table {
       const quickCurrs = ['USD', 'AED', 'SAR', 'EUR', 'GBP', 'MYR'];
       body.innerHTML = `
         <div class="stack-col">
+          <div class="onb-pillars">
+            <div class="onb-pillar">
+              <div class="onb-pillar-title">1. Strict 1x Halal Spot</div>
+              <div class="onb-pillar-desc">Screens coins across four Shariah sources and blocks leverage, shorting, and interest automatically.</div>
+            </div>
+            <div class="onb-pillar">
+              <div class="onb-pillar-title">2. Self-Evolving Practice Lab</div>
+              <div class="onb-pillar-desc">Discovers, tests, and compares Spot strategies across candles, volume, momentum, and news before real funds touch a dime.</div>
+            </div>
+            <div class="onb-pillar">
+              <div class="onb-pillar-title">3. Private On-Device Aras AI</div>
+              <div class="onb-pillar-desc">Adapts to your preferences locally, reconciles Spot trades against card withdrawals, and tracks exact Lunar Zakat.</div>
+            </div>
+          </div>
+          <div class="ai-setup-card" id="onbAiBrainCard"></div>
           <div class="grid-2">
             <div class="card card-compact stack-col-sm">
               <div class="field">
@@ -7730,6 +8249,13 @@ table.data-table {
             <div class="onb-live-preview" id="onbLivePreview" style="min-height:220px;padding:20px;"></div>
           </div>
         </div>`;
+      const paintOnbBrain = () => {
+        const card = $('#onbAiBrainCard', body);
+        if (!card) return;
+        card.innerHTML = renderAiBrainSetupMarkup(app.state?.model_setup, 'onb');
+        bindAiBrainButtons(card, 'onb', paintOnbBrain);
+      };
+      paintOnbBrain();
       initCustomSelect($('#onbCur'), CURRENCY_OPTIONS, d.display_currency);
       initCustomSelect($('#onbTheme'), THEME_OPTIONS, d.theme_mode);
 
@@ -8122,6 +8648,9 @@ table.data-table {
     const d = app.onbDraft;
     try {
       if (!skipKeys && d.ex_key) {
+        if ((d.ex_provider === 'binance' || d.ex_provider === 'binance_testnet') && (!d.ex_secret || d.ex_secret.length < 12)) {
+          throw new Error('Enter both Binance API Key and API Secret before saving');
+        }
         await apiJson('/api/vault/store', {
           method: 'POST',
           body: JSON.stringify({

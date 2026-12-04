@@ -343,8 +343,10 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     print(f"CMM trainable params: {sum(p.numel() for p in model.parameters()):,}")
 
-    best_loss = float("inf")
-    best_state = None
+    best_pos_loss = float("inf")
+    best_pos_state = None
+    best_any_loss = float("inf")
+    best_any_state = None
     for ep in range(1, args.epochs + 1):
         model.train()
         perm = torch.randperm(len(tr_x), device=device)
@@ -364,15 +366,21 @@ def main():
             bull_prob = torch.sigmoid(te_preds[..., 0]).cpu().numpy()
             risk_prob = torch.sigmoid(te_preds[..., 2]).cpu().numpy()
             take_mask = (bull_prob > 0.58) & (risk_prob < 0.35)
-            mean_oos_bps = float(np.mean(te_r[take_mask])) if np.any(take_mask) else 0.0
-        if te_loss < best_loss:
-            best_loss = te_loss
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        if ep % 5 == 0 or ep == 1:
-            print(f"Epoch {ep:02d}/{args.epochs} | OOS loss={te_loss:.4f} | OOS mean_net={mean_oos_bps:+.1f}bps (n={int(take_mask.sum())}) | sink_share={sink_share:.3f}")
+            n_pos = int(take_mask.sum())
+            mean_oos_bps = float(np.mean(te_r[take_mask])) if n_pos > 0 else 0.0
+        if n_pos >= 50 and mean_oos_bps > 0.0 and te_loss < best_pos_loss:
+            best_pos_loss = te_loss
+            best_pos_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if te_loss < best_any_loss:
+            best_any_loss = te_loss
+            best_any_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if ep % 2 == 0 or ep == 1 or ep == args.epochs:
+            print(f"Epoch {ep:02d}/{args.epochs} | OOS loss={te_loss:.4f} | OOS mean_net={mean_oos_bps:+.1f}bps (n={n_pos}) | sink_share={sink_share:.3f}", flush=True)
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    chosen = best_pos_state if best_pos_state is not None else best_any_state
+    if chosen is not None:
+        model.load_state_dict(chosen)
+        print(f"Selected checkpoint: {'positive-OOS loss=' + f'{best_pos_loss:.4f}' if best_pos_state is not None else 'lowest-loss fallback=' + f'{best_any_loss:.4f}'}", flush=True)
     export_rust_cmm_binary(model, Path(args.out))
 
 

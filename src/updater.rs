@@ -53,6 +53,8 @@ pub struct UpdateStatusView {
     pub last_backup_path: String,
     pub vault_intact: bool,
     pub changelog: Vec<String>,
+    pub recommended_download_url: String,
+    pub recommended_filename: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -223,6 +225,12 @@ pub fn get_update_status(ledger: &LedgerDb, vault: &VaultManager) -> Result<Upda
         notes_raw.lines().map(|s| s.to_string()).collect()
     };
 
+    let recommended_download_url = ledger.get_meta(
+        "latest_artifact_url",
+        "https://shariah.proaras.app/#download",
+    );
+    let recommended_filename = ledger.get_meta("latest_artifact_name", "");
+
     Ok(UpdateStatusView {
         ok: true,
         update_available: parse_semver(&latest) > parse_semver(&current),
@@ -233,6 +241,8 @@ pub fn get_update_status(ledger: &LedgerDb, vault: &VaultManager) -> Result<Upda
         last_backup_path: last_backup,
         vault_intact: vault_ok,
         changelog,
+        recommended_download_url,
+        recommended_filename,
     })
 }
 
@@ -247,7 +257,7 @@ pub async fn check_live_release_manifest(
         .unwrap_or_else(|| RELEASE_MANIFEST_URL.to_string());
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
-        .user_agent("SBTADesktop/3.0")
+        .user_agent("SBTADesktop/3.2")
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -259,6 +269,15 @@ pub async fn check_live_release_manifest(
                 let _ = ledger.set_meta("latest_remote_version", &signed.payload.version);
                 let _ = ledger.set_meta("latest_manifest_verified", if sig_ok { "true" } else { "false" });
                 let _ = ledger.set_meta("latest_release_notes", &signed.payload.notes.join("\n"));
+                if let Some(art) = select_artifact_for_current_platform(&signed.payload) {
+                    let full_url = if art.url.starts_with("http") {
+                        art.url.clone()
+                    } else {
+                        format!("https://shariah.proaras.app{}", art.url)
+                    };
+                    let _ = ledger.set_meta("latest_artifact_url", &full_url);
+                    let _ = ledger.set_meta("latest_artifact_name", &art.name);
+                }
                 return get_update_status(ledger, vault);
             }
         }
@@ -323,6 +342,13 @@ pub fn apply_verified_update(
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&swap_tmp, fs::Permissions::from_mode(0o755));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let old_exe = current_exe.with_extension("exe.old");
+                let _ = fs::remove_file(&old_exe);
+                fs::rename(&current_exe, &old_exe)
+                    .map_err(|e| format!("failed moving running Windows binary aside: {e}"))?;
             }
             fs::rename(&swap_tmp, &current_exe)
                 .map_err(|e| format!("failed atomic binary rename: {e}"))?;

@@ -10,16 +10,20 @@
 use crate::algo_evo::{
     detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, ALGO_FAMILIES, HORIZONS,
 };
-use crate::binance::{fetch_live_tickers, fetch_spot_klines_scaled, verify_binance_account};
-use crate::cmm::CmmEngine;
+use crate::binance::{
+    fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_scaled, verify_binance_account,
+    CandlePoint,
+};
+use crate::cmm::{CmmEngine, CmmStatus, CmmStepSignal};
 use crate::fact_math_guard::audit_reply_grounding;
 use crate::harness::{
-    AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessStatus, NewsClassificationJson,
-    PositionDecisionJson, QwenHarness, TradePlanJson,
+    AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessStatus, ModelSetupStatus,
+    NewsClassificationJson, PositionDecisionJson, QwenHarness, TradePlanJson,
 };
 use crate::testnet_lab::TestnetLab;
 use crate::ledger::{
     ChatMessageRow, Citation, HarnessLayoutConfig, LedgerDb, SleepStatusView, UpdateProfileRequest,
+    UserProfile,
 };
 use crate::live_feeds::{
     default_fx_rates, fetch_live_fx_rates, fetch_live_news_feeds, FxRatesSnapshot,
@@ -29,6 +33,7 @@ use chrono::{Local, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -122,6 +127,8 @@ struct CachedBriefing {
 pub struct BrainEngine {
     harness: QwenHarness,
     http: reqwest::Client,
+    cmm: Mutex<CmmEngine>,
+    cmm_hydrated: AtomicBool,
     cached_news: Mutex<Option<CachedNews>>,
     cached_fx: Mutex<Option<CachedFx>>,
     cached_briefing: Mutex<Option<CachedBriefing>>,
@@ -131,12 +138,14 @@ impl BrainEngine {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent("SBTADesktop/3.0")
+            .user_agent("SBTADesktop/3.2")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             harness: QwenHarness::new(),
             http,
+            cmm: Mutex::new(CmmEngine::load_default()),
+            cmm_hydrated: AtomicBool::new(false),
             cached_news: Mutex::new(None),
             cached_fx: Mutex::new(None),
             cached_briefing: Mutex::new(None),
@@ -146,6 +155,189 @@ impl BrainEngine {
     pub fn invalidate_briefing_cache(&self) {
         if let Ok(mut g) = self.cached_briefing.lock() {
             *g = None;
+        }
+    }
+
+    pub fn model_setup_status(&self) -> ModelSetupStatus {
+        self.harness.model_setup_status()
+    }
+
+    pub fn start_model_download(&self, url: Option<String>) -> ModelSetupStatus {
+        self.harness.start_model_download(url)
+    }
+
+    pub fn cancel_model_download(&self) -> ModelSetupStatus {
+        self.harness.cancel_model_download()
+    }
+
+    fn ensure_cmm_hydrated(&self, ledger: &LedgerDb) {
+        if self.cmm_hydrated.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(saved) = ledger.load_cmm_states() {
+            if let Ok(mut guard) = self.cmm.lock() {
+                if !saved.is_empty() {
+                    guard.import_states(saved);
+                }
+                self.cmm_hydrated.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn cmm_status(&self, ledger: &LedgerDb) -> CmmStatus {
+        self.ensure_cmm_hydrated(ledger);
+        self.cmm
+            .lock()
+            .map(|g| g.status())
+            .unwrap_or_else(|_| CmmEngine::load_default().status())
+    }
+
+    /// Runs Sakana CMM online recurrent update across `obs_seq` on cold start for `symbol`
+    /// or steps the newest bar when already warm, persisting state atomically into SQLite.
+    pub fn step_cmm_symbol_bars(
+        &self,
+        ledger: &LedgerDb,
+        symbol: &str,
+        obs_seq: &[[f32; 12]],
+    ) -> Option<CmmStepSignal> {
+        if obs_seq.is_empty() {
+            return None;
+        }
+        self.ensure_cmm_hydrated(ledger);
+        let (sig, states_snapshot) = {
+            let mut guard = self.cmm.lock().ok()?;
+            if !guard.is_trained() {
+                return None;
+            }
+            let sym_u = symbol.to_ascii_uppercase();
+            let already_steps = guard
+                .export_states()
+                .get(&sym_u)
+                .map(|s| s.step_count)
+                .unwrap_or(0);
+            let mut last_sig = None;
+            if already_steps == 0 {
+                for obs in obs_seq {
+                    last_sig = guard.step_symbol(&sym_u, obs);
+                }
+            } else if let Some(obs) = obs_seq.last() {
+                last_sig = guard.step_symbol(&sym_u, obs);
+            }
+            (last_sig, guard.export_states())
+        };
+        let _ = ledger.save_cmm_states(&states_snapshot);
+        sig
+    }
+
+    /// Extracts durable personalization traits from natural chat turns into SQLite `user_memories`.
+    pub fn observe_and_personalize_from_chat(&self, msg: &str, ledger: &LedgerDb) {
+        let low = msg.trim().to_ascii_lowercase();
+        if low.is_empty() || low.contains("[vault:") {
+            return;
+        }
+        if low.contains("brief") || low.contains("concise") || low.contains("short answer") || low.contains("shorter") {
+            let _ = ledger.upsert_user_memory("response_style", "communication", "Prefers brief, concise answers", "chat", 0.9);
+        } else if low.contains("in detail") || low.contains("detailed") || low.contains("step by step") || low.contains("explain deeply") {
+            let _ = ledger.upsert_user_memory("response_style", "communication", "Prefers detailed step-by-step explanations", "chat", 0.9);
+        }
+
+        if low.contains("low risk") || low.contains("conservative") || low.contains("cautious") || low.contains("play it safe") {
+            let _ = ledger.upsert_user_memory("risk_comfort", "risk", "Conservative drawdown tolerance", "chat", 0.85);
+        } else if low.contains("aggressive") || low.contains("higher risk") || low.contains("high conviction") {
+            let _ = ledger.upsert_user_memory("risk_comfort", "risk", "Higher-conviction Spot growth tolerance", "chat", 0.85);
+        }
+
+        if low.contains("scalp") || low.contains("15m") || low.contains("intraday") || low.contains("short term") {
+            let _ = ledger.upsert_user_memory("horizon_preference", "strategy", "Prefers fast intraday horizons (15m/1h)", "chat", 0.8);
+        } else if low.contains("swing") || low.contains("4h") || low.contains("1d") || low.contains("long term") || low.contains("multi-day") {
+            let _ = ledger.upsert_user_memory("horizon_preference", "strategy", "Prefers swing/multi-day horizons (4h/1d)", "chat", 0.8);
+        }
+
+        if low.contains("zakat") || low.contains("hawl") || low.contains("nisab") {
+            let _ = ledger.upsert_user_memory("primary_focus", "shariah", "Tracks Lunar Zakat & Hawl obligations closely", "chat", 0.8);
+        }
+
+        let mut coins_found: Vec<&str> = Vec::new();
+        for (kw, sym) in [
+            ("bitcoin", "BTC"),
+            ("btc", "BTC"),
+            ("ethereum", "ETH"),
+            ("eth", "ETH"),
+            ("solana", "SOL"),
+            ("sol", "SOL"),
+            ("cardano", "ADA"),
+            ("ada", "ADA"),
+            ("chainlink", "LINK"),
+            ("link", "LINK"),
+            ("avax", "AVAX"),
+            ("avalanche", "AVAX"),
+            ("dot", "DOT"),
+            ("hbar", "HBAR"),
+        ] {
+            if low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == kw) && !coins_found.contains(&sym) {
+                coins_found.push(sym);
+            }
+        }
+        if !coins_found.is_empty() {
+            let _ = ledger.upsert_user_memory(
+                "preferred_coins",
+                "watchlist",
+                &format!("Frequently discusses Spot pairs: {}", coins_found.join(", ")),
+                "chat",
+                0.78,
+            );
+        }
+    }
+
+    pub fn observe_and_personalize_from_profile(
+        &self,
+        _old: Option<&UserProfile>,
+        new: &UserProfile,
+        ledger: &LedgerDb,
+    ) {
+        if !new.user_name.trim().is_empty() {
+            let _ = ledger.upsert_user_memory(
+                "user_greeting_name",
+                "identity",
+                &format!("Address user as {}", new.user_name.trim()),
+                "profile",
+                0.95,
+            );
+        }
+        let _ = ledger.upsert_user_memory(
+            "preferred_currency",
+            "display",
+            &format!("Displays balances in {}", new.display_currency),
+            "profile",
+            0.95,
+        );
+        let risk_label = if new.max_coin_alloc_pct <= 12.0 && new.daily_loss_stop_pct <= 3.0 {
+            "Conservative Spot sizing & strict daily stop"
+        } else if new.max_coin_alloc_pct >= 25.0 {
+            "Active Spot sizing within Halal rules"
+        } else {
+            "Balanced Spot risk guardrails"
+        };
+        let _ = ledger.upsert_user_memory("risk_comfort", "risk", risk_label, "profile", 0.9);
+        let _ = ledger.upsert_user_memory(
+            "autonomy_preference",
+            "execution",
+            if new.autonomy_mode == "manual" {
+                "Prefers explicit manual guardrail caps"
+            } else {
+                "Prefers autonomous Spot risk sizing under Shariah limits"
+            },
+            "profile",
+            0.9,
+        );
+        if !new.cycle_coins.is_empty() {
+            let _ = ledger.upsert_user_memory(
+                "focus_coins",
+                "watchlist",
+                &new.cycle_coins.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                "profile",
+                0.85,
+            );
         }
     }
 
@@ -599,12 +791,13 @@ impl BrainEngine {
         };
 
         let now_local = Local::now();
+        let cmm_trained_now = self.cmm_status(ledger).trained;
         let clock_context = format!(
             "Local Clock: {} ({}) | Autonomy: {} | CMM Side-Brain: {}",
             now_local.format("%A, %Y-%m-%d %H:%M"),
             now_local.format("%Z"),
             profile.autonomy_mode,
-            if CmmEngine::resolve_weights_path().is_some() {
+            if cmm_trained_now {
                 "trained_active"
             } else {
                 "standby"
@@ -777,11 +970,22 @@ impl BrainEngine {
             }
         }
 
-        // Concise, KV-cache-invariant system prompt (~240 tokens): static rules first, [LIVE_CONTEXT] at end.
+        let mem_items = ledger.list_user_memories(6).unwrap_or_default();
+        let personalization_ctx = if mem_items.is_empty() {
+            "No custom user habits recorded yet (adapts naturally over time).".to_string()
+        } else {
+            mem_items
+                .into_iter()
+                .map(|m| format!("{}: {}", m.key, m.value))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        // Concise, KV-cache-invariant system prompt (~260 tokens): static rules first, [LIVE_CONTEXT] at end.
         let system_prompt = format!(
             "You are Aras AI, the local personal assistant inside SBTA (a Halal 1x Spot crypto desktop app).\n\
              Rules:\n\
-             - Reply naturally, directly, and concisely in 1 to 3 crisp sentences without em-dashes.\n\
+             - Reply naturally, directly, and concisely in 1 to 3 crisp sentences without em-dashes, adapting to any user preferences in Personalization.\n\
              - Never repeat self-introductions unless asked who you are. Never end answers with repetitive filler offers (like \"Would you like to adjust your layout?\").\n\
              - For short feedback or follow-ups (like \"i don't like it\" or \"why?\"), engage directly with the prior turn.\n\
              - ZERO HALLUCINATION: Quote ONLY exact figures from [LIVE_CONTEXT] or [TURN_DATA]. Never invent prices, returns, or balances. If a quote is UNAVAILABLE or missing, say so honestly.\n\
@@ -789,6 +993,7 @@ impl BrainEngine {
              [LIVE_CONTEXT]\n\
              {portfolio_context}\n\
              {testnet_context}\n\
+             Personalization: {personalization_ctx}\n\
              Shariah: {shariah_context}\n\
              [/LIVE_CONTEXT]"
         );
@@ -1145,6 +1350,20 @@ impl BrainEngine {
 
         let _ = ledger.set_meta("algo_cycle_step", &cycle_step.to_string());
         ledger.upsert_algo_genomes(&outcome.promoted_genomes, &outcome.active_news_regime)?;
+
+        if let Ok(lab) = TestnetLab::open(vault.vault_dir()) {
+            let mut ohlcv_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
+            for sym in &green_fallback {
+                let pts = fetch_spot_candles_ohlcv(sym, "1W", false).await;
+                if pts.len() >= 72 {
+                    ohlcv_map.insert(sym.clone(), pts);
+                }
+            }
+            if !ohlcv_map.is_empty() {
+                let now_evo = Utc::now().to_rfc3339();
+                let _ = lab.evolve_strategies_oos(&ohlcv_map, &now_evo);
+            }
+        }
 
         let slot = ledger.append_memo_slot(
             &outcome.best_promotion_summary,

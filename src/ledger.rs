@@ -4,6 +4,7 @@
 
 use crate::algo_evo::{compute_genome_crc32c, default_seed_genomes, AlgoGenome};
 use crate::binance::{BinanceAccountSnapshot, LiveTickerRow};
+use crate::cmm::CmmRecurrentState;
 use crate::money::{
     div_value_by_qty_subfils, format_sats, format_subfils, mul_qty_price_subfils,
     parse_aed_to_subfils, parse_qty_to_sats, SATS_PER_UNIT,
@@ -21,7 +22,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 4;
+pub const TARGET_SCHEMA_VERSION: i32 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserMemoryItem {
+    pub id: i64,
+    pub key: String,
+    pub category: String,
+    pub value: String,
+    pub source: String,
+    pub confidence: f64,
+    pub updated_iso: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PositionView {
@@ -2162,6 +2174,140 @@ impl LedgerDb {
         Ok(p)
     }
 
+    pub fn upsert_user_memory(
+        &self,
+        key: &str,
+        category: &str,
+        value: &str,
+        source: &str,
+        confidence: f64,
+    ) -> Result<(), String> {
+        let clean_key: String = key.trim().chars().take(64).collect();
+        let clean_val: String = value.trim().chars().take(240).collect();
+        if clean_key.is_empty() || clean_val.is_empty() {
+            return Ok(());
+        }
+        let clean_cat = if category.trim().is_empty() {
+            "preference".to_string()
+        } else {
+            category.trim().chars().take(32).collect()
+        };
+        let clean_src = if source.trim().is_empty() {
+            "observed".to_string()
+        } else {
+            source.trim().chars().take(32).collect()
+        };
+        let conf = confidence.clamp(0.1, 1.0);
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO user_memories(key, category, value, source, confidence, updated_iso)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                    category = excluded.category,
+                    value = excluded.value,
+                    source = excluded.source,
+                    confidence = excluded.confidence,
+                    updated_iso = excluded.updated_iso",
+                params![clean_key, clean_cat, clean_val, clean_src, conf, now],
+            )
+            .map_err(|e| format!("failed upserting user_memory: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_user_memories(&self, limit: usize) -> Result<Vec<UserMemoryItem>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, key, category, value, source, confidence, updated_iso
+                 FROM user_memories
+                 ORDER BY confidence DESC, updated_iso DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("failed preparing user_memories query: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], |r| {
+                Ok(UserMemoryItem {
+                    id: r.get(0)?,
+                    key: r.get(1)?,
+                    category: r.get(2)?,
+                    value: r.get(3)?,
+                    source: r.get(4)?,
+                    confidence: r.get(5)?,
+                    updated_iso: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("failed querying user_memories: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn delete_user_memory(&self, key: &str) -> Result<bool, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let n = guard
+            .execute("DELETE FROM user_memories WHERE key = ?1", params![key.trim()])
+            .map_err(|e| format!("failed deleting user_memory: {e}"))?;
+        Ok(n > 0)
+    }
+
+    pub fn load_cmm_states(&self) -> Result<HashMap<String, CmmRecurrentState>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare("SELECT symbol, state_json FROM cmm_states")
+            .map_err(|e| format!("failed preparing cmm_states query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("failed reading cmm_states: {e}"))?;
+        let mut out = HashMap::new();
+        for (sym, raw) in rows.flatten() {
+            if let Ok(st) = serde_json::from_str::<CmmRecurrentState>(&raw) {
+                out.insert(sym.to_ascii_uppercase(), st);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_cmm_states(&self, states: &HashMap<String, CmmRecurrentState>) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("failed starting cmm_states tx: {e}"))?;
+        for (sym, st) in states {
+            let json = serde_json::to_string(st)
+                .map_err(|e| format!("failed serializing cmm state: {e}"))?;
+            tx.execute(
+                "INSERT INTO cmm_states(symbol, state_json, step_count, updated_iso)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(symbol) DO UPDATE SET
+                    state_json = excluded.state_json,
+                    step_count = excluded.step_count,
+                    updated_iso = excluded.updated_iso",
+                params![sym.to_ascii_uppercase(), json, st.step_count as i64, now],
+            )
+            .map_err(|e| format!("failed saving cmm_state {sym}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed committing cmm_states tx: {e}"))
+    }
+
     pub fn upsert_live_shariah_rows(
         &self,
         rows: &[SeedAuditRow],
@@ -3063,6 +3209,27 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
             PRAGMA user_version = 4;",
         )
         .map_err(|e| format!("migration v3->v4 failed: {e}"))?;
+    }
+    if current_ver < 5 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS user_memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL UNIQUE,
+                category TEXT NOT NULL,
+                value TEXT NOT NULL,
+                source TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.8,
+                updated_iso TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cmm_states (
+                symbol TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                updated_iso TEXT NOT NULL
+            );
+            PRAGMA user_version = 5;",
+        )
+        .map_err(|e| format!("migration v4->v5 failed: {e}"))?;
     }
     Ok(())
 }

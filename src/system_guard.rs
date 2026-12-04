@@ -46,7 +46,7 @@ struct GuardInner {
     keep_awake_enabled: bool,
     keep_awake_active: bool,
     keep_awake_mechanism: String,
-    inhibitor_child: Option<Child>,
+    inhibitor: Option<KeepAwakeHandle>,
     auto_net_refresh_enabled: bool,
     network_state: String,
     adapters: Vec<DetectedNetworkAdapter>,
@@ -62,6 +62,65 @@ struct GuardInner {
     last_action: String,
 }
 
+struct KeepAwakeHandle {
+    #[cfg(not(target_os = "windows"))]
+    child: Child,
+    #[cfg(target_os = "windows")]
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    #[cfg(target_os = "windows")]
+    join_handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "windows")]
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl KeepAwakeHandle {
+    fn is_alive(&mut self) -> bool {
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.child
+                .try_wait()
+                .ok()
+                .map(|status| status.is_none())
+                .unwrap_or(false)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.alive.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn stop(&mut self) {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(jh) = self.join_handle.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+/// Prevents Windows subsystem console flashes on child helper processes while remaining a no-op on POSIX.
+pub fn configure_no_window(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
 #[derive(Clone)]
 pub struct SystemGuard {
     inner: Arc<Mutex<GuardInner>>,
@@ -70,9 +129,8 @@ pub struct SystemGuard {
 
 impl Drop for GuardInner {
     fn drop(&mut self) {
-        if let Some(mut child) = self.inhibitor_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(mut handle) = self.inhibitor.take() {
+            handle.stop();
         }
     }
 }
@@ -95,7 +153,7 @@ impl SystemGuard {
                 keep_awake_enabled: false,
                 keep_awake_active: false,
                 keep_awake_mechanism: "Inactive".to_string(),
-                inhibitor_child: None,
+                inhibitor: None,
                 auto_net_refresh_enabled,
                 network_state: "online".to_string(),
                 adapters,
@@ -122,13 +180,12 @@ impl SystemGuard {
         };
         st.auto_net_refresh_enabled = auto_net_refresh_enabled;
         if st.keep_awake_enabled == keep_awake_enabled {
-            // Ensure inhibitor child is still alive if enabled
+            // Ensure inhibitor handle is still alive if enabled
             if keep_awake_enabled {
                 let alive = st
-                    .inhibitor_child
+                    .inhibitor
                     .as_mut()
-                    .and_then(|c| c.try_wait().ok())
-                    .map(|status| status.is_none())
+                    .map(|h| h.is_alive())
                     .unwrap_or(false);
                 if alive || st.host_sleep_disabled {
                     return;
@@ -138,10 +195,9 @@ impl SystemGuard {
             }
         }
 
-        // Clean up any existing inhibitor child first
-        if let Some(mut child) = st.inhibitor_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        // Clean up any existing inhibitor handle first
+        if let Some(mut handle) = st.inhibitor.take() {
+            handle.stop();
         }
         st.keep_awake_enabled = keep_awake_enabled;
 
@@ -156,8 +212,8 @@ impl SystemGuard {
         }
 
         match spawn_keep_awake_inhibitor() {
-            Ok((child, mech)) => {
-                st.inhibitor_child = Some(child);
+            Ok((handle, mech)) => {
+                st.inhibitor = Some(handle);
                 st.keep_awake_active = true;
                 st.keep_awake_mechanism = if st.host_sleep_disabled {
                     format!("{mech} + host always-on")
@@ -199,11 +255,11 @@ impl SystemGuard {
             };
         };
 
-        // Re-check child liveness cleanly
+        // Re-check inhibitor handle liveness cleanly
         if st.keep_awake_enabled {
-            if let Some(child) = st.inhibitor_child.as_mut() {
-                if let Ok(Some(_)) = child.try_wait() {
-                    st.inhibitor_child = None;
+            if let Some(handle) = st.inhibitor.as_mut() {
+                if !handle.is_alive() {
+                    st.inhibitor = None;
                     st.keep_awake_active = st.host_sleep_disabled;
                 }
             }
@@ -252,16 +308,33 @@ impl SystemGuard {
 
         let (raw_ok, dns_ok) = self.check_connectivity().await;
         let now = Utc::now().to_rfc3339();
-        let (adapters, manager, host_wd) = tokio::task::spawn_blocking(discover_network_stack)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), "auto".to_string(), false));
+        let adapters_empty = self
+            .inner
+            .lock()
+            .map(|s| s.adapters.is_empty())
+            .unwrap_or(true);
+        let (adapters_opt, manager_opt, host_wd_opt) =
+            if force_refresh || !(raw_ok && dns_ok) || adapters_empty {
+                let res = tokio::task::spawn_blocking(discover_network_stack)
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), "auto".to_string(), false));
+                (Some(res.0), Some(res.1), Some(res.2))
+            } else {
+                (None, None, None)
+            };
 
         if raw_ok && dns_ok && !force_refresh {
             let recovered_note = if let Ok(mut st) = self.inner.lock() {
                 let prev_fails = st.consecutive_failures;
-                st.adapters = adapters;
-                st.network_manager = manager;
-                st.host_driver_watchdog_detected = host_wd;
+                if let Some(adapters) = adapters_opt {
+                    st.adapters = adapters;
+                }
+                if let Some(manager) = manager_opt {
+                    st.network_manager = manager;
+                }
+                if let Some(host_wd) = host_wd_opt {
+                    st.host_driver_watchdog_detected = host_wd;
+                }
                 st.last_probe_iso = now.clone();
                 st.last_ok_iso = now.clone();
                 st.consecutive_failures = 0;
@@ -289,9 +362,15 @@ impl SystemGuard {
             let Ok(mut st) = self.inner.lock() else {
                 return (self.status(), None);
             };
-            st.adapters = adapters.clone();
-            st.network_manager = manager.clone();
-            st.host_driver_watchdog_detected = host_wd;
+            if let Some(adapters) = adapters_opt {
+                st.adapters = adapters;
+            }
+            if let Some(manager) = manager_opt {
+                st.network_manager = manager;
+            }
+            if let Some(host_wd) = host_wd_opt {
+                st.host_driver_watchdog_detected = host_wd;
+            }
             st.last_probe_iso = now.clone();
             if !(raw_ok && dns_ok) {
                 st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -446,7 +525,7 @@ fn detect_host_sleep_disabled() -> bool {
     }
 }
 
-fn spawn_keep_awake_inhibitor() -> Result<(Child, String), String> {
+fn spawn_keep_awake_inhibitor() -> Result<(KeepAwakeHandle, String), String> {
     #[cfg(target_os = "linux")]
     {
         let child = Command::new("systemd-inhibit")
@@ -462,7 +541,10 @@ fn spawn_keep_awake_inhibitor() -> Result<(Child, String), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("systemd-inhibit: {e}"))?;
-        Ok((child, "Active (OS sleep inhibitor)".to_string()))
+        Ok((
+            KeepAwakeHandle { child },
+            "Active (OS sleep inhibitor)".to_string(),
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -474,20 +556,52 @@ fn spawn_keep_awake_inhibitor() -> Result<(Child, String), String> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("caffeinate: {e}"))?;
-        Ok((child, "Active (macOS caffeinate)".to_string()))
+        Ok((
+            KeepAwakeHandle { child },
+            "Active (macOS caffeinate)".to_string(),
+        ))
     }
     #[cfg(target_os = "windows")]
     {
-        // Safe child helper calling standard Win32 SetThreadExecutionState until stdin closes.
-        let ps_script = "$sig='[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);'; $t=Add-Type -MemberDefinition $sig -Name 'SbtaAwake' -Namespace 'Win32' -PassThru; $t::SetThreadExecutionState(0x80000003) | Out-Null; [Console]::In.ReadLine() | Out-Null; $t::SetThreadExecutionState(0x80000000) | Out-Null";
-        let child = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Windows power API: {e}"))?;
-        Ok((child, "Active (Windows execution state)".to_string()))
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let alive_worker = Arc::clone(&alive);
+        let jh = std::thread::Builder::new()
+            .name("sbta-keepawake".to_string())
+            .spawn(move || {
+                match keepawake::Builder::default().display(true).idle(true).create() {
+                    Ok(guard) => {
+                        alive_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        drop(guard);
+                        alive_worker.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("Windows power API: {e}")));
+                    }
+                }
+            })
+            .map_err(|e| format!("Windows power thread: {e}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok((
+                KeepAwakeHandle {
+                    stop_tx: Some(stop_tx),
+                    join_handle: Some(jh),
+                    alive,
+                },
+                "Active (native Windows execution state)".to_string(),
+            )),
+            Ok(Err(err)) => {
+                let _ = jh.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = jh.join();
+                Err("Windows power API worker closed unexpectedly".to_string())
+            }
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
@@ -548,40 +662,66 @@ fn discover_network_stack() -> (Vec<DetectedNetworkAdapter>, String, bool) {
     #[cfg(target_os = "windows")]
     {
         let mut adapters = Vec::new();
-        if let Ok(out) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "Get-NetAdapter | Where-Object {$_.HardwareInterface -eq $true} | Select-Object -First 4 Name,Status,DriverFileName | ConvertTo-Json -Compress",
-            ])
-            .output()
-        {
-            if let Ok(text) = String::from_utf8(out.stdout) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                    let list = if let Some(arr) = val.as_array() {
-                        arr.clone()
-                    } else if val.is_object() {
-                        vec![val]
-                    } else {
-                        Vec::new()
-                    };
-                    for item in list {
-                        let name = item.get("Name").and_then(|v| v.as_str()).unwrap_or("Adapter").to_string();
-                        let state = item.get("Status").and_then(|v| v.as_str()).unwrap_or("Unknown").to_lowercase();
-                        let driver = item.get("DriverFileName").and_then(|v| v.as_str()).unwrap_or("auto").to_string();
-                        adapters.push(DetectedNetworkAdapter {
-                            interface: name,
-                            state,
-                            driver,
-                            manager: "Windows NetAdapter".to_string(),
-                        });
+        let mut cmd = Command::new("ipconfig");
+        cmd.arg("/all")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut current_name = String::new();
+            let mut current_desc = String::new();
+            let mut disconnected = false;
+            let flush = |adapters: &mut Vec<DetectedNetworkAdapter>,
+                         name: &mut String,
+                         desc: &mut String,
+                         disc: &mut bool| {
+                if !name.is_empty() && adapters.len() < 4 {
+                    adapters.push(DetectedNetworkAdapter {
+                        interface: name.clone(),
+                        state: if *disc { "down" } else { "up" }.to_string(),
+                        driver: if desc.is_empty() {
+                            "auto".to_string()
+                        } else {
+                            desc.clone()
+                        },
+                        manager: "Windows IP Helper".to_string(),
+                    });
+                }
+                name.clear();
+                desc.clear();
+                *disc = false;
+            };
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
+                    flush(
+                        &mut adapters,
+                        &mut current_name,
+                        &mut current_desc,
+                        &mut disconnected,
+                    );
+                    if let Some(idx) = trimmed.find("adapter ") {
+                        current_name = trimmed[idx + 8..].trim_end_matches(':').trim().to_string();
                     }
+                } else if trimmed.starts_with("Description") {
+                    if let Some((_, val)) = trimmed.split_once(':') {
+                        current_desc = val.trim().to_string();
+                    }
+                } else if trimmed.starts_with("Media State")
+                    && trimmed.to_ascii_lowercase().contains("disconnected")
+                {
+                    disconnected = true;
                 }
             }
+            flush(
+                &mut adapters,
+                &mut current_name,
+                &mut current_desc,
+                &mut disconnected,
+            );
         }
-        (adapters, "Windows NetAdapter".to_string(), false)
+        (adapters, "Windows IP Helper".to_string(), false)
     }
     #[cfg(target_os = "macos")]
     {
@@ -692,10 +832,24 @@ fn run_os_network_soft_refresh(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("ipconfig").arg("/flushdns").status();
+        let mut flush_cmd = Command::new("ipconfig");
+        flush_cmd
+            .arg("/flushdns")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut flush_cmd);
+        let _ = flush_cmd.status();
         let mut msg = "Windows DNS flushed".to_string();
         if !dns_only {
-            let _ = Command::new("ipconfig").arg("/renew").status();
+            let mut renew_cmd = Command::new("ipconfig");
+            renew_cmd
+                .arg("/renew")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            configure_no_window(&mut renew_cmd);
+            let _ = renew_cmd.status();
             msg.push_str(" & IP renewed");
         }
         let need_elev = consecutive_fails >= 5 && !iface.is_empty();

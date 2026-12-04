@@ -91,6 +91,43 @@ impl VaultManager {
                 return PathBuf::from(trimmed);
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let trimmed = appdata.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join("sbta").join("vault");
+                }
+            }
+            if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+                let trimmed = localappdata.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join("sbta").join("vault");
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                let trimmed = home.trim();
+                if !trimmed.is_empty() {
+                    let app_support = PathBuf::from(trimmed)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("sbta")
+                        .join("vault");
+                    let legacy = PathBuf::from(trimmed)
+                        .join(".local")
+                        .join("share")
+                        .join("sbta")
+                        .join("vault");
+                    if !app_support.join("secrets.enc").exists() && legacy.join("secrets.enc").exists() {
+                        return legacy;
+                    }
+                    return app_support;
+                }
+            }
+        }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             let trimmed = xdg.trim();
             if !trimmed.is_empty() {
@@ -199,7 +236,7 @@ impl VaultManager {
                 return format!("{:04o}", meta.permissions().mode() & 0o777);
             }
         }
-        "0600".to_string()
+        "user_appdata_protected".to_string()
     }
 
     fn load_payload(&self) -> Result<VaultPayload, String> {
@@ -407,6 +444,63 @@ impl VaultManager {
             withdrawals_disabled,
             verification_note,
         })
+    }
+
+    /// Checks independently whether active air-gapped Testnet and/or Official Spot keys
+    /// (requiring BOTH API Key and API Secret) are present in the encrypted vault.
+    pub fn has_binance_keys_by_network(&self) -> Result<(bool, bool), String> {
+        let payload = self.load_payload()?;
+        let mut has_testnet = false;
+        let mut has_mainnet = false;
+        for rec in &payload.records {
+            if rec.handle.status != "ACTIVE_AIRGAPPED" {
+                continue;
+            }
+            let has_secret = rec
+                .api_secret
+                .as_ref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if rec.api_key.trim().is_empty() || !has_secret {
+                continue;
+            }
+            if rec.handle.provider == "binance_testnet"
+                || (rec.handle.provider == "binance"
+                    && rec.handle.label.to_ascii_lowercase().contains("testnet"))
+            {
+                has_testnet = true;
+            } else if rec.handle.provider == "binance" {
+                has_mainnet = true;
+            }
+        }
+        Ok((has_testnet, has_mainnet))
+    }
+
+    /// Returns the newest active `(api_key, api_secret)` specifically matching Testnet or Official Spot.
+    pub fn get_binance_credentials_for_mode(
+        &self,
+        testnet: bool,
+    ) -> Result<Option<(String, String)>, String> {
+        let payload = self.load_payload()?;
+        for rec in payload.records.iter().rev() {
+            if rec.handle.status != "ACTIVE_AIRGAPPED" {
+                continue;
+            }
+            if rec.handle.provider != "binance_testnet" && rec.handle.provider != "binance" {
+                continue;
+            }
+            let is_rec_testnet = rec.handle.provider == "binance_testnet"
+                || rec.handle.label.to_ascii_lowercase().contains("testnet");
+            if is_rec_testnet != testnet {
+                continue;
+            }
+            if let Some(ref sec) = rec.api_secret {
+                if !rec.api_key.trim().is_empty() && !sec.trim().is_empty() {
+                    return Ok(Some((rec.api_key.clone(), sec.clone())));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Internal Rust-only helper: decrypts the latest active Binance Spot or Testnet key+secret pair

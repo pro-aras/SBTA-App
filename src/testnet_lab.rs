@@ -15,7 +15,7 @@ use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, place_testnet_spot_order, CandlePoint,
 };
 use crate::brain::BrainEngine;
-use crate::cmm::{CmmEngine, CmmStepSignal};
+use crate::cmm::CmmStepSignal;
 use crate::fact_math_guard::{
     aggregate_news_for_symbol, compute_risk_capped_spot_size, compute_skill_alpha_bps,
     compute_spot_ev, NewsSignal, SPOT_ROUNDTRIP_FEE_BPS,
@@ -38,10 +38,28 @@ const DEFAULT_COINS: [&str; 8] = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "DOTUSDT", "HBARUSDT",
 ];
 
+fn default_horizon() -> String {
+    "1h".to_string()
+}
+fn default_min_rel_btc_bps() -> i64 {
+    -25
+}
+fn default_min_vol_z_bps() -> i64 {
+    -50
+}
+fn default_max_atr_bps() -> i64 {
+    450
+}
+fn default_htf_req() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComposableStrategy {
     pub symbol: String,
     pub family: String,
+    #[serde(default = "default_horizon")]
+    pub horizon: String,
     pub min_trend_4h_bps: i64,
     pub min_mom_1h_bps: i64,
     pub rsi_low: i64,
@@ -49,6 +67,14 @@ pub struct ComposableStrategy {
     pub stop_loss_bps: i64,
     pub take_profit_bps: i64,
     pub max_bear_news_intensity: u8,
+    #[serde(default = "default_min_rel_btc_bps")]
+    pub min_rel_btc_bps: i64,
+    #[serde(default = "default_min_vol_z_bps")]
+    pub min_vol_z_bps: i64,
+    #[serde(default = "default_max_atr_bps")]
+    pub max_atr_bps: i64,
+    #[serde(default = "default_htf_req")]
+    pub htf_alignment_required: bool,
     pub alloc_bps: i64,
     pub generation: i64,
     pub oos_net_bps: i64,
@@ -65,9 +91,17 @@ pub struct QuantSnapshot {
     pub change_24h_pct: f64,
     pub trend_4h_bps: i64,
     pub mom_1h_bps: i64,
+    #[serde(default)]
+    pub mom_15m_bps: i64,
+    #[serde(default)]
+    pub trend_1d_bps: i64,
     pub rsi_14: f64,
     pub atr_14_bps: i64,
     pub rel_btc_bps: i64,
+    #[serde(default)]
+    pub vol_z_bps: i64,
+    #[serde(default)]
+    pub wick_demand_bps: i64,
     pub est_win_prob: f64,
     pub net_edge_bps: i64,
 }
@@ -250,6 +284,7 @@ impl TestnetLab {
             CREATE TABLE IF NOT EXISTS lab_strategies (
                 symbol TEXT PRIMARY KEY,
                 family TEXT NOT NULL,
+                horizon TEXT NOT NULL DEFAULT '1h',
                 min_trend_4h_bps INTEGER NOT NULL,
                 min_mom_1h_bps INTEGER NOT NULL,
                 rsi_low INTEGER NOT NULL,
@@ -257,6 +292,10 @@ impl TestnetLab {
                 stop_loss_bps INTEGER NOT NULL,
                 take_profit_bps INTEGER NOT NULL,
                 max_bear_news_intensity INTEGER NOT NULL,
+                min_rel_btc_bps INTEGER NOT NULL DEFAULT -25,
+                min_vol_z_bps INTEGER NOT NULL DEFAULT -50,
+                max_atr_bps INTEGER NOT NULL DEFAULT 450,
+                htf_alignment_required INTEGER NOT NULL DEFAULT 1,
                 alloc_bps INTEGER NOT NULL,
                 generation INTEGER NOT NULL,
                 oos_net_bps INTEGER NOT NULL,
@@ -267,6 +306,16 @@ impl TestnetLab {
             );",
         )
         .map_err(|e| format!("failed initializing testnet_lab schema: {e}"))?;
+
+        for alter in [
+            "ALTER TABLE lab_strategies ADD COLUMN horizon TEXT NOT NULL DEFAULT '1h'",
+            "ALTER TABLE lab_strategies ADD COLUMN min_rel_btc_bps INTEGER NOT NULL DEFAULT -25",
+            "ALTER TABLE lab_strategies ADD COLUMN min_vol_z_bps INTEGER NOT NULL DEFAULT -50",
+            "ALTER TABLE lab_strategies ADD COLUMN max_atr_bps INTEGER NOT NULL DEFAULT 450",
+            "ALTER TABLE lab_strategies ADD COLUMN htf_alignment_required INTEGER NOT NULL DEFAULT 1",
+        ] {
+            let _ = c.execute(alter, []);
+        }
 
         let defaults = [
             ("start_equity_usd", format!("{START_EQUITY_USD:.4}")),
@@ -298,13 +347,15 @@ impl TestnetLab {
             let s = default_strategy_for(sym, idx, &now);
             let _ = c.execute(
                 "INSERT OR IGNORE INTO lab_strategies
-                 (symbol, family, min_trend_4h_bps, min_mom_1h_bps, rsi_low, rsi_high,
-                  stop_loss_bps, take_profit_bps, max_bear_news_intensity, alloc_bps,
+                 (symbol, family, horizon, min_trend_4h_bps, min_mom_1h_bps, rsi_low, rsi_high,
+                  stop_loss_bps, take_profit_bps, max_bear_news_intensity, min_rel_btc_bps,
+                  min_vol_z_bps, max_atr_bps, htf_alignment_required, alloc_bps,
                   generation, oos_net_bps, oos_max_dd_bps, oos_win_rate_bps, crc32c_hex, updated_iso)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![
                     s.symbol,
                     s.family,
+                    s.horizon,
                     s.min_trend_4h_bps,
                     s.min_mom_1h_bps,
                     s.rsi_low,
@@ -312,6 +363,10 @@ impl TestnetLab {
                     s.stop_loss_bps,
                     s.take_profit_bps,
                     s.max_bear_news_intensity as i64,
+                    s.min_rel_btc_bps,
+                    s.min_vol_z_bps,
+                    s.max_atr_bps,
+                    if s.htf_alignment_required { 1_i64 } else { 0_i64 },
                     s.alloc_bps,
                     s.generation,
                     s.oos_net_bps,
@@ -360,10 +415,8 @@ impl TestnetLab {
     /// Resolves strictly TESTNET credentials (Vault testnet handle or explicit TESTNET env vars).
     /// NEVER reads live mainnet keys.
     fn resolve_testnet_keys(vault: &VaultManager) -> Option<(String, String)> {
-        if let Ok(Some((k, s, is_testnet))) = vault.get_active_binance_credentials() {
-            if is_testnet && !k.is_empty() && !s.is_empty() {
-                return Some((k, s));
-            }
+        if let Ok(Some((k, s))) = vault.get_binance_credentials_for_mode(true) {
+            return Some((k, s));
         }
         let k = std::env::var("BINANCE_TESTNET_API_KEY").ok()?;
         let s = std::env::var("BINANCE_TESTNET_API_SECRET").ok()?;
@@ -389,8 +442,7 @@ impl TestnetLab {
         let testnet_keys = Self::resolve_testnet_keys(vault);
         let profile = ledger.get_profile().unwrap_or_default();
         let is_autonomous = profile.autonomy_mode != "manual";
-        let mut cmm = CmmEngine::load_default();
-        let cmm_trained = cmm.is_trained();
+        let cmm_trained = brain.cmm_status(ledger).trained;
 
         // 1. Live Shariah GREEN / RED universe (Layer 1 immutable physics: strictly never trades RED/AMBER)
         let audit = ledger.get_shariah_audit().ok();
@@ -516,26 +568,15 @@ impl TestnetLab {
         let news_lookup: HashMap<String, NewsSignal> =
             quants.iter().map(|(q, n)| (q.symbol.clone(), n.clone())).collect();
 
-        // Compute trained CMM signals per symbol when verified Colab weights exist (never random!)
+        // Compute trained CMM signals per symbol using exact 12-dim feature vector matching `training/train_cmm.py`
         let mut cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
         if cmm_trained {
-            for (snap, news_sig) in &quants {
-                let obs = [
-                    (snap.mom_1h_bps as f32 / 100.0).clamp(-8.0, 8.0),
-                    (snap.trend_4h_bps as f32 / 100.0).clamp(-10.0, 10.0),
-                    (snap.rel_btc_bps as f32 / 100.0).clamp(-10.0, 10.0),
-                    (snap.atr_14_bps as f32 / 100.0).clamp(0.0, 10.0),
-                    ((snap.rsi_14 as f32) - 50.0) / 25.0,
-                    (snap.change_24h_pct as f32 / 5.0).clamp(-8.0, 8.0),
-                    (snap.net_edge_bps as f32 / 100.0).clamp(-6.0, 6.0),
-                    (news_sig.intensity as f32 / 5.0) - 1.0,
-                    if news_sig.direction == "bullish" { 1.0 } else if news_sig.direction == "bearish" { -1.0 } else { 0.0 },
-                    0.0,
-                    0.0,
-                    0.0,
-                ];
-                if let Some(sig) = cmm.step_symbol(&snap.symbol, &obs) {
-                    cmm_lookup.insert(snap.symbol.clone(), sig);
+            for (snap, _news_sig) in &quants {
+                if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
+                    let obs_seq = build_cmm_obs_seq(c1h, &btc_candles_1h);
+                    if let Some(sig) = brain.step_cmm_symbol_bars(ledger, &snap.symbol, &obs_seq) {
+                        cmm_lookup.insert(snap.symbol.clone(), sig);
+                    }
                 }
             }
         }
@@ -655,15 +696,23 @@ impl TestnetLab {
             if news_sig.shariah_alert || news_sig.action_bias == "block_coin_shariah" {
                 continue;
             }
+            let cmm_sig = cmm_lookup.get(&snap.symbol);
+            if cmm_sig.map(|cs| cs.trained && cs.risk_off_score >= 0.68).unwrap_or(false) {
+                continue;
+            }
             let active_strat = strat_map
                 .get(&snap.symbol)
                 .cloned()
                 .unwrap_or_else(|| gen1.clone());
 
-            // In Manual Override mode (or when AI is offline), gate through strategy rules.
+            let cmm_bull_confirm = cmm_sig
+                .map(|cs| cs.trained && cs.bull_edge_prob >= 0.62 && cs.risk_off_score < 0.32 && snap.net_edge_bps >= 15)
+                .unwrap_or(false);
+
+            // In Manual Override mode (or when AI is offline), gate through multi-factor rules or strong CMM conviction.
             // In Autonomous mode with live 4B AI, let Aras AI inspect top Halal opportunities directly!
             if !is_autonomous || !harness_st.connected {
-                if !strategy_signal_fires(snap, &active_strat, Some(news_sig)) {
+                if !strategy_signal_fires(snap, &active_strat, Some(news_sig)) && !cmm_bull_confirm {
                     continue;
                 }
             } else {
@@ -703,8 +752,9 @@ impl TestnetLab {
                     let prompt = format!(
                         "[LIVE_CONTEXT: mode={}, symbol={}, price={:.4}, shariah=COMPLIANT, \
                          portfolio_equity=${:.2}, free_cash=${:.2} ({:.1}%), open_positions={}, \
-                         quant_net_edge_bps={}, trend_4h_bps={}, mom_1h_bps={}, rsi_14={:.1}, \
-                         atr_14_bps={}, rel_btc_bps={}, spot_fee_bps=20, news_type={}, \
+                         horizon={}, quant_net_edge_bps={}, trend_1d_bps={}, trend_4h_bps={}, \
+                         mom_1h_bps={}, mom_15m_bps={}, rsi_14={:.1}, atr_14_bps={}, rel_btc_bps={}, \
+                         vol_z_bps={}, wick_demand_bps={}, spot_fee_bps=20, news_type={}, \
                          news_direction={}, news_intensity={}/10, max_coin_cap_bps={}{}]\n\
                          VALET Memory (High-Salience Wins & Hazards): {}\n\
                          Decide BUY_SPOT or WAIT_CASH, dynamic target_reserve_bps (how much cash to keep in account), \
@@ -716,12 +766,17 @@ impl TestnetLab {
                         evo_cash_now,
                         cash_pct_now,
                         evo_open_cnt,
+                        active_strat.horizon,
                         snap.net_edge_bps,
+                        snap.trend_1d_bps,
                         snap.trend_4h_bps,
                         snap.mom_1h_bps,
+                        snap.mom_15m_bps,
                         snap.rsi_14,
                         snap.atr_14_bps,
                         snap.rel_btc_bps,
+                        snap.vol_z_bps,
+                        snap.wick_demand_bps,
                         news_sig.news_type,
                         news_sig.direction,
                         news_sig.intensity,
@@ -1361,6 +1416,7 @@ impl TestnetLab {
             "atr_mean_reversion",
             "vol_squeeze_long",
         ];
+        let horizons = ["15m", "1h", "4h", "1d"];
 
         for inc in incumbents {
             let Some(bars) = candles_by_sym.get(&inc.symbol) else {
@@ -1375,21 +1431,34 @@ impl TestnetLab {
             best.oos_max_dd_bps = base_eval.1;
             best.oos_win_rate_bps = base_eval.2;
 
-            // Deterministic mutation grid over composable rule thresholds & risk geometry
+            // Deterministic multi-factor walk-forward grid across horizons, momentum, RS, volume z-score & risk geometry
             let mut candidates: Vec<ComposableStrategy> = Vec::new();
-            for &fam in &families {
-                for &sl in &[150i64, 210, 280] {
-                    for &tp_mult in &[2i64, 3] {
-                        for &mom in &[15i64, 35, 60] {
-                            let mut cand = inc.clone();
-                            cand.family = fam.to_string();
-                            cand.stop_loss_bps = sl;
-                            cand.take_profit_bps = sl * tp_mult;
-                            cand.min_mom_1h_bps = mom;
-                            cand.min_trend_4h_bps = if fam == "atr_mean_reversion" { -40 } else { mom / 2 };
-                            cand.rsi_low = if fam == "atr_mean_reversion" { 26 } else { 42 };
-                            cand.rsi_high = if fam == "atr_mean_reversion" { 55 } else { 72 };
-                            candidates.push(cand);
+            for &hor in &horizons {
+                for &fam in &families {
+                    for &sl in &[140i64, 200, 260] {
+                        for &tp_mult in &[2i64, 3] {
+                            for &mom in &[10i64, 25, 50] {
+                                for &(rel_btc, vol_z, htf_req) in &[
+                                    (-30i64, -50i64, true),
+                                    (0i64, 15i64, true),
+                                    (-10i64, -20i64, false),
+                                ] {
+                                    let mut cand = inc.clone();
+                                    cand.horizon = hor.to_string();
+                                    cand.family = fam.to_string();
+                                    cand.stop_loss_bps = sl;
+                                    cand.take_profit_bps = sl * tp_mult;
+                                    cand.min_mom_1h_bps = mom;
+                                    cand.min_trend_4h_bps = if fam == "atr_mean_reversion" { -40 } else { mom / 2 };
+                                    cand.min_rel_btc_bps = rel_btc;
+                                    cand.min_vol_z_bps = vol_z;
+                                    cand.max_atr_bps = 480;
+                                    cand.htf_alignment_required = htf_req;
+                                    cand.rsi_low = if fam == "atr_mean_reversion" { 26 } else { 40 };
+                                    cand.rsi_high = if fam == "atr_mean_reversion" { 55 } else { 72 };
+                                    candidates.push(cand);
+                                }
+                            }
                         }
                     }
                 }
@@ -1413,18 +1482,24 @@ impl TestnetLab {
             if improved {
                 promoted += 1;
                 let _ = c.execute(
-                    "UPDATE lab_strategies SET family=?1, min_trend_4h_bps=?2, min_mom_1h_bps=?3,
-                     rsi_low=?4, rsi_high=?5, stop_loss_bps=?6, take_profit_bps=?7,
-                     generation=?8, oos_net_bps=?9, oos_max_dd_bps=?10, oos_win_rate_bps=?11,
-                     crc32c_hex=?12, updated_iso=?13 WHERE symbol=?14",
+                    "UPDATE lab_strategies SET family=?1, horizon=?2, min_trend_4h_bps=?3, min_mom_1h_bps=?4,
+                     rsi_low=?5, rsi_high=?6, stop_loss_bps=?7, take_profit_bps=?8,
+                     min_rel_btc_bps=?9, min_vol_z_bps=?10, max_atr_bps=?11, htf_alignment_required=?12,
+                     generation=?13, oos_net_bps=?14, oos_max_dd_bps=?15, oos_win_rate_bps=?16,
+                     crc32c_hex=?17, updated_iso=?18 WHERE symbol=?19",
                     params![
                         best.family,
+                        best.horizon,
                         best.min_trend_4h_bps,
                         best.min_mom_1h_bps,
                         best.rsi_low,
                         best.rsi_high,
                         best.stop_loss_bps,
                         best.take_profit_bps,
+                        best.min_rel_btc_bps,
+                        best.min_vol_z_bps,
+                        best.max_atr_bps,
+                        if best.htf_alignment_required { 1_i64 } else { 0_i64 },
                         best.generation,
                         best.oos_net_bps,
                         best.oos_max_dd_bps,
@@ -1493,8 +1568,9 @@ impl TestnetLab {
         let c = self.conn()?;
         let mut stmt = c
             .prepare(
-                "SELECT symbol, family, min_trend_4h_bps, min_mom_1h_bps, rsi_low, rsi_high,
-                 stop_loss_bps, take_profit_bps, max_bear_news_intensity, alloc_bps,
+                "SELECT symbol, family, horizon, min_trend_4h_bps, min_mom_1h_bps, rsi_low, rsi_high,
+                 stop_loss_bps, take_profit_bps, max_bear_news_intensity, min_rel_btc_bps,
+                 min_vol_z_bps, max_atr_bps, htf_alignment_required, alloc_bps,
                  generation, oos_net_bps, oos_max_dd_bps, oos_win_rate_bps, crc32c_hex, updated_iso
                  FROM lab_strategies ORDER BY symbol ASC",
             )
@@ -1504,20 +1580,25 @@ impl TestnetLab {
                 Ok(ComposableStrategy {
                     symbol: r.get(0)?,
                     family: r.get(1)?,
-                    min_trend_4h_bps: r.get(2)?,
-                    min_mom_1h_bps: r.get(3)?,
-                    rsi_low: r.get(4)?,
-                    rsi_high: r.get(5)?,
-                    stop_loss_bps: r.get(6)?,
-                    take_profit_bps: r.get(7)?,
-                    max_bear_news_intensity: r.get::<_, i64>(8)?.clamp(0, 10) as u8,
-                    alloc_bps: r.get(9)?,
-                    generation: r.get(10)?,
-                    oos_net_bps: r.get(11)?,
-                    oos_max_dd_bps: r.get(12)?,
-                    oos_win_rate_bps: r.get(13)?,
-                    crc32c_hex: r.get(14)?,
-                    updated_iso: r.get(15)?,
+                    horizon: r.get(2)?,
+                    min_trend_4h_bps: r.get(3)?,
+                    min_mom_1h_bps: r.get(4)?,
+                    rsi_low: r.get(5)?,
+                    rsi_high: r.get(6)?,
+                    stop_loss_bps: r.get(7)?,
+                    take_profit_bps: r.get(8)?,
+                    max_bear_news_intensity: r.get::<_, i64>(9)?.clamp(0, 10) as u8,
+                    min_rel_btc_bps: r.get(10)?,
+                    min_vol_z_bps: r.get(11)?,
+                    max_atr_bps: r.get(12)?,
+                    htf_alignment_required: r.get::<_, i64>(13)? != 0,
+                    alloc_bps: r.get(14)?,
+                    generation: r.get(15)?,
+                    oos_net_bps: r.get(16)?,
+                    oos_max_dd_bps: r.get(17)?,
+                    oos_win_rate_bps: r.get(18)?,
+                    crc32c_hex: r.get(19)?,
+                    updated_iso: r.get(20)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1858,6 +1939,7 @@ fn default_strategy_for(symbol: &str, idx: usize, now_iso: &str) -> ComposableSt
     let mut s = ComposableStrategy {
         symbol: symbol.to_string(),
         family: fams[idx % fams.len()].to_string(),
+        horizon: "1h".to_string(),
         min_trend_4h_bps: 15,
         min_mom_1h_bps: 20,
         rsi_low: 36,
@@ -1865,6 +1947,10 @@ fn default_strategy_for(symbol: &str, idx: usize, now_iso: &str) -> ComposableSt
         stop_loss_bps: 180,
         take_profit_bps: 420,
         max_bear_news_intensity: 7,
+        min_rel_btc_bps: -25,
+        min_vol_z_bps: -50,
+        max_atr_bps: 450,
+        htf_alignment_required: true,
         alloc_bps: 1200,
         generation: 1,
         oos_net_bps: 0,
@@ -1879,17 +1965,19 @@ fn default_strategy_for(symbol: &str, idx: usize, now_iso: &str) -> ComposableSt
 
 fn strategy_crc(s: &ComposableStrategy) -> String {
     let canon = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.symbol,
         s.family,
+        s.horizon,
         s.min_trend_4h_bps,
         s.min_mom_1h_bps,
+        s.min_rel_btc_bps,
+        s.min_vol_z_bps,
         s.rsi_low,
         s.rsi_high,
         s.stop_loss_bps,
         s.take_profit_bps,
-        s.generation,
-        s.oos_net_bps
+        s.generation.saturating_add(s.oos_net_bps)
     );
     format!("{:08x}", crc32c::crc32c(canon.as_bytes()))
 }
@@ -1946,6 +2034,122 @@ fn compute_atr_bps(bars: &[CandlePoint]) -> i64 {
     (sum_bps / slice.len() as f64).round() as i64
 }
 
+fn compute_vol_z_bps(bars: &[CandlePoint]) -> i64 {
+    if bars.len() < 12 {
+        return 0;
+    }
+    let slice = &bars[bars.len().saturating_sub(25)..];
+    let n = slice.len() as f64;
+    let mean = slice.iter().map(|b| b.volume).sum::<f64>() / n;
+    let var = slice
+        .iter()
+        .map(|b| (b.volume - mean) * (b.volume - mean))
+        .sum::<f64>()
+        / n;
+    let std = var.sqrt() + 1e-6;
+    let cur = slice.last().map(|b| b.volume).unwrap_or(mean);
+    let z = ((cur - mean) / std).clamp(-5.0, 5.0);
+    (z * 100.0).round() as i64
+}
+
+fn compute_wick_demand_bps(bars: &[CandlePoint]) -> i64 {
+    let Some(last) = bars.last() else {
+        return 0;
+    };
+    if last.close <= 0.0 {
+        return 0;
+    }
+    let body_low = last.open.min(last.close);
+    let wick = (body_low - last.low).max(0.0);
+    ((wick / last.close) * 10_000.0).round() as i64
+}
+
+/// Builds exact 12-dim normalized observation vectors matching `training/train_cmm.py`.
+fn build_cmm_obs_seq(bars: &[CandlePoint], btc_bars: &[CandlePoint]) -> Vec<[f32; 12]> {
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let start_idx = bars.len().saturating_sub(96);
+    let btc_offset = btc_bars.len().saturating_sub(bars.len());
+    let mut seq = Vec::with_capacity(bars.len() - start_idx);
+    for i in start_idx..bars.len() {
+        let c = bars[i].close.max(1e-9);
+        let c1 = bars[i.saturating_sub(1)].close.max(1e-9);
+        let c4 = bars[i.saturating_sub(4)].close.max(1e-9);
+        let c16 = bars[i.saturating_sub(16)].close.max(1e-9);
+        let c48 = bars[i.saturating_sub(48)].close.max(1e-9);
+
+        let r1 = (c / c1).ln() * 100.0;
+        let r4 = (c / c4).ln() * 100.0;
+        let r16 = (c / c16).ln() * 100.0;
+        let r48 = (c / c48).ln() * 100.0;
+
+        let btc_i = i + btc_offset;
+        let btc_r4 = if btc_i < btc_bars.len() {
+            let bc = btc_bars[btc_i].close.max(1e-9);
+            let bc4 = btc_bars[btc_i.saturating_sub(4)].close.max(1e-9);
+            (bc / bc4).ln() * 100.0
+        } else {
+            r4
+        };
+        let rel_btc = r4 - btc_r4;
+
+        let w_atr = &bars[i.saturating_sub(14)..=i];
+        let atr = (w_atr
+            .iter()
+            .map(|b| (b.high - b.low).max(0.0) / b.close.max(1e-9))
+            .sum::<f64>()
+            / w_atr.len() as f64)
+            * 100.0;
+
+        let w_vol = &bars[i.saturating_sub(24)..=i];
+        let v_mean = w_vol.iter().map(|b| b.volume).sum::<f64>() / w_vol.len() as f64;
+        let v_var = w_vol
+            .iter()
+            .map(|b| (b.volume - v_mean) * (b.volume - v_mean))
+            .sum::<f64>()
+            / w_vol.len() as f64;
+        let vol_z = (bars[i].volume - v_mean) / (v_var.sqrt() + 1e-6);
+
+        let rsi = compute_rsi_14(&bars[..=i]);
+        let rsi_norm = (rsi - 50.0) / 25.0;
+
+        let hi24 = w_vol
+            .iter()
+            .map(|b| b.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lo24 = w_vol.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+        let pos24 = if (hi24 - lo24).abs() < 1e-9 {
+            0.0
+        } else {
+            2.0 * (c - lo24) / (hi24 - lo24) - 1.0
+        };
+
+        let w_dd = &bars[i.saturating_sub(48)..=i];
+        let max48 = w_dd.iter().map(|b| b.close).fold(c, f64::max).max(1e-9);
+        let dd48 = (c / max48 - 1.0) * 100.0;
+        let bar_body = ((bars[i].close - bars[i].open) / c) * 100.0;
+        let hour = ((bars[i].ts_ms / 3_600_000).rem_euclid(24)) as f64;
+        let sin_h = (2.0 * std::f64::consts::PI * hour / 24.0).sin();
+
+        seq.push([
+            r1.clamp(-8.0, 8.0) as f32,
+            r4.clamp(-10.0, 10.0) as f32,
+            r16.clamp(-15.0, 15.0) as f32,
+            r48.clamp(-20.0, 20.0) as f32,
+            rel_btc.clamp(-10.0, 10.0) as f32,
+            atr.clamp(0.0, 10.0) as f32,
+            vol_z.clamp(-5.0, 5.0) as f32,
+            rsi_norm as f32,
+            pos24 as f32,
+            (dd48.clamp(-20.0, 0.0) / 5.0) as f32,
+            bar_body.clamp(-8.0, 8.0) as f32,
+            sin_h as f32,
+        ]);
+    }
+    seq
+}
+
 fn compute_quant_snapshot(
     symbol: &str,
     price: f64,
@@ -1955,9 +2159,13 @@ fn compute_quant_snapshot(
 ) -> QuantSnapshot {
     let trend_4h_bps = compute_return_bps(bars_1h, 16);
     let mom_1h_bps = compute_return_bps(bars_1h, 4);
+    let mom_15m_bps = compute_return_bps(bars_1h, 1);
+    let trend_1d_bps = compute_return_bps(bars_1h, 24);
     let rsi_14 = compute_rsi_14(bars_1h);
     let atr_14_bps = compute_atr_bps(bars_1h);
     let rel_btc_bps = mom_1h_bps - btc_mom_1h_bps;
+    let vol_z_bps = compute_vol_z_bps(bars_1h);
+    let wick_demand_bps = compute_wick_demand_bps(bars_1h);
 
     // Calibrated win-probability estimate from multi-scale alignment (bounded [0.32, 0.68])
     let mut p = 0.46f64;
@@ -1965,6 +2173,9 @@ fn compute_quant_snapshot(
         p += 0.06;
     } else if trend_4h_bps < -80 {
         p -= 0.06;
+    }
+    if trend_1d_bps > 40 {
+        p += 0.03;
     }
     if mom_1h_bps > 20 && rsi_14 < 68.0 {
         p += 0.05;
@@ -1975,6 +2186,9 @@ fn compute_quant_snapshot(
     if rel_btc_bps > 25 {
         p += 0.03;
     }
+    if vol_z_bps > 25 && wick_demand_bps > 15 {
+        p += 0.02;
+    }
     let est_win_prob = p.clamp(0.32, 0.68);
     let ev = compute_spot_ev(est_win_prob, 360, 180);
 
@@ -1984,9 +2198,13 @@ fn compute_quant_snapshot(
         change_24h_pct: chg24,
         trend_4h_bps,
         mom_1h_bps,
+        mom_15m_bps,
+        trend_1d_bps,
         rsi_14: round2(rsi_14),
         atr_14_bps,
         rel_btc_bps,
+        vol_z_bps,
+        wick_demand_bps,
         est_win_prob: round2(est_win_prob),
         net_edge_bps: ev.net_ev_bps.round() as i64,
     }
@@ -2008,23 +2226,41 @@ fn strategy_signal_fires(
     if snap.net_edge_bps < 20 {
         return false;
     }
+    if snap.atr_14_bps > strat.max_atr_bps {
+        return false;
+    }
+    if snap.rel_btc_bps < strat.min_rel_btc_bps || snap.vol_z_bps < strat.min_vol_z_bps {
+        return false;
+    }
+    if strat.htf_alignment_required && snap.trend_1d_bps < -120 {
+        return false;
+    }
     let rsi_ok = snap.rsi_14 >= strat.rsi_low as f64 && snap.rsi_14 <= strat.rsi_high as f64;
     if !rsi_ok {
         return false;
     }
     if strat.family == "atr_mean_reversion" || strat.family == "vwap_spot_pullback" {
         snap.trend_4h_bps >= strat.min_trend_4h_bps && snap.rsi_14 <= 52.0
+    } else if strat.horizon == "15m" {
+        snap.trend_4h_bps >= strat.min_trend_4h_bps
+            && (snap.mom_1h_bps >= strat.min_mom_1h_bps || snap.mom_15m_bps >= strat.min_mom_1h_bps)
     } else {
         snap.trend_4h_bps >= strat.min_trend_4h_bps && snap.mom_1h_bps >= strat.min_mom_1h_bps
     }
 }
 
-/// Strictly out-of-sample walk-forward evaluation on the holdout half (`bars[45%..]`) net of 20 bps fees.
+/// Strictly out-of-sample walk-forward evaluation on the holdout half (`bars[45%..]`) net of 25 bps fee+slippage.
 pub fn backtest_composable_oos(
     strat: &ComposableStrategy,
     bars: &[CandlePoint],
 ) -> (i64, i64, i64, i64) {
-    if bars.len() < 48 {
+    let hold_bars = match strat.horizon.as_str() {
+        "15m" => 3usize,
+        "4h" => 12usize,
+        "1d" => 24usize,
+        _ => 6usize,
+    };
+    if bars.len() < (hold_bars + 28).max(48) {
         return (0, 0, 0, 0);
     }
     let start = (bars.len() * 45) / 100;
@@ -2033,15 +2269,16 @@ pub fn backtest_composable_oos(
     let mut max_dd = 0i64;
     let mut trades = 0i64;
     let mut wins = 0i64;
+    let fee_and_slip_bps = SPOT_ROUNDTRIP_FEE_BPS + 5;
 
     let mut i = start.max(20);
-    while i + 6 < bars.len() {
+    while i + hold_bars < bars.len() {
         let slice = &bars[..=i];
         let snap = compute_quant_snapshot(&strat.symbol, bars[i].close, 0.0, slice, 0);
         if strategy_signal_fires(&snap, strat, None) {
             let entry = bars[i].close;
-            let mut exit_bps = (((bars[i + 6].close - entry) / entry) * 10_000.0).round() as i64;
-            for step in 1..=6 {
+            let mut exit_bps = (((bars[i + hold_bars].close - entry) / entry) * 10_000.0).round() as i64;
+            for step in 1..=hold_bars {
                 let hi_bps = (((bars[i + step].high - entry) / entry) * 10_000.0).round() as i64;
                 let lo_bps = (((bars[i + step].low - entry) / entry) * 10_000.0).round() as i64;
                 if lo_bps <= -strat.stop_loss_bps {
@@ -2053,7 +2290,7 @@ pub fn backtest_composable_oos(
                     break;
                 }
             }
-            let net = ((exit_bps - SPOT_ROUNDTRIP_FEE_BPS) * strat.alloc_bps) / 10_000;
+            let net = ((exit_bps - fee_and_slip_bps) * strat.alloc_bps) / 10_000;
             eq_bps += net;
             if eq_bps > peak {
                 peak = eq_bps;
@@ -2063,7 +2300,7 @@ pub fn backtest_composable_oos(
             if net > 0 {
                 wins += 1;
             }
-            i += 6;
+            i += hold_bars;
         } else {
             i += 1;
         }

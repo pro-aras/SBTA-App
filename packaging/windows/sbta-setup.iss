@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.1.0"
+  #define MyAppVersion "3.2.0"
 #endif
 
 [Setup]
@@ -19,8 +19,8 @@ DefaultGroupName=SBTA
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputBaseFilename=SBTA-{#MyAppVersion}-Windows-x64-Setup
-Compression=lzma2/ultra64
-SolidCompression=yes
+Compression=lzma2/normal
+SolidCompression=no
 WizardStyle=modern
 SetupIconFile=..\..\assets\sbta-logo.ico
 UninstallDisplayIcon={app}\sbta-live.exe
@@ -35,10 +35,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\..\target\release\sbta-live.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\API_CONTRACT.md"; DestDir: "{app}"; Flags: ignoreversion
-; Optional bundled inference engine when present in release staging
-Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\SBTA"; Filename: "{app}\sbta-live.exe"

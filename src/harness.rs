@@ -11,6 +11,7 @@
 //! - Exact microsecond prefill/decode tok/s, TTFT, and live RSS MB telemetry
 //! - Strict memory isolation (`#![forbid(unsafe_code)]`, zero `.unwrap()`, zero Vault keys exposed)
 
+use crate::system_guard::configure_no_window;
 use crate::vault::VaultManager;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -18,16 +19,20 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const MODEL_CANDIDATES: &[&str] = &[
+    "aras-ai-4b-q4_k_m.gguf",
     "Qwen3-4B-Q4_K_M.gguf",
     "Aras-AI-4B-Q4_K_M.gguf",
     "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
 ];
+pub const DEFAULT_MODEL_FILENAME: &str = "aras-ai-4b-q4_k_m.gguf";
+pub const DEFAULT_MODEL_DOWNLOAD_URL: &str =
+    "https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf";
 const LORA_CANDIDATES: &[&str] = &["aras-ai-lora.gguf"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +107,21 @@ pub struct HarnessStatus {
     pub last_prefill_tok_s: f64,
     pub last_decode_tok_s: f64,
     pub last_ttft_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSetupStatus {
+    pub model_present: bool,
+    pub infer_binary_present: bool,
+    pub model_path: String,
+    pub target_dir: String,
+    pub download_url: String,
+    pub downloading: bool,
+    pub progress_pct: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub last_error: String,
+    pub ready_for_local_ai: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,12 +245,22 @@ struct LastTimings {
     ttft_ms: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct ModelDownloadProgress {
+    downloading: bool,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    last_error: String,
+}
+
 pub struct QwenHarness {
     worker: Mutex<Option<WorkerHandle>>,
     spawn_gate: AsyncMutex<()>,
     infer_slot: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
     timings: Mutex<LastTimings>,
+    model_dl: Arc<Mutex<ModelDownloadProgress>>,
+    download_cancel: Arc<AtomicBool>,
     http: reqwest::Client,
 }
 
@@ -298,6 +328,8 @@ impl QwenHarness {
             infer_slot: Arc::new(Semaphore::new(1)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
             timings: Mutex::new(LastTimings::default()),
+            model_dl: Arc::new(Mutex::new(ModelDownloadProgress::default())),
+            download_cancel: Arc::new(AtomicBool::new(false)),
             http,
         }
     }
@@ -336,17 +368,34 @@ impl QwenHarness {
                 return Some(p);
             }
         }
+        let bin_name = if cfg!(target_os = "windows") {
+            "sbta-infer.exe"
+        } else {
+            "sbta-infer"
+        };
+        let fallback_name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let bin_name = if cfg!(target_os = "windows") {
-                    "sbta-infer.exe"
-                } else {
-                    "sbta-infer"
-                };
-                let sibling = dir.join(bin_name);
-                if sibling.is_file() {
-                    return Some(sibling);
+                for name in [bin_name, fallback_name] {
+                    let sibling = dir.join(name);
+                    if sibling.is_file() {
+                        return Some(sibling);
+                    }
                 }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(localappdata.trim())
+                .join("Programs")
+                .join("SBTA")
+                .join(bin_name);
+            if p.is_file() {
+                return Some(p);
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -362,12 +411,288 @@ impl QwenHarness {
         None
     }
 
-    fn model_search_dirs() -> Vec<PathBuf> {
-        let mut search_dirs: Vec<PathBuf> = Vec::new();
+    pub fn primary_models_dir() -> PathBuf {
         if let Ok(explicit_dir) = std::env::var("SBTA_MODELS_DIR") {
             let trimmed = explicit_dir.trim();
             if !trimmed.is_empty() {
-                search_dirs.push(PathBuf::from(trimmed));
+                return PathBuf::from(trimmed);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(localappdata) = std::env::var("LOCALAPPDATA") {
+                let trimmed = localappdata.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join("sbta").join("models");
+                }
+            }
+            if let Ok(appdata) = std::env::var("APPDATA") {
+                let trimmed = appdata.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed).join("sbta").join("models");
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(home) = std::env::var("HOME") {
+                let trimmed = home.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("sbta")
+                        .join("models");
+                }
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("sbta").join("models");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("sbta")
+                    .join("models");
+            }
+        }
+        PathBuf::from(".sbta-models")
+    }
+
+    pub fn model_setup_status(&self) -> ModelSetupStatus {
+        let model_path_opt = Self::resolve_model_path();
+        let infer_binary_present = Self::resolve_infer_binary().is_some();
+        let model_present = model_path_opt.is_some();
+        let target_dir = Self::primary_models_dir();
+        let part_path = target_dir.join(format!("{DEFAULT_MODEL_FILENAME}.part"));
+        let part_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let dl = self
+            .model_dl
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let downloaded_bytes = if dl.downloading {
+            dl.downloaded_bytes
+        } else if model_present {
+            model_path_opt
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        } else {
+            part_bytes
+        };
+        let total_bytes = if model_present {
+            downloaded_bytes
+        } else {
+            dl.total_bytes
+        };
+        let progress_pct = if model_present {
+            100.0
+        } else if total_bytes > 0 {
+            ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9)
+        } else {
+            0.0
+        };
+        let download_url = std::env::var("SBTA_MODEL_DOWNLOAD_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL_DOWNLOAD_URL.to_string());
+        ModelSetupStatus {
+            model_present,
+            infer_binary_present,
+            model_path: model_path_opt
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            target_dir: target_dir.display().to_string(),
+            download_url,
+            downloading: dl.downloading,
+            progress_pct: round1(progress_pct),
+            downloaded_bytes,
+            total_bytes,
+            last_error: dl.last_error,
+            ready_for_local_ai: model_present && infer_binary_present,
+        }
+    }
+
+    pub fn cancel_model_download(&self) -> ModelSetupStatus {
+        self.download_cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut g) = self.model_dl.lock() {
+            g.downloading = false;
+            g.last_error = "Download paused (resumable anytime)".to_string();
+        }
+        self.model_setup_status()
+    }
+
+    pub fn start_model_download(&self, url_override: Option<String>) -> ModelSetupStatus {
+        if Self::resolve_model_path().is_some() {
+            return self.model_setup_status();
+        }
+        let target_dir = Self::primary_models_dir();
+        let url = url_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .or_else(|| {
+                std::env::var("SBTA_MODEL_DOWNLOAD_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_MODEL_DOWNLOAD_URL.to_string());
+
+        {
+            let Ok(mut g) = self.model_dl.lock() else {
+                return self.model_setup_status();
+            };
+            if g.downloading {
+                return self.model_setup_status();
+            }
+            self.download_cancel.store(false, Ordering::SeqCst);
+            g.downloading = true;
+            g.last_error.clear();
+        }
+
+        let dl_state = Arc::clone(&self.model_dl);
+        let cancel_flag = Arc::clone(&self.download_cancel);
+        tokio::spawn(async move {
+            let final_path = target_dir.join(DEFAULT_MODEL_FILENAME);
+            let part_path = target_dir.join(format!("{DEFAULT_MODEL_FILENAME}.part"));
+            let res: Result<(), String> = async {
+                fs::create_dir_all(&target_dir).map_err(|e| {
+                    format!(
+                        "Could not create AI models folder ({}): {e}",
+                        target_dir.display()
+                    )
+                })?;
+                let mut existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                let client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(20))
+                    .user_agent("SBTA-Model-Setup/3.2")
+                    .build()
+                    .map_err(|e| format!("HTTP client error: {e}"))?;
+
+                let mut req = client.get(&url);
+                if existing > 0 {
+                    req = req.header("Range", format!("bytes={existing}-"));
+                }
+                let mut resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("Download connection error: {e}"))?;
+                let status = resp.status();
+                if existing > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    let _ = fs::remove_file(&part_path);
+                    existing = 0;
+                    resp = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|e| format!("Download retry error: {e}"))?;
+                }
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "Model server returned HTTP {}",
+                        resp.status().as_u16()
+                    ));
+                }
+                let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                let append_mode = existing > 0 && is_partial;
+                let content_len = resp.content_length().unwrap_or(0);
+                let total_expected = if append_mode {
+                    existing.saturating_add(content_len)
+                } else {
+                    existing = 0;
+                    content_len
+                };
+                if let Ok(mut g) = dl_state.lock() {
+                    g.downloaded_bytes = existing;
+                    g.total_bytes = total_expected;
+                }
+
+                let mut file = if append_mode {
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("Failed opening partial file: {e}"))?
+                } else {
+                    OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("Failed creating model file: {e}"))?
+                };
+
+                let mut written = existing;
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("Stream interrupted cleanly (resumable): {e}"))?
+                {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        return Err("Download paused (resumable anytime)".to_string());
+                    }
+                    file.write_all(&chunk)
+                        .map_err(|e| format!("Disk write failed: {e}"))?;
+                    written = written.saturating_add(chunk.len() as u64);
+                    if let Ok(mut g) = dl_state.lock() {
+                        g.downloaded_bytes = written;
+                        if g.total_bytes < written {
+                            g.total_bytes = total_expected;
+                        }
+                    }
+                }
+                file.flush().map_err(|e| format!("Disk flush failed: {e}"))?;
+                drop(file);
+
+                if total_expected > 0 && written < total_expected {
+                    return Err(format!(
+                        "Download ended early ({written} of {total_expected} bytes)"
+                    ));
+                }
+                if final_path.exists() {
+                    let _ = fs::remove_file(&final_path);
+                }
+                fs::rename(&part_path, &final_path)
+                    .map_err(|e| format!("Failed finalizing AI model file: {e}"))?;
+                Ok(())
+            }
+            .await;
+
+            if let Ok(mut g) = dl_state.lock() {
+                g.downloading = false;
+                match res {
+                    Ok(()) => {
+                        g.last_error.clear();
+                    }
+                    Err(err) => {
+                        g.last_error = err;
+                    }
+                }
+            }
+        });
+
+        self.model_setup_status()
+    }
+
+    fn model_search_dirs() -> Vec<PathBuf> {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        search_dirs.push(Self::primary_models_dir());
+        if let Ok(explicit_dir) = std::env::var("SBTA_MODELS_DIR") {
+            let trimmed = explicit_dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if !search_dirs.contains(&p) {
+                    search_dirs.push(p);
+                }
             }
         }
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
@@ -380,6 +705,14 @@ impl QwenHarness {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
                 search_dirs.push(PathBuf::from(trimmed).join(".local/share/sbta/models"));
+                search_dirs.push(PathBuf::from(trimmed).join("Library/Application Support/sbta/models"));
+                search_dirs.push(PathBuf::from(trimmed).join("Downloads"));
+            }
+        }
+        if let Ok(userprofile) = std::env::var("USERPROFILE") {
+            let trimmed = userprofile.trim();
+            if !trimmed.is_empty() {
+                search_dirs.push(PathBuf::from(trimmed).join("Downloads"));
             }
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -399,6 +732,7 @@ impl QwenHarness {
                 search_dirs.push(dir.join("models"));
                 if let Some(parent) = dir.parent() {
                     search_dirs.push(parent.join("share/sbta/models"));
+                    search_dirs.push(parent.join("Resources/models"));
                 }
             }
         }
@@ -537,7 +871,8 @@ impl QwenHarness {
     /// shared loopback worker under a cross-process lockfile.
     pub async fn ensure_ready(&self) -> Result<(u16, u32, PathBuf, bool, usize), String> {
         let model_path = Self::resolve_model_path().ok_or_else(|| {
-            "No local Aras AI GGUF model found in ~/.local/share/sbta/models".to_string()
+            "No local Aras AI model found. Download the Aras AI Brain Pack in Setup or Account."
+                .to_string()
         })?;
         let lora_path = Self::resolve_lora_path();
         let (primary_ep_path, readonly_shared_path, is_shared_default) =
@@ -696,9 +1031,9 @@ impl QwenHarness {
                 "--threads-batch",
                 &threads_batch.to_string(),
                 "--batch-size",
-                "256",
+                "512",
                 "--ubatch-size",
-                "128",
+                "256",
                 "--cache-type-k",
                 "q4_0",
                 "--cache-type-v",
@@ -721,6 +1056,8 @@ impl QwenHarness {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+
+        configure_no_window(&mut cmd);
 
         if let Some(ref lp) = lora_path {
             cmd.arg("--lora").arg(lp);
@@ -1626,23 +1963,30 @@ fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
 }
 
 fn canonical_home_vault_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("sbta").join("vault");
-        }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        VaultManager::resolve_default_dir()
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".local")
-                .join("share")
-                .join("sbta")
-                .join("vault");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("sbta").join("vault");
+            }
         }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("sbta")
+                    .join("vault");
+            }
+        }
+        VaultManager::resolve_default_dir()
     }
-    VaultManager::resolve_default_dir()
 }
 
 fn canonical_string(p: &Path) -> String {
@@ -1759,20 +2103,49 @@ fn pid_exists(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
-    let Ok(stat) = fs::read_to_string(stat_path) else {
-        return false;
-    };
-    // Exclude zombie processes (`) Z `)
-    if let Some(rparen) = stat.rfind(')') {
-        let after = stat[rparen + 1..].trim_start();
-        if after.starts_with('Z') {
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = Path::new("/proc").join(pid.to_string()).join("stat");
+        let Ok(stat) = fs::read_to_string(stat_path) else {
             return false;
+        };
+        if let Some(rparen) = stat.rfind(')') {
+            let after = stat[rparen + 1..].trim_start();
+            if after.starts_with('Z') {
+                return false;
+            }
         }
+        true
     }
-    true
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut cmd);
+        cmd.output()
+            .ok()
+            .map(|o| {
+                let out = String::from_utf8_lossy(&o.stdout);
+                out.contains(&format!(",{pid},")) || out.contains(&format!("\"{pid}\""))
+            })
+            .unwrap_or(false)
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_cmdline_joined(pid: u32) -> Option<String> {
     let raw = fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")).ok()?;
     if raw.is_empty() {
@@ -1794,13 +2167,46 @@ fn is_sbta_infer_pid_alive(pid: u32) -> bool {
     if !pid_exists(pid) {
         return false;
     }
-    let Some(cmd) = read_proc_cmdline_joined(pid) else {
-        return false;
-    };
-    let first = cmd.split_whitespace().next().unwrap_or("");
-    first.ends_with("/sbta-infer") || first == "sbta-infer"
+    #[cfg(target_os = "linux")]
+    {
+        let Some(cmd) = read_proc_cmdline_joined(pid) else {
+            return false;
+        };
+        let first = cmd.split_whitespace().next().unwrap_or("");
+        return first.ends_with("/sbta-infer") || first == "sbta-infer";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let s = String::from_utf8_lossy(&out.stdout);
+        return s.trim().contains("sbta-infer") || s.trim().contains("llama-server");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut cmd);
+        return cmd
+            .output()
+            .ok()
+            .map(|o| {
+                let out = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                out.contains("sbta-infer") || out.contains("llama-server")
+            })
+            .unwrap_or(false);
+    }
 }
 
+#[cfg(target_os = "linux")]
 fn is_sbta_live_pid(pid: u32) -> bool {
     if !pid_exists(pid) {
         return false;
@@ -1812,6 +2218,7 @@ fn is_sbta_live_pid(pid: u32) -> bool {
     first.ends_with("/sbta-live") || first == "sbta-live"
 }
 
+#[cfg(target_os = "linux")]
 fn read_proc_ppid(pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
     let rparen = stat.rfind(')')?;
@@ -1823,76 +2230,108 @@ fn read_proc_ppid(pid: u32) -> Option<u32> {
 /// Gracefully shuts down orphaned `sbta-infer` processes whose parent is no longer a live
 /// `sbta-live` process (e.g. reparented to PID 1 or `systemd --user` after GUI exit/crash).
 fn reap_orphaned_sbta_infer_workers(keep_pid: Option<u32>) {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return;
         };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if keep_pid == Some(pid) || !is_sbta_infer_pid_alive(pid) {
-            continue;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
+                continue;
+            };
+            if keep_pid == Some(pid) || !is_sbta_infer_pid_alive(pid) {
+                continue;
+            }
+            let parent_is_sbta_live = read_proc_ppid(pid).map(is_sbta_live_pid).unwrap_or(false);
+            if !parent_is_sbta_live {
+                terminate_sbta_infer_pid(pid);
+            }
         }
-        let parent_is_sbta_live = read_proc_ppid(pid).map(is_sbta_live_pid).unwrap_or(false);
-        if !parent_is_sbta_live {
-            terminate_sbta_infer_pid(pid);
-        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = keep_pid;
     }
 }
 
 fn current_process_is_sbta_live() -> bool {
-    is_sbta_live_pid(std::process::id())
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()))
+        .map(|stem| stem == "sbta-live")
+        .unwrap_or(false)
 }
 
 fn other_sbta_live_running(my_pid: u32) -> bool {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
         };
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == my_pid {
-            continue;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            if is_sbta_live_pid(pid) {
+                return true;
+            }
         }
-        if is_sbta_live_pid(pid) {
-            return true;
-        }
+        false
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = my_pid;
+        false
+    }
 }
 
 fn terminate_sbta_infer_pid(pid: u32) {
     if !is_sbta_infer_pid_alive(pid) {
         return;
     }
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    for _ in 0..30 {
-        if !is_sbta_infer_pid_alive(pid) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    if is_sbta_infer_pid_alive(pid) {
+    #[cfg(unix)]
+    {
         let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
+            .args(["-TERM", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        for _ in 0..30 {
+            if !is_sbta_infer_pid_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if is_sbta_infer_pid_alive(pid) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut cmd);
+        let _ = cmd.status();
     }
 }
 
@@ -1915,20 +2354,47 @@ fn round1(v: f64) -> f64 {
 }
 
 fn read_process_rss_mb(pid: u32) -> f64 {
-    let path = Path::new("/proc").join(pid.to_string()).join("status");
-    let Ok(txt) = std::fs::read_to_string(path) else {
-        return 0.0;
-    };
-    for line in txt.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb_str) = rest.split_whitespace().next() {
-                if let Ok(kb) = kb_str.parse::<f64>() {
-                    return round1(kb / 1024.0);
+    #[cfg(target_os = "linux")]
+    {
+        let path = Path::new("/proc").join(pid.to_string()).join("status");
+        let Ok(txt) = std::fs::read_to_string(path) else {
+            return 0.0;
+        };
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        return round1(kb / 1024.0);
+                    }
                 }
             }
         }
+        return 0.0;
     }
-    0.0
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+                return round1(kb / 1024.0);
+            }
+        }
+        return 0.0;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = pid;
+        return 0.0;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        0.0
+    }
 }
 
 #[cfg(test)]

@@ -12,21 +12,39 @@ permissions:
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Install native desktop dependencies
+      - name: Install native desktop & CMake dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsqlite3-dev dpkg
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsqlite3-dev dpkg cmake ninja-build
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run unit tests & build release
+      - name: Build standalone static local AI engine (sbta-infer)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF
+          cmake --build /tmp/llama-build --target llama-server -j
+          mkdir -p target/release
+          install -m 0755 /tmp/llama-build/bin/llama-server target/release/sbta-infer
+          ls -lh target/release/sbta-infer
+      - name: Run unit tests & build Linux x64 release
         run: |
           cargo test
           cargo build --release
-      - name: Build Linux .deb and .tar.gz installers
+      - name: Build Linux x64 .deb and .tar.gz installers
         run: |
           chmod +x packaging/build_packages.sh
-          ./packaging/build_packages.sh
+          SBTA_DEB_ARCH=amd64 SBTA_TAR_ARCH=x64 ./packaging/build_packages.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64-installers
@@ -34,11 +52,72 @@ jobs:
             target/downloads/sbta_*_amd64.deb
             target/downloads/sbta-linux-x64.tar.gz
 
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native desktop & CMake dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libsqlite3-dev dpkg cmake ninja-build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build standalone static local AI engine (sbta-infer)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF
+          cmake --build /tmp/llama-build --target llama-server -j
+          mkdir -p target/release
+          install -m 0755 /tmp/llama-build/bin/llama-server target/release/sbta-infer
+          ls -lh target/release/sbta-infer
+      - name: Run unit tests & build Linux ARM64 release
+        run: |
+          cargo test
+          cargo build --release
+      - name: Build Linux ARM64 .deb and .tar.gz installers
+        run: |
+          chmod +x packaging/build_packages.sh
+          SBTA_DEB_ARCH=arm64 SBTA_TAR_ARCH=arm64 ./packaging/build_packages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-installers
+          path: |
+            target/downloads/sbta_*_arm64.deb
+            target/downloads/sbta-linux-arm64.tar.gz
+
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Build standalone Windows AI engine (sbta-infer.exe)
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git C:\llama
+          cmake -S C:\llama -B C:\llama-build -G "Visual Studio 17 2022" -A x64 `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_TOOLS=ON `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_CURL=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_OPENMP=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build C:\llama-build --config Release --target llama-server --parallel
+          New-Item -ItemType Directory -Force -Path target\release | Out-Null
+          Copy-Item C:\llama-build\bin\Release\llama-server.exe target\release\sbta-infer.exe -Force
+          Get-Item target\release\sbta-infer.exe
       - name: Run tests & build Windows release
         run: |
           cargo test
@@ -63,33 +142,93 @@ jobs:
           name: windows-x64-installer
           path: target/downloads/SBTA-*-Windows-x64-Setup.exe
 
-  build-macos:
-    runs-on: macos-15-intel
-    timeout-minutes: 25
+  build-macos-arm64:
+    runs-on: macos-14
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Run tests & build macOS Apple Silicon (arm64) + Intel (x86_64) releases
+          targets: aarch64-apple-darwin
+      - name: Build Apple Silicon AI engine (sbta-infer with Metal)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON
+          cmake --build /tmp/llama-build --target llama-server -j
+          mkdir -p target/aarch64-apple-darwin/release
+          install -m 0755 /tmp/llama-build/bin/llama-server target/aarch64-apple-darwin/release/sbta-infer
+          ls -lh target/aarch64-apple-darwin/release/sbta-infer
+      - name: Run tests & build macOS Apple Silicon (arm64) release
         run: |
           cargo test
-          cargo build --release --target x86_64-apple-darwin
           cargo build --release --target aarch64-apple-darwin
-      - name: Build macOS .dmg installers (arm64 & x86_64)
+      - name: Build macOS ARM64 .dmg installer
         run: |
           chmod +x packaging/macos/build_dmg.sh
           ./packaging/macos/build_dmg.sh arm64 target/aarch64-apple-darwin/release/sbta-live
+          ls -lh target/downloads/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-installer
+          path: target/downloads/SBTA-*-macOS-arm64.dmg
+
+  build-macos-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - name: Build Intel macOS AI engine (sbta-infer)
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_CURL=OFF \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_METAL=OFF \
+            -DGGML_ACCELERATE=ON
+          cmake --build /tmp/llama-build --target llama-server -j
+          mkdir -p target/x86_64-apple-darwin/release
+          install -m 0755 /tmp/llama-build/bin/llama-server target/x86_64-apple-darwin/release/sbta-infer
+          ls -lh target/x86_64-apple-darwin/release/sbta-infer
+      - name: Run tests & build macOS Intel (x86_64) release
+        run: |
+          cargo test
+          cargo build --release --target x86_64-apple-darwin
+      - name: Build macOS Intel .dmg installer
+        run: |
+          chmod +x packaging/macos/build_dmg.sh
           ./packaging/macos/build_dmg.sh x86_64 target/x86_64-apple-darwin/release/sbta-live
           ls -lh target/downloads/
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-installers
-          path: target/downloads/SBTA-*-macOS-*.dmg
+          name: macos-x86_64-installer
+          path: target/downloads/SBTA-*-macOS-x86_64.dmg
 
   publish-release:
-    needs: [build-linux, build-windows, build-macos]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
+    needs: [build-linux, build-linux-arm64, build-windows, build-macos-arm64, build-macos-intel]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-linux-arm64.result == 'success' || needs.build-macos-arm64.result == 'success' || needs.build-macos-intel.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
