@@ -155,28 +155,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
-      - name: Build Apple Silicon AI engine (sbta-infer with Accelerate)
+      - name: Fetch official Apple Silicon Metal AI engine (sbta-infer)
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
-          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DLLAMA_BUILD_TOOLS=ON \
-            -DLLAMA_BUILD_SERVER=ON \
-            -DLLAMA_CURL=OFF \
-            -DGGML_NATIVE=OFF \
-            -DGGML_OPENMP=OFF \
-            -DGGML_METAL=OFF \
-            -DGGML_ACCELERATE=ON
-          cmake --build /tmp/llama-build --target llama-server -j "$(sysctl -n hw.logicalcpu)"
-          mkdir -p target/aarch64-apple-darwin/release
-          install -m 0755 /tmp/llama-build/bin/llama-server target/aarch64-apple-darwin/release/sbta-infer
+          mkdir -p /tmp/llama-arm64 target/aarch64-apple-darwin/release
+          curl -fsSL -L "https://github.com/ggml-org/llama.cpp/releases/download/b13000/llama-b13000-bin-macos-arm64.tar.gz" | tar -xz -C /tmp/llama-arm64 --strip-components=1
+          install -m 0755 /tmp/llama-arm64/llama-server target/aarch64-apple-darwin/release/sbta-infer
+          cp -pP /tmp/llama-arm64/lib*.dylib target/aarch64-apple-darwin/release/
           file target/aarch64-apple-darwin/release/sbta-infer | grep -q arm64
-          ls -lh target/aarch64-apple-darwin/release/sbta-infer
+          ls -lh target/aarch64-apple-darwin/release/
       - name: Build macOS Apple Silicon (arm64) release
         run: |
           cargo build --release --target aarch64-apple-darwin

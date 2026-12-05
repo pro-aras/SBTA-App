@@ -20,6 +20,10 @@ install -m 0755 "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/sbta-live"
 INFER_CANDIDATE="$(dirname "${BIN_PATH}")/sbta-infer"
 if [[ -x "${INFER_CANDIDATE}" ]]; then
   install -m 0755 "${INFER_CANDIDATE}" "${APP_BUNDLE}/Contents/MacOS/sbta-infer"
+  for dylib in "$(dirname "${BIN_PATH}")"/lib*.dylib; do
+    [[ -e "${dylib}" || -L "${dylib}" ]] || continue
+    cp -pP "${dylib}" "${APP_BUNDLE}/Contents/MacOS/"
+  done
 elif [[ "${ALLOW_NO_INFER:-0}" != "1" ]]; then
   echo "error: required sbta-infer binary not found next to ${BIN_PATH}" >&2
   exit 1
