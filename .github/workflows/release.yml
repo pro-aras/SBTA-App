@@ -146,15 +146,44 @@ jobs:
           New-Item -ItemType Directory -Force -Path target\release | Out-Null
           Copy-Item $srv.FullName target\release\sbta-infer.exe -Force
           Get-Item target\release\sbta-infer.exe
-      - name: Run tests & build Windows release (static MSVC CRT)
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $log = "target\win-test.log"
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          cargo test --locked 2>&1 | Tee-Object -FilePath $log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $tail = (Get-Content $log -Tail 35) -join " | "
+            Write-Host "::error::cargo test failed ($rc): $tail"
+            exit $rc
+          }
+      - name: Build Windows release (static MSVC CRT + embedded app icon)
         shell: pwsh
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo test --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
-          cargo build --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
+          $ErrorActionPreference = "Continue"
+          if (-not $env:RC_PATH) {
+            $rcExe = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "rc.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\rc\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($rcExe) {
+              $env:RC_PATH = $rcExe.FullName
+              Write-Host "Using Windows SDK rc.exe: $($env:RC_PATH)"
+            }
+          }
+          $log = "target\win-release-build.log"
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin sbta-live 2>&1 | Tee-Object -FilePath $log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $tail = (Get-Content $log -Tail 35) -join " | "
+            Write-Host "::error::cargo build --release failed ($rc): $tail"
+            exit $rc
+          }
           New-Item -ItemType Directory -Force -Path target\release | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\sbta-live.exe target\release\sbta-live.exe -Force
           Get-Item target\release\sbta-live.exe
@@ -344,6 +373,7 @@ jobs:
               print("\nPE DEPENDENCY / ICON GATE FAILED:", file=sys.stderr)
               for msg in failures:
                   print(f"  - {msg}", file=sys.stderr)
+              print("::error::PE DLL/ICON GATE FAILED: " + " ; ".join(failures))
               sys.exit(1)
 
           print("\nPASS: Both Windows binaries import ONLY built-in Windows OS DLLs, and sbta-live.exe embeds RT_GROUP_ICON.")

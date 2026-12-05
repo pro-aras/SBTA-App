@@ -14,7 +14,7 @@ fn main() {
             res.set("CompanyName", "Pro-Aras");
             res.set("OriginalFilename", "sbta-live.exe");
             res.set("InternalName", "sbta-live");
-            if let Err(err) = res.compile() {
+            if let Err(err) = res.compile_for("sbta-live") {
                 panic!("failed compiling Windows executable icon/version resources: {err}");
             }
         }

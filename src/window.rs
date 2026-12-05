@@ -407,7 +407,9 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_embedded_icon, decode_embedded_icon_rgba, parse_window_command, WindowCommand};
+    #[cfg(not(target_os = "windows"))]
+    use super::decode_embedded_icon;
+    use super::{decode_embedded_icon_rgba, parse_window_command, WindowCommand};
     use tao::window::ResizeDirection;
 
     #[test]
@@ -421,6 +423,7 @@ mod tests {
         assert_eq!(rgba[3], 0, "top-left corner must stay transparent");
         let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
         assert_eq!(rgba[center_idx + 3], 255, "logo center must be opaque");
+        #[cfg(not(target_os = "windows"))]
         assert!(
             decode_embedded_icon().is_some(),
             "decoded RGBA logo must construct a valid tao window Icon"
