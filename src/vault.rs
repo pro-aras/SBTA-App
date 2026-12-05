@@ -1495,7 +1495,10 @@ mod tests {
 
         let status = mgr.status()?;
         assert_eq!(status.handles.len(), 2);
+        #[cfg(unix)]
         assert_eq!(status.key_file_mode, "0600");
+        #[cfg(not(unix))]
+        assert_eq!(status.key_file_mode, "user_appdata_protected");
         assert!(status.handles.iter().any(|h| h.provider == "binance" && h.spot_only && h.withdrawals_disabled));
 
         // Verify encrypted secrets.enc does not contain plaintext secret
