@@ -282,7 +282,7 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Bundled private on-device AI engine and trained Market Memory across Windows, macOS (Apple Silicon and Intel), and Linux packages with 1-click resumable AI Brain download inside Setup",
+    "All-in-one desktop installer with automatic private Aras AI setup, trained Market Memory, and native Windows, macOS, and Linux builds",
     "Required Binance API key activation guardrails so trading cannot start without matching Testnet or Official Spot credentials",
     "Eliminated silent Windows console flashes and sleep-blocker triggers using native Windows execution-state power management",
     "Unified multi-factor strategy evolution across 15m/1h/4h/1d horizons, Bitcoin relative strength, volume surges, candle demand, and News Radar plus persistent user personalization memory",

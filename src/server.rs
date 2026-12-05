@@ -254,6 +254,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .await;
         });
 
+        // Unified single-package experience: if the bundled local inference engine is present
+        // without the local model weights (e.g. fresh macOS/Linux install or offline Windows install),
+        // automatically start the resumable on-device Aras AI download cleanly in the background.
+        #[cfg(not(test))]
+        {
+            let auto_disabled = std::env::var("SBTA_DISABLE_AUTO_MODEL_FETCH")
+                .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !auto_disabled {
+                let st_model = Arc::clone(&state);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let setup = st_model.brain.model_setup_status();
+                    if !setup.model_present && setup.infer_binary_present && !setup.downloading {
+                        let _ = st_model.brain.start_model_download(None);
+                    }
+                });
+            }
+        }
+
         // Built-in Practice Lab scheduler inside `sbta-live`: runs a 10-minute Testnet cycle ONLY
         // when onboarding is complete, automation is unpaused, mode is `testnet`, a Testnet API key
         // is stored, and no external daemon already wrote a fresh cycle (< 540s old).
