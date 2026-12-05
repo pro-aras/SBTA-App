@@ -1,5 +1,9 @@
 //! Loopback Axum HTTP + WebSocket server for SBTA v3 on 127.0.0.1:<port>.
 
+use crate::autonomous::{
+    build_suggested_budgets, has_matching_binance_key, recalibrate_live,
+    resolve_current_calibration, sync_calibration_after_key_change, AccountSnapshotView,
+};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, verify_binance_account,
 };
@@ -17,7 +21,10 @@ use crate::updater::{
     apply_verified_update, check_live_release_manifest, get_update_status,
     sync_installed_binary_version, ApplyUpdateRequest, APP_VERSION,
 };
-use crate::vault::VaultManager;
+use crate::vault::{
+    format_binance_user_error, verify_binance_credentials_detailed, ApiCheckItem,
+    ApiVerificationChecks, VaultManager,
+};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -33,11 +40,11 @@ use axum::{
 };
 use chrono::Utc;
 use futures_core::Stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
@@ -45,6 +52,34 @@ use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 pub const EMBEDDED_UI_HTML: &str = include_str!("../ui/index.html");
 pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/sbta-logo.png");
 pub const EMBEDDED_LOGO_192_PNG: &[u8] = include_bytes!("../assets/sbta-logo-192.png");
+const AUTO_SYNC_INTERVAL_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoSyncStatus {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub last_synced_utc: String,
+    pub last_result: String,
+    pub last_detail: String,
+    pub active_environment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSpotPositionView {
+    pub symbol: String,
+    pub asset: String,
+    pub quantity: f64,
+    pub quantity_fmt: String,
+    pub price_usd: f64,
+    pub value_usd: f64,
+    pub avg_entry_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub unrealized_pnl_pct: f64,
+    pub allocation_pct: f64,
+    pub shariah_ok: bool,
+    pub halal_status: String,
+    pub source: String,
+}
 
 pub struct AppState {
     pub port: u16,
@@ -55,15 +90,38 @@ pub struct AppState {
     pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
     pub lab_cycle_gate: Arc<AsyncMutex<()>>,
+    pub auto_sync_status: Mutex<AutoSyncStatus>,
 }
 
 impl AppState {
     pub fn new(port: u16, vault: VaultManager, ledger: LedgerDb) -> Arc<Self> {
         sync_installed_binary_version(&ledger);
         let prof = ledger.get_profile().unwrap_or_default();
+        let last_sync = ledger.get_meta("last_exchange_sync_iso", "");
+        let has_key = has_matching_binance_key(&vault, &prof.account_environment);
         let system_guard =
             SystemGuard::new(prof.keep_awake_enabled, prof.auto_net_refresh_enabled);
         let (ws_tx, _) = broadcast::channel(64);
+        let init_sync = AutoSyncStatus {
+            enabled: has_key,
+            interval_secs: AUTO_SYNC_INTERVAL_SECS,
+            last_synced_utc: last_sync.clone(),
+            last_result: if !has_key {
+                "awaiting_api_key".to_string()
+            } else if !last_sync.is_empty() {
+                "synced".to_string()
+            } else {
+                "pending".to_string()
+            },
+            last_detail: if !has_key {
+                "Connect a verified Binance API key to enable automatic 60-second balance sync.".to_string()
+            } else if !last_sync.is_empty() {
+                "Balances synced with exchange.".to_string()
+            } else {
+                "Waiting for first automatic balance sync.".to_string()
+            },
+            active_environment: prof.account_environment.clone(),
+        };
         Arc::new(Self {
             port,
             started_at: Instant::now(),
@@ -73,7 +131,21 @@ impl AppState {
             system_guard,
             ws_tx,
             lab_cycle_gate: Arc::new(AsyncMutex::new(())),
+            auto_sync_status: Mutex::new(init_sync),
         })
+    }
+
+    fn record_auto_sync(&self, enabled: bool, env: &str, result: &str, detail: &str, ts_utc: Option<&str>) {
+        if let Ok(mut st) = self.auto_sync_status.lock() {
+            st.enabled = enabled;
+            st.interval_secs = AUTO_SYNC_INTERVAL_SECS;
+            st.active_environment = env.to_string();
+            st.last_result = result.to_string();
+            st.last_detail = detail.to_string();
+            if let Some(ts) = ts_utc {
+                st.last_synced_utc = ts.to_string();
+            }
+        }
     }
 
     pub fn broadcast_event(&self, event: Value) {
@@ -96,12 +168,13 @@ impl AppState {
         let outflows = self.ledger.list_outflow_reviews()?;
         let perf = self.ledger.compute_performance()?;
         let fx = self.brain.cached_fx_or_default();
+        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
         let current_ver = self.ledger.get_meta("current_version", APP_VERSION);
         let last_sync = self.ledger.get_meta("last_exchange_sync_iso", "");
         let exchange_network = self.ledger.get_meta("active_exchange_network", "");
         let testnet_lab = TestnetLab::open(self.vault.vault_dir())
             .ok()
-            .and_then(|lab| lab.status(&self.vault).ok());
+            .and_then(|lab| lab.status_with_context(&self.ledger, &self.vault, usd_to_aed).ok());
         let (has_testnet_key, has_mainnet_key) = self
             .vault
             .has_binance_keys_by_network()
@@ -110,6 +183,155 @@ impl AppState {
         let model_setup = self.brain.model_setup_status();
         let cmm_status = self.brain.cmm_status(&self.ledger);
         let user_memories = self.ledger.list_user_memories(16).unwrap_or_default();
+        let autonomous_state = resolve_current_calibration(&self.ledger, &self.vault);
+        let has_matching_key = has_matching_binance_key(&self.vault, &profile.account_environment);
+        let explore_mode = !has_matching_key;
+        let setup_wizard_visible = !has_binance_key;
+
+        // Build honest Active Spot Positions (strictly empty [] in Explore Mode!)
+        let mut active_positions: Vec<ActiveSpotPositionView> = Vec::new();
+        if has_matching_key {
+            let cash_usd = (cfg.cash_balance_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+            let mut total_pos_usd = 0.0_f64;
+            let mut raw_rows: Vec<(String, String, f64, String, f64, f64, f64, f64, bool, String, String)> =
+                Vec::new();
+            for p in &positions {
+                let qty = (p.qty_sats.max(0) as f64) / 100_000_000.0;
+                let price_usd = (p.market_price_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+                let value_usd = (p.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+                if qty <= 0.0 || value_usd < 0.50 {
+                    continue;
+                }
+                let avg_entry_usd = (p.avg_basis_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+                let pnl_usd = (p.pnl_subfils as f64) / (usd_to_aed * 10_000.0);
+                total_pos_usd += value_usd;
+                let sym_u = p.symbol.to_ascii_uppercase();
+                let asset = sym_u.trim_end_matches("USDT").to_string();
+                let shariah_ok = !p.halal_status.eq_ignore_ascii_case("RED");
+                raw_rows.push((
+                    sym_u,
+                    asset,
+                    qty,
+                    p.qty_fmt.clone(),
+                    price_usd,
+                    value_usd,
+                    avg_entry_usd,
+                    pnl_usd,
+                    shariah_ok,
+                    p.halal_status.clone(),
+                    profile.account_environment.clone(),
+                ));
+            }
+            if profile.account_environment == "testnet" {
+                if let Some(ref lab) = testnet_lab {
+                    for lp in &lab.active_positions {
+                        let sym_u = lp.symbol.to_ascii_uppercase();
+                        if raw_rows.iter().any(|r| r.0 == sym_u) {
+                            continue;
+                        }
+                        let val_usd = lp.qty * lp.current_px;
+                        if lp.qty <= 0.0 || val_usd < 0.50 {
+                            continue;
+                        }
+                        let pnl_usd = val_usd - lp.cost_usd;
+                        total_pos_usd += val_usd;
+                        let asset = sym_u.trim_end_matches("USDT").to_string();
+                        raw_rows.push((
+                            sym_u,
+                            asset,
+                            lp.qty,
+                            format!("{:.8}", lp.qty),
+                            lp.current_px,
+                            val_usd,
+                            lp.entry_px,
+                            pnl_usd,
+                            true,
+                            "GREEN".to_string(),
+                            "testnet".to_string(),
+                        ));
+                    }
+                }
+            }
+            let total_eq_usd = (cash_usd + total_pos_usd).max(1.0);
+            for (sym, asset, qty, qty_fmt, px, val, entry, pnl, sh_ok, halal, src) in raw_rows {
+                let basis = (val - pnl).max(0.0);
+                let pnl_pct = if basis > 0.01 {
+                    ((pnl / basis) * 100.0 * 100.0).round() / 100.0
+                } else {
+                    0.0
+                };
+                let alloc_pct = (((val / total_eq_usd) * 100.0) * 10.0).round() / 10.0;
+                active_positions.push(ActiveSpotPositionView {
+                    symbol: sym,
+                    asset,
+                    quantity: qty,
+                    quantity_fmt: qty_fmt,
+                    price_usd: (px * 10000.0).round() / 10000.0,
+                    value_usd: (val * 100.0).round() / 100.0,
+                    avg_entry_usd: (entry * 10000.0).round() / 10000.0,
+                    unrealized_pnl_usd: (pnl * 100.0).round() / 100.0,
+                    unrealized_pnl_pct: pnl_pct,
+                    allocation_pct: alloc_pct,
+                    shariah_ok: sh_ok,
+                    halal_status: halal,
+                    source: src,
+                });
+            }
+            active_positions.sort_by(|a, b| {
+                b.value_usd
+                    .partial_cmp(&a.value_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        let excluded_set: std::collections::HashSet<String> = profile
+            .excluded_coins
+            .iter()
+            .map(|s| s.to_ascii_uppercase())
+            .collect();
+        let watchlist: Vec<String> = profile
+            .watchlist_coins
+            .iter()
+            .filter(|s| !excluded_set.contains(&s.to_ascii_uppercase()))
+            .cloned()
+            .collect();
+
+        let notifications = self.ledger.list_notifications(30).unwrap_or_default();
+        let unread_notifications_count = self.ledger.unread_notifications_count();
+        let (pending_unclassified_outflow_usd, pending_unclassified_inflow_usd) =
+            self.ledger.get_pending_unclassified_usd(usd_to_aed);
+
+        let auto_sync_status = {
+            let mut snap = self
+                .auto_sync_status
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or(AutoSyncStatus {
+                    enabled: has_matching_key,
+                    interval_secs: AUTO_SYNC_INTERVAL_SECS,
+                    last_synced_utc: last_sync.clone(),
+                    last_result: if has_matching_key { "pending" } else { "awaiting_api_key" }.to_string(),
+                    last_detail: String::new(),
+                    active_environment: profile.account_environment.clone(),
+                });
+            snap.enabled = has_matching_key;
+            snap.active_environment = profile.account_environment.clone();
+            if !has_matching_key {
+                snap.last_result = "awaiting_api_key".to_string();
+                snap.last_detail =
+                    "Connect a verified Binance API key to enable automatic 60-second balance sync."
+                        .to_string();
+            } else if snap.last_synced_utc.is_empty() && !last_sync.is_empty() {
+                snap.last_synced_utc = last_sync.clone();
+                if snap.last_result == "awaiting_api_key" || snap.last_result == "pending" {
+                    snap.last_result = "synced".to_string();
+                }
+            } else if snap.last_result == "awaiting_api_key" {
+                snap.last_result = "pending".to_string();
+                snap.last_detail = "Auto-sync armed (runs every 60s)".to_string();
+            }
+            snap
+        };
 
         let elapsed_mod = self.started_at.elapsed().as_secs() % 60;
         let next_pulse = 60 - elapsed_mod;
@@ -118,7 +340,22 @@ impl AppState {
             "ok": true,
             "version": current_ver,
             "initialized": cfg.initialized,
+            "explore_mode": explore_mode,
+            "setup_wizard_visible": setup_wizard_visible,
+            "account_environment": profile.account_environment,
+            "ai_mode": profile.ai_mode,
+            "pinned_coins": profile.pinned_coins,
+            "excluded_coins": profile.excluded_coins,
+            "watchlist": watchlist,
+            "active_positions": active_positions,
+            "auto_sync_status": auto_sync_status,
+            "notifications": notifications,
+            "unread_notifications_count": unread_notifications_count,
+            "pending_unclassified_outflow_usd": pending_unclassified_outflow_usd,
+            "pending_unclassified_inflow_usd": pending_unclassified_inflow_usd,
             "profile": profile,
+            "account_snapshot": autonomous_state.account_snapshot,
+            "autonomous_state": autonomous_state,
             "fx": fx,
             "layout": layout,
             "layout_revisions": layout_revisions,
@@ -215,31 +452,92 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }
         });
 
-        // Background Binance balance/price auto-sync (first run at 10s, then every 5 min)
-        // so live exchange balances and Spot P&L never go stale.
+        // Automatic 60-second background Binance balance/price & exact sub-fils/cents reconciliation
+        // loop (first run at 6s, then every 60s whenever an API key for the active environment exists).
         let st_sync = Arc::clone(&state);
         tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-            let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(300));
+            let start = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+            let mut ticker =
+                tokio::time::interval_at(start, std::time::Duration::from_secs(AUTO_SYNC_INTERVAL_SECS));
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
-                if let Ok(Some((ak, sk, is_testnet))) = st_sync.vault.get_active_binance_credentials() {
-                    if let Ok(snap) = verify_binance_account(&ak, &sk, is_testnet).await {
+                tick_count = tick_count.saturating_add(1);
+                let Ok(prof) = st_sync.ledger.get_profile() else {
+                    continue;
+                };
+                let is_testnet = prof.account_environment != "live";
+                let env_str = prof.account_environment.clone();
+                let Ok(Some((ak, sk))) = st_sync.vault.get_binance_credentials_for_mode(is_testnet)
+                else {
+                    st_sync.record_auto_sync(
+                        false,
+                        &env_str,
+                        "awaiting_api_key",
+                        "Connect a verified Binance API key to enable automatic 60-second balance sync.",
+                        None,
+                    );
+                    continue;
+                };
+                match verify_binance_account(&ak, &sk, is_testnet).await {
+                    Ok(snap) => {
                         let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
                         let fx = st_sync.brain.get_fx_rates(false).await;
                         let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-                        if st_sync
+                        match st_sync
                             .ledger
                             .sync_live_binance_balances(&snap, &tickers, usd_to_aed)
-                            .is_ok()
                         {
-                            st_sync.broadcast_event(json!({
-                                "type": "state_changed",
-                                "reason": "binance_auto_sync",
-                                "ts_iso": Utc::now().to_rfc3339()
-                            }));
+                            Ok((pos_n, _eq_usd)) => {
+                                let now_iso = Utc::now().to_rfc3339();
+                                st_sync.record_auto_sync(
+                                    true,
+                                    &env_str,
+                                    "synced",
+                                    &format!("Auto-synced {pos_n} active Spot holdings cleanly."),
+                                    Some(&now_iso),
+                                );
+                                st_sync.broadcast_event(json!({
+                                    "type": "state_changed",
+                                    "reason": "binance_auto_sync",
+                                    "ts_iso": now_iso
+                                }));
+                            }
+                            Err(e) => {
+                                st_sync.record_auto_sync(
+                                    true,
+                                    &env_str,
+                                    "error",
+                                    &format!("Balance reconciliation warning: {e}"),
+                                    None,
+                                );
+                            }
                         }
                     }
+                    Err(e) => {
+                        let clean_err = format_binance_user_error(&e, is_testnet);
+                        st_sync.record_auto_sync(true, &env_str, "error", &clean_err, None);
+                    }
+                }
+                // Recalibrate Autonomous Aras AI on first tick and every 5 minutes (every 5th 60s tick)
+                if prof.ai_mode == "autonomous" && (tick_count == 1 || tick_count % 5 == 0) {
+                    let cal = recalibrate_live(&st_sync.ledger, &st_sync.vault, &st_sync.brain).await;
+                    st_sync
+                        .brain
+                        .sync_aras_operational_memory(&st_sync.ledger, &st_sync.vault, &cal);
+                    if cal.status == "active" {
+                        st_sync.brain.invalidate_briefing_cache();
+                        st_sync.broadcast_event(json!({
+                            "type": "state_changed",
+                            "reason": "autonomous_calibration",
+                            "ts_iso": Utc::now().to_rfc3339()
+                        }));
+                    }
+                } else {
+                    let cal = resolve_current_calibration(&st_sync.ledger, &st_sync.vault);
+                    st_sync
+                        .brain
+                        .sync_aras_operational_memory(&st_sync.ledger, &st_sync.vault, &cal);
                 }
             }
         });
@@ -288,7 +586,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 };
                 if !profile.onboarding_completed
                     || profile.bot_paused
-                    || profile.execution_mode != "testnet"
+                    || profile.account_environment != "testnet"
+                    || profile.ai_mode == "advisory"
                 {
                     continue;
                 }
@@ -347,6 +646,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(serve_logo_png))
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
+        .route("/api/autonomous/recalibrate", post(api_autonomous_recalibrate))
+        .route("/api/notifications", get(api_notifications_get))
+        .route("/api/notifications/read", post(api_notifications_read))
+        .route("/api/notifications/resolve", post(api_notifications_resolve))
+        .route("/api/coins/pin", post(api_coins_pin))
+        .route("/api/coins/exclude", post(api_coins_exclude))
+        .route("/api/coins/restore", post(api_coins_restore))
         .route("/api/profile", get(api_profile_get).post(api_profile_update))
         .route("/api/fx", get(api_fx_get))
         .route("/api/tickers", get(api_public_tickers))
@@ -383,6 +689,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/binance/status", get(api_binance_status))
         .route("/api/binance/sync", post(api_binance_sync))
         .route("/api/vault/status", get(api_vault_status))
+        .route("/api/vault/verify-preview", post(api_vault_verify_preview))
         .route("/api/vault/store", post(api_vault_store))
         .route("/api/vault/handle/:id", delete(api_vault_delete))
         .route("/api/chat/history", get(api_chat_history))
@@ -468,6 +775,292 @@ async fn api_state(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
+async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>) -> Response {
+    let cal = recalibrate_live(&st.ledger, &st.vault, &st.brain).await;
+    st.brain
+        .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+    st.brain.invalidate_briefing_cache();
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "autonomous_calibration",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    let state_json = st.build_state_json().await.ok();
+    Json(json!({
+        "ok": true,
+        "autonomous_state": cal,
+        "state": state_json
+    }))
+    .into_response()
+}
+
+async fn api_notifications_get(State(st): State<Arc<AppState>>) -> Response {
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    let (pend_out, pend_in) = st.ledger.get_pending_unclassified_usd(usd_to_aed);
+    match st.ledger.list_notifications(50) {
+        Ok(notifications) => {
+            let unread_count = st.ledger.unread_notifications_count();
+            Json(json!({
+                "ok": true,
+                "notifications": notifications,
+                "unread_count": unread_count,
+                "pending_unclassified_outflow_usd": pend_out,
+                "pending_unclassified_inflow_usd": pend_in
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MarkNotificationsReadReq {
+    id: Option<i64>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn api_notifications_read(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<MarkNotificationsReadReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match st.ledger.mark_notifications_read(req.id, req.all) {
+        Ok(_) => {
+            let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+            let unread_count = st.ledger.unread_notifications_count();
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "notifications_read",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            Json(json!({
+                "ok": true,
+                "notifications": notifications,
+                "unread_count": unread_count
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveNotificationReq {
+    id: i64,
+    resolution_kind: String,
+    amount_usd: Option<f64>,
+    note: Option<String>,
+}
+
+async fn api_notifications_resolve(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ResolveNotificationReq>,
+) -> Response {
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    match st.ledger.resolve_notification(
+        req.id,
+        &req.resolution_kind,
+        req.amount_usd,
+        req.note.as_deref(),
+        usd_to_aed,
+    ) {
+        Ok(notification) => {
+            let cal = resolve_current_calibration(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "notification_resolved",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+            let unread_count = st.ledger.unread_notifications_count();
+            let (pend_out, pend_in) = st.ledger.get_pending_unclassified_usd(usd_to_aed);
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "notification": notification,
+                "notifications": notifications,
+                "unread_count": unread_count,
+                "pending_unclassified_outflow_usd": pend_out,
+                "pending_unclassified_inflow_usd": pend_in,
+                "state": state_json
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CoinGovReq {
+    symbol: String,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+async fn api_coins_pin(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<CoinGovReq>,
+) -> Response {
+    let sym = crate::shariah::normalize_symbol(&req.symbol);
+    let asset = sym.trim_end_matches("USDT");
+    if st.ledger.red_symbols().contains(&sym) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "ok": false,
+                "code": "SHARIAH_BLOCKED",
+                "error": format!("{asset} is flagged non-compliant by Shariah screening and cannot be added.")
+            })),
+        )
+            .into_response();
+    }
+    let profile = st.ledger.get_profile().unwrap_or_default();
+    if profile.ai_mode == "autonomous" && !req.confirmed {
+        return Json(json!({
+            "ok": true,
+            "requires_confirmation": true,
+            "action": "pin",
+            "symbol": sym,
+            "message": format!(
+                "You are in Autonomous Aras AI mode, where Aras AI automatically selects which Halal coins to trade and when. Do you still want to manually pin {asset} into the active cycle?"
+            ),
+            "pinned_coins": profile.pinned_coins,
+            "excluded_coins": profile.excluded_coins
+        }))
+        .into_response();
+    }
+    match st.ledger.pin_coin(&sym) {
+        Ok((pinned_coins, excluded_coins)) => {
+            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "coin_pinned",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "requires_confirmation": false,
+                "pinned": true,
+                "symbol": sym,
+                "pinned_coins": pinned_coins,
+                "excluded_coins": excluded_coins,
+                "state": state_json
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_coins_exclude(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<CoinGovReq>,
+) -> Response {
+    let sym = crate::shariah::normalize_symbol(&req.symbol);
+    let asset = sym.trim_end_matches("USDT");
+    let profile = st.ledger.get_profile().unwrap_or_default();
+    if profile.ai_mode == "autonomous" && !req.confirmed {
+        return Json(json!({
+            "ok": true,
+            "requires_confirmation": true,
+            "action": "exclude",
+            "symbol": sym,
+            "message": format!(
+                "Excluding {asset} tells Autonomous Aras AI to stop buying {asset} until you re-enable it. Confirm if you want Aras AI to exclude {asset}."
+            ),
+            "pinned_coins": profile.pinned_coins,
+            "excluded_coins": profile.excluded_coins
+        }))
+        .into_response();
+    }
+    match st.ledger.exclude_coin(&sym) {
+        Ok((pinned_coins, excluded_coins)) => {
+            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "coin_excluded",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "requires_confirmation": false,
+                "excluded": true,
+                "symbol": sym,
+                "pinned_coins": pinned_coins,
+                "excluded_coins": excluded_coins,
+                "state": state_json
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_coins_restore(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<CoinGovReq>,
+) -> Response {
+    let sym = crate::shariah::normalize_symbol(&req.symbol);
+    match st.ledger.restore_coin(&sym) {
+        Ok((pinned_coins, excluded_coins)) => {
+            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "coin_restored",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "restored": true,
+                "symbol": sym,
+                "pinned_coins": pinned_coins,
+                "excluded_coins": excluded_coins,
+                "state": state_json
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_profile_get(State(st): State<Arc<AppState>>) -> Response {
     match st.ledger.get_profile() {
         Ok(p) => Json(json!({"ok": true, "profile": p})).into_response(),
@@ -506,44 +1099,162 @@ async fn api_profile_update(
     Json(req): Json<UpdateProfileRequest>,
 ) -> Response {
     let prev = st.ledger.get_profile().ok();
-    let prev_mode = prev
+    let prev_env = prev
         .as_ref()
-        .map(|p| p.execution_mode.clone())
+        .map(|p| p.account_environment.clone())
         .unwrap_or_else(|| "testnet".to_string());
+    let prev_ai_mode = prev
+        .as_ref()
+        .map(|p| p.ai_mode.clone())
+        .unwrap_or_else(|| "autonomous".to_string());
+    let prev_onboarding = prev.as_ref().map(|p| p.onboarding_completed).unwrap_or(false);
     let prev_paused = prev.as_ref().map(|p| p.bot_paused).unwrap_or(true);
-    let target_mode = req
-        .execution_mode
-        .as_deref()
-        .unwrap_or(&prev_mode)
-        .trim()
-        .to_ascii_lowercase();
+
+    // Resolve target orthogonal (account_environment, ai_mode) honoring explicit Round 3 fields + legacy fields
+    let target_env = if let Some(ref e) = req.account_environment {
+        let low = e.trim().to_ascii_lowercase();
+        if low == "live" { "live".to_string() } else { "testnet".to_string() }
+    } else if let Some(ref ex) = req.execution_mode {
+        let low = ex.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "advisory" | "auto_guarded" | "live") {
+            "live".to_string()
+        } else {
+            "testnet".to_string()
+        }
+    } else {
+        prev_env.clone()
+    };
+
+    let target_ai_mode = if let Some(ref m) = req.ai_mode {
+        let low = m.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "autonomous" | "manual" | "advisory") {
+            low
+        } else {
+            prev_ai_mode.clone()
+        }
+    } else if let Some(ref ex) = req.execution_mode {
+        if ex.trim().eq_ignore_ascii_case("advisory") {
+            "advisory".to_string()
+        } else if let Some(ref a) = req.autonomy_mode {
+            let al = a.trim().to_ascii_lowercase();
+            if al == "manual" { "manual".to_string() } else { "autonomous".to_string() }
+        } else {
+            prev_ai_mode.clone()
+        }
+    } else if let Some(ref a) = req.autonomy_mode {
+        let al = a.trim().to_ascii_lowercase();
+        if al == "manual" { "manual".to_string() } else { "autonomous".to_string() }
+    } else {
+        prev_ai_mode.clone()
+    };
+
     let mut target_paused = req.bot_paused.unwrap_or(prev_paused);
 
     let (has_testnet, has_mainnet) = st
         .vault
         .has_binance_keys_by_network()
         .unwrap_or((false, false));
-    let (required_provider, has_required_key) = if target_mode == "testnet" {
-        ("binance_testnet", has_testnet)
+    let (required_provider, has_required_key, network_label) = if target_env == "testnet" {
+        ("binance_testnet", has_testnet, "Binance Testnet")
     } else {
-        ("binance", has_mainnet)
+        ("binance", has_mainnet, "Official Binance")
     };
 
+    // Gate 1: Post-onboarding environment switch requires a verified API key for the target environment
+    let env_switched = target_env != prev_env;
+    if prev_onboarding && env_switched && !has_required_key {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "API_KEY_REQUIRED",
+                "required_provider": required_provider,
+                "account_environment": target_env,
+                "error": format!(
+                    "Connect a verified {network_label} API key before switching to {network_label}."
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    // Gate 2: Monitoring Only (advisory) strictly blocks arming order execution
+    if target_ai_mode == "advisory" && req.bot_paused == Some(false) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "ADVISORY_READ_ONLY",
+                "ai_mode": "advisory",
+                "error": "Monitoring Only mode never places orders. Switch AI Mode to Autonomous Aras AI or Manual Limits to arm 1x Halal Spot execution."
+            })),
+        )
+            .into_response();
+    }
+
+    // Gate 3: Practice Lab budget allocation requires a verified Binance Testnet API key
+    if req.practice_budget_usd.is_some() && !has_testnet {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "TESTNET_KEY_REQUIRED",
+                "required_provider": "binance_testnet",
+                "error": "Connect a verified Binance Testnet API key before setting Practice Lab capital."
+            })),
+        )
+            .into_response();
+    }
+
+    // Gate 4: Autonomous mode strictly locks manual guardrail sliders server-side!
+    if prev_onboarding && target_ai_mode == "autonomous" {
+        if let Some(ref old) = prev {
+            let slider_changed = req
+                .max_coin_alloc_pct
+                .map(|v| (v - old.max_coin_alloc_pct).abs() >= 0.05)
+                .unwrap_or(false)
+                || req
+                    .reserve_cash_pct
+                    .map(|v| (v - old.reserve_cash_pct).abs() >= 0.05)
+                    .unwrap_or(false)
+                || req
+                    .daily_loss_stop_pct
+                    .map(|v| (v - old.daily_loss_stop_pct).abs() >= 0.05)
+                    .unwrap_or(false)
+                || req
+                    .max_drawdown_pct
+                    .map(|v| (v - old.max_drawdown_pct).abs() >= 0.05)
+                    .unwrap_or(false);
+            if slider_changed {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "AUTONOMOUS_LIMITS_LOCKED",
+                        "ai_mode": "autonomous",
+                        "error": "Risk limits are locked while Autonomous Aras AI is active. Switch AI Mode to Manual Limits to customize fixed caps."
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // Gate 5: Arming automation without a matching verified API key fails closed
     let mut effective_req = req.clone();
+    if target_ai_mode == "advisory" {
+        target_paused = true;
+        effective_req.bot_paused = Some(true);
+    }
     if !target_paused && !has_required_key {
         if req.bot_paused == Some(false) {
-            let network_label = if target_mode == "testnet" {
-                "Binance Testnet"
-            } else {
-                "Binance Official Spot"
-            };
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
                     "code": "API_KEY_REQUIRED",
                     "required_provider": required_provider,
-                    "execution_mode": target_mode,
+                    "account_environment": target_env,
                     "error": format!(
                         "Connect a verified {network_label} API Key and API Secret before activating automation."
                     )
@@ -551,9 +1262,32 @@ async fn api_profile_update(
             )
                 .into_response();
         }
-        // Switching execution mode into a network without credentials safely auto-pauses execution
         target_paused = true;
         effective_req.bot_paused = Some(true);
+    }
+
+    // Gate 5b: Validate & apply Practice Lab budget against real Testnet account balance BEFORE persisting profile
+    if let Some(budget_usd) = req.practice_budget_usd {
+        if let Ok(lab) = TestnetLab::open(st.vault.vault_dir()) {
+            let fx = st.brain.cached_fx_or_default();
+            let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+            if let Err(err_msg) = lab.set_practice_budget_for_account(
+                &st.vault,
+                &st.ledger,
+                budget_usd,
+                usd_to_aed,
+            ) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "code": "TESTNET_BUDGET_REJECTED",
+                        "error": err_msg
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
 
     match st.ledger.update_profile(&effective_req) {
@@ -563,34 +1297,72 @@ async fn api_profile_update(
                 .observe_and_personalize_from_profile(prev.as_ref(), &p, &st.ledger);
             st.system_guard
                 .apply_preferences(p.keep_awake_enabled, p.auto_net_refresh_enabled);
-            if req.practice_budget_usd.is_some() {
-                if let Ok(lab) = TestnetLab::open(st.vault.vault_dir()) {
-                    let _ = lab.set_practice_budget(p.practice_budget_usd);
+            let switched_to_autonomous = p.ai_mode == "autonomous"
+                && prev
+                    .as_ref()
+                    .map(|o| {
+                        o.ai_mode != "autonomous"
+                            || o.account_environment != p.account_environment
+                    })
+                    .unwrap_or(false);
+            let mut auto_cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            if switched_to_autonomous && auto_cal.status == "active" {
+                if let Ok(fresh_cal) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    recalibrate_live(&st.ledger, &st.vault, &st.brain),
+                )
+                .await
+                {
+                    auto_cal = fresh_cal;
                 }
             }
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
+            let env_label = if p.account_environment == "live" {
+                "Official Binance"
+            } else {
+                "Binance Testnet"
+            };
+            let ai_label = match p.ai_mode.as_str() {
+                "autonomous" => "Autonomous Aras AI",
+                "advisory" => "Monitoring Only",
+                _ => "Manual Limits",
+            };
             if effective_req.bot_paused.is_some() || target_paused != prev_paused {
                 let paused = p.bot_paused;
+                let (max_c, d_stop, dd_cap) = if p.ai_mode == "autonomous" {
+                    (
+                        auto_cal.dynamic_max_coin_pct,
+                        auto_cal.dynamic_daily_loss_stop_pct,
+                        auto_cal.dynamic_max_drawdown_pct,
+                    )
+                } else {
+                    (
+                        p.max_coin_alloc_pct,
+                        p.daily_loss_stop_pct,
+                        p.max_drawdown_pct,
+                    )
+                };
                 let _ = st.ledger.record_decision(
                     "ACCOUNT",
                     if paused { "STAND_DOWN" } else { "GUARD_PLACED" },
-                    &p.execution_mode,
+                    &p.account_environment,
                     if paused {
                         "Automation paused by user"
+                    } else if p.ai_mode == "autonomous" {
+                        "Autonomous Aras AI armed with dynamic guardrails"
                     } else {
                         "Automation armed with user risk guardrails"
                     },
                     if paused {
                         "Aras AI stood down on your command; zero orders will execute while paused."
+                    } else if p.ai_mode == "autonomous" {
+                        "Guarded Spot monitoring active with continuous dynamic risk calibration."
                     } else {
                         "Guarded Spot monitoring active under your configured limits."
                     },
                     &format!(
-                        "Mode: {} ({}) | Max Coin: {}% | Daily Stop: {}% | Drawdown Cap: {}%",
-                        p.execution_mode,
-                        p.autonomy_mode,
-                        p.max_coin_alloc_pct,
-                        p.daily_loss_stop_pct,
-                        p.max_drawdown_pct
+                        "Environment: {env_label} ({ai_label}) | Max Coin: {max_c:.1}% | Daily Stop: {d_stop:.1}% | Drawdown Cap: {dd_cap:.1}%"
                     ),
                     "Deterministic <1ms Shariah pre-trade veto active.",
                     "Withdrawals disabled; 1x Spot only.",
@@ -602,10 +1374,14 @@ async fn api_profile_update(
             // Detect meaningful manual edits so Alive Aras AI proactively acknowledges & advises!
             if let Some(old) = prev {
                 let mut diffs: Vec<String> = Vec::new();
-                if old.autonomy_mode != p.autonomy_mode {
+                if old.ai_mode != p.ai_mode {
+                    let old_ai_label = match old.ai_mode.as_str() {
+                        "autonomous" => "Autonomous Aras AI",
+                        "advisory" => "Monitoring Only",
+                        _ => "Manual Limits",
+                    };
                     diffs.push(format!(
-                        "AI management mode changed from {} to {}",
-                        old.autonomy_mode, p.autonomy_mode
+                        "AI mode changed from {old_ai_label} to {ai_label}"
                     ));
                 }
                 if (old.practice_budget_usd - p.practice_budget_usd).abs() >= 1.0 {
@@ -626,10 +1402,14 @@ async fn api_profile_update(
                         "Activated automation".to_string()
                     });
                 }
-                if old.execution_mode != p.execution_mode {
+                if old.account_environment != p.account_environment {
+                    let old_env_label = if old.account_environment == "live" {
+                        "Official Binance"
+                    } else {
+                        "Binance Testnet"
+                    };
                     diffs.push(format!(
-                        "Execution mode changed from {} to {}",
-                        old.execution_mode, p.execution_mode
+                        "Account environment changed from {old_env_label} to {env_label}"
                     ));
                 }
                 if (old.max_coin_alloc_pct - p.max_coin_alloc_pct).abs() >= 0.4 {
@@ -998,11 +1778,16 @@ async fn api_ledger_entry(
         Ok((entry, veto)) => {
             if entry.tx_type == "spot_buy" || entry.tx_type == "spot_sell" {
                 let profile = st.ledger.get_profile().unwrap_or_default();
+                let side_label = if entry.tx_type == "spot_buy" {
+                    "Spot Buy"
+                } else {
+                    "Spot Sell"
+                };
                 let _ = st.ledger.record_decision(
                     &entry.symbol,
                     if entry.tx_type == "spot_buy" { "BUY" } else { "SELL" },
-                    &profile.execution_mode,
-                    &format!("{} {} recorded ({})", entry.tx_type, entry.symbol, entry.qty_fmt),
+                    &profile.account_environment,
+                    &format!("{side_label} {} recorded ({})", entry.symbol, entry.qty_fmt),
                     &entry.note,
                     "Direct 1x Spot execution passed deterministic Shariah pre-trade gate.",
                     "Spot-only accounting verified (0.0000 discrepancy).",
@@ -1199,6 +1984,15 @@ async fn api_pulse(State(st): State<Arc<AppState>>) -> Response {
     };
     let positions = st.ledger.list_positions().unwrap_or_default();
     let profile = st.ledger.get_profile().unwrap_or_default();
+    let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
+    let (eff_daily_stop, eff_max_dd) = if profile.autonomy_mode == "autonomous" {
+        (
+            auto_cal.dynamic_daily_loss_stop_pct,
+            auto_cal.dynamic_max_drawdown_pct,
+        )
+    } else {
+        (profile.daily_loss_stop_pct, profile.max_drawdown_pct)
+    };
     let now = Utc::now().to_rfc3339();
     let mut alerts: Vec<String> = Vec::new();
     for p in &positions {
@@ -1232,8 +2026,8 @@ async fn api_pulse(State(st): State<Arc<AppState>>) -> Response {
         ),
         "Two-layer accounting & OCO guard active.",
         &format!(
-            "Daily loss limit {}%, max drawdown {}%.",
-            profile.daily_loss_stop_pct, profile.max_drawdown_pct
+            "Daily loss limit {:.1}%, max drawdown {:.1}%.",
+            eff_daily_stop, eff_max_dd
         ),
         "HALAL_PASS",
         20,
@@ -1428,13 +2222,28 @@ async fn fetch_tickers_for_snapshot(
 
 /// Syncs REAL Binance Testnet or Live Spot balances + tickers into the ledger and records equity snapshot.
 async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
-    let creds = match st.vault.get_active_binance_credentials() {
-        Ok(Some(c)) => c,
+    let profile = st.ledger.get_profile().unwrap_or_default();
+    let is_testnet = profile.account_environment != "live";
+    let env_str = profile.account_environment.clone();
+    let creds = match st.vault.get_binance_credentials_for_mode(is_testnet) {
+        Ok(Some((ak, sk))) => (ak, sk, is_testnet),
         Ok(None) => {
+            let label = if is_testnet {
+                "Binance Testnet"
+            } else {
+                "Official Binance"
+            };
+            st.record_auto_sync(
+                false,
+                &env_str,
+                "awaiting_api_key",
+                &format!("No {label} API key connected yet."),
+                None,
+            );
             return Json(json!({
                 "ok": false,
                 "connected": false,
-                "error": "No Binance Spot or Testnet API key connected yet. Add one in Account -> Exchange Connections."
+                "error": format!("No {label} API key connected yet. Add one in Account -> Exchange Connections.")
             }))
             .into_response();
         }
@@ -1456,30 +2265,62 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
                 .ledger
                 .sync_live_binance_balances(&snap, &tickers, usd_to_aed);
             if let Ok((pos_n, eq_usd)) = sync_summary {
+                let now_iso = Utc::now().to_rfc3339();
+                st.record_auto_sync(
+                    true,
+                    &env_str,
+                    "synced",
+                    &format!("Synced {pos_n} active Spot holdings cleanly."),
+                    Some(&now_iso),
+                );
                 let disp_cur = st
                     .ledger
                     .get_profile()
                     .map(|pr| pr.display_currency)
                     .unwrap_or_else(|_| "USD".to_string());
                 let disp_rate = *fx.rates.get(&disp_cur).unwrap_or(&1.0);
+                let net_display = if is_testnet {
+                    "Binance Testnet"
+                } else {
+                    "Binance Official Spot"
+                };
                 let _ = st.ledger.record_decision(
                     "BINANCE",
                     "SYNCED",
                     if is_testnet { "testnet" } else { "live" },
                     &format!(
                         "Synced {} ({} positions, {:.2} {} equity)",
-                        snap.network,
+                        net_display,
                         pos_n,
                         eq_usd * disp_rate,
                         disp_cur
                     ),
-                    "Verified live Spot balances directly from Binance API using encrypted Vault credentials.",
-                    &snap.note,
+                    "Verified live Spot balances directly from Binance using encrypted local credentials.",
+                    &format!(
+                        "{} verified: {} non-zero Spot assets synced.",
+                        net_display,
+                        snap.balances.len()
+                    ),
                     "Withdrawals-disabled & Spot-only permissions confirmed.",
                     "Zero API credentials exposed to Aras AI.",
                     "HALAL_PASS",
                     80,
                 );
+            }
+            if profile.ai_mode == "autonomous" {
+                if let Ok(cal) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    recalibrate_live(&st.ledger, &st.vault, &st.brain),
+                )
+                .await
+                {
+                    st.brain
+                        .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+                }
+            } else {
+                let cal = resolve_current_calibration(&st.ledger, &st.vault);
+                st.brain
+                    .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
             }
             st.broadcast_event(json!({
                 "type": "state_changed",
@@ -1496,11 +2337,15 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({"ok": false, "connected": false, "error": e})),
-        )
-            .into_response(),
+        Err(e) => {
+            let clean_err = format_binance_user_error(&e, is_testnet);
+            st.record_auto_sync(true, &env_str, "error", &clean_err, None);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok": false, "connected": false, "error": clean_err})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1521,6 +2366,106 @@ async fn api_vault_status(State(st): State<Arc<AppState>>) -> Response {
             Json(json!({"ok": false, "error": e})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyPreviewReq {
+    provider: String,
+    api_key: String,
+    api_secret: Option<String>,
+}
+
+fn build_snapshot_from_binance_account(
+    snap: &crate::binance::BinanceAccountSnapshot,
+    tickers: &[crate::binance::LiveTickerRow],
+    red_set: &std::collections::HashSet<String>,
+) -> AccountSnapshotView {
+    let price_map: std::collections::HashMap<String, f64> = tickers
+        .iter()
+        .map(|t| (t.symbol.to_ascii_uppercase(), t.price))
+        .collect();
+    let mut free_cash_usd = 0.0_f64;
+    let mut total_pos_usd = 0.0_f64;
+    let mut held_halal_coins: Vec<String> = Vec::new();
+    let mut held_halal_symbols: Vec<String> = Vec::new();
+
+    for b in &snap.balances {
+        let asset = b.asset.trim().to_ascii_uppercase();
+        let qty = b.free.parse::<f64>().unwrap_or(0.0) + b.locked.parse::<f64>().unwrap_or(0.0);
+        if !qty.is_finite() || qty <= 0.0 {
+            continue;
+        }
+        if matches!(asset.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
+            free_cash_usd += qty;
+            continue;
+        }
+        let sym = format!("{asset}USDT");
+        if let Some(&px) = price_map.get(&sym) {
+            let val_usd = qty * px;
+            if val_usd >= 0.50 {
+                total_pos_usd += val_usd;
+                if !red_set.contains(&sym) {
+                    if !held_halal_coins.contains(&asset) {
+                        held_halal_coins.push(asset);
+                    }
+                    if !held_halal_symbols.contains(&sym) {
+                        held_halal_symbols.push(sym);
+                    }
+                }
+            }
+        }
+    }
+    let total_usd = ((free_cash_usd + total_pos_usd) * 100.0).round() / 100.0;
+    let free_cash_usd = (free_cash_usd * 100.0).round() / 100.0;
+    let suggested_budgets = build_suggested_budgets(total_usd);
+    AccountSnapshotView {
+        connected: true,
+        total_usd,
+        free_cash_usd,
+        held_halal_coins,
+        held_halal_symbols,
+        suggested_budgets,
+    }
+}
+
+async fn api_vault_verify_preview(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<VerifyPreviewReq>,
+) -> Response {
+    let prov_norm = req.provider.trim().to_ascii_lowercase();
+    let sec = req.api_secret.as_deref().unwrap_or("").trim();
+    let outcome = verify_binance_credentials_detailed(&prov_norm, &req.api_key, sec, true).await;
+    if outcome.all_passed {
+        let is_testnet = prov_norm == "binance_testnet" || prov_norm == "testnet";
+        let acct_snap = if let Some(ref snap) = outcome.binance_account {
+            let tickers = fetch_tickers_for_snapshot(snap, is_testnet).await;
+            let reds = st.ledger.red_symbols();
+            Some(build_snapshot_from_binance_account(snap, &tickers, &reds))
+        } else {
+            None
+        };
+        Json(json!({
+            "ok": true,
+            "all_passed": true,
+            "checks": outcome.checks,
+            "account_snapshot": acct_snap,
+            "verification_note": outcome.verification_note
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "all_passed": false,
+                "code": "VERIFICATION_FAILED",
+                "error": outcome.verification_note,
+                "checks": outcome.checks,
+                "account_snapshot": null
+            })),
+        )
+            .into_response()
     }
 }
 
@@ -1546,12 +2491,21 @@ async fn api_vault_store(
             .map(|s| s.trim().len() >= 12)
             .unwrap_or(false);
         if !sec_ok {
+            let mut checks = ApiVerificationChecks::all_pending(
+                "Enter both Binance API Key and API Secret before verifying.",
+            );
+            checks.connection_read = ApiCheckItem {
+                status: "fail".to_string(),
+                detail: "Both Binance API Key and API Secret (at least 12 characters) are required.".to_string(),
+            };
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({
                     "ok": false,
                     "code": "API_SECRET_REQUIRED",
-                    "error": "Both Binance API Key and API Secret (>= 12 characters) are required for Spot account access."
+                    "error": "Both Binance API Key and API Secret (>= 12 characters) are required for Spot account access.",
+                    "checks": checks,
+                    "account_snapshot": null
                 })),
             )
                 .into_response();
@@ -1559,7 +2513,7 @@ async fn api_vault_store(
     }
     match st
         .vault
-        .store_secret(
+        .store_secret_checked(
             &req.provider,
             req.label.as_deref(),
             &req.api_key,
@@ -1569,23 +2523,121 @@ async fn api_vault_store(
         .await
     {
         Ok(res) => {
+            let is_binance_active = matches!(prov_norm.as_str(), "binance" | "binance_testnet")
+                && res.handle.status == "ACTIVE_AIRGAPPED";
+            let is_testnet_prov = prov_norm == "binance_testnet";
+
+            // Immediately sync verified live balances into the ledger so Step 4 shows real holdings & budgets!
+            let mut synced_snap_view: Option<AccountSnapshotView> = None;
+            if let Some(ref binance_snap) = res.binance_account {
+                let tickers = fetch_tickers_for_snapshot(binance_snap, is_testnet_prov).await;
+                let fx = st.brain.get_fx_rates(false).await;
+                let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+                if let Ok((pos_n, _)) = st
+                    .ledger
+                    .sync_live_binance_balances(binance_snap, &tickers, usd_to_aed)
+                {
+                    let now_iso = Utc::now().to_rfc3339();
+                    st.record_auto_sync(
+                        true,
+                        if is_testnet_prov { "testnet" } else { "live" },
+                        "synced",
+                        &format!("Synced {pos_n} active Spot holdings cleanly."),
+                        Some(&now_iso),
+                    );
+                }
+                let reds = st.ledger.red_symbols();
+                synced_snap_view = Some(build_snapshot_from_binance_account(
+                    binance_snap,
+                    &tickers,
+                    &reds,
+                ));
+            } else if is_binance_active {
+                let stored_env = if is_testnet_prov { "testnet" } else { "live" };
+                let cur_env = st
+                    .ledger
+                    .get_profile()
+                    .map(|p| p.account_environment)
+                    .unwrap_or_else(|_| "testnet".to_string());
+                if cur_env == stored_env {
+                    st.record_auto_sync(
+                        true,
+                        stored_env,
+                        "pending",
+                        "Auto-sync armed (runs every 60s)",
+                        None,
+                    );
+                }
+            }
+
+            let autonomous_state = if is_binance_active && req.verify_live {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    recalibrate_live(&st.ledger, &st.vault, &st.brain),
+                )
+                .await
+                {
+                    Ok(cal) => {
+                        st.brain.invalidate_briefing_cache();
+                        cal
+                    }
+                    Err(_) => sync_calibration_after_key_change(&st.ledger, &st.vault),
+                }
+            } else {
+                let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+                if is_binance_active && cal.status == "active" {
+                    let st_bg = Arc::clone(&st);
+                    tokio::spawn(async move {
+                        let fresh =
+                            recalibrate_live(&st_bg.ledger, &st_bg.vault, &st_bg.brain).await;
+                        st_bg
+                            .brain
+                            .sync_aras_operational_memory(&st_bg.ledger, &st_bg.vault, &fresh);
+                        st_bg.brain.invalidate_briefing_cache();
+                        st_bg.broadcast_event(json!({
+                            "type": "state_changed",
+                            "reason": "autonomous_calibration",
+                            "ts_iso": Utc::now().to_rfc3339()
+                        }));
+                    });
+                }
+                cal
+            };
+
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &autonomous_state);
+
+            let account_snapshot = synced_snap_view
+                .unwrap_or_else(|| autonomous_state.account_snapshot.clone());
+
             st.broadcast_event(json!({
                 "type": "state_changed",
-                "reason": "vault_update",
+                "reason": if is_binance_active { "autonomous_calibration" } else { "vault_update" },
                 "ts_iso": Utc::now().to_rfc3339()
             }));
+            let state_json = st.build_state_json().await.ok();
             Json(json!({
                 "ok": true,
                 "handle": res.handle,
                 "spot_only": res.spot_only,
                 "withdrawals_disabled": res.withdrawals_disabled,
-                "verification_note": res.verification_note
+                "verification_note": res.verification_note,
+                "checks": res.checks,
+                "account_snapshot": account_snapshot,
+                "autonomous_state": autonomous_state,
+                "state": state_json
             }))
             .into_response()
         }
-        Err(e) => (
+        Err((e, checks)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": e})),
+            Json(json!({
+                "ok": false,
+                "code": "VERIFICATION_FAILED",
+                "error": e,
+                "checks": checks,
+                "account_snapshot": null
+            })),
         )
             .into_response(),
     }
@@ -1599,62 +2651,66 @@ async fn api_vault_delete(
         Ok(_) => {
             let mut auto_paused = false;
             if let Ok(prof) = st.ledger.get_profile() {
-                if !prof.bot_paused {
-                    let (has_testnet, has_mainnet) = st
-                        .vault
-                        .has_binance_keys_by_network()
-                        .unwrap_or((false, false));
-                    let missing = if prof.execution_mode == "testnet" {
-                        !has_testnet
-                    } else {
-                        !has_mainnet
+                let (has_testnet, has_mainnet) = st
+                    .vault
+                    .has_binance_keys_by_network()
+                    .unwrap_or((false, false));
+                let missing = if prof.account_environment == "testnet" {
+                    !has_testnet
+                } else {
+                    !has_mainnet
+                };
+                if missing {
+                    st.record_auto_sync(
+                        false,
+                        &prof.account_environment,
+                        "awaiting_api_key",
+                        "Connect a verified Binance API key to enable automatic 60-second balance sync.",
+                        None,
+                    );
+                }
+                if !prof.bot_paused && missing {
+                    let pause_req = UpdateProfileRequest {
+                        bot_paused: Some(true),
+                        ..Default::default()
                     };
-                    if missing {
-                        let pause_req = UpdateProfileRequest {
-                            onboarding_completed: None,
-                            user_name: None,
-                            display_currency: None,
-                            theme_mode: None,
-                            execution_mode: None,
-                            autonomy_mode: None,
-                            keep_awake_enabled: None,
-                            auto_net_refresh_enabled: None,
-                            practice_budget_usd: None,
-                            bot_paused: Some(true),
-                            max_coin_alloc_pct: None,
-                            daily_loss_stop_pct: None,
-                            max_drawdown_pct: None,
-                            reserve_cash_pct: None,
-                            shariah_strictness: None,
-                            nisab_standard: None,
-                            hawl_day: None,
-                            cycle_coins: None,
-                            watchlist_coins: None,
+                    if st.ledger.update_profile(&pause_req).is_ok() {
+                        auto_paused = true;
+                        let env_label = if prof.account_environment == "live" {
+                            "Official Binance"
+                        } else {
+                            "Binance Testnet"
                         };
-                        if st.ledger.update_profile(&pause_req).is_ok() {
-                            auto_paused = true;
-                            let _ = st.ledger.record_decision(
-                                "ACCOUNT",
-                                "STAND_DOWN",
-                                &prof.execution_mode,
-                                "Automation auto-paused after API key deletion",
-                                "Active Binance API key for this mode was removed; zero orders can run until reconnected.",
-                                &format!("Mode: {}", prof.execution_mode),
-                                "Deterministic <1ms Shariah pre-trade veto active.",
-                                "Connect an API key + secret to re-arm automation.",
-                                "HALAL_PASS",
-                                10,
-                            );
-                        }
+                        let _ = st.ledger.record_decision(
+                            "ACCOUNT",
+                            "STAND_DOWN",
+                            &prof.account_environment,
+                            "Automation auto-paused after API key deletion",
+                            "Active Binance API key for this environment was removed; zero orders can run until reconnected.",
+                            &format!("Environment: {env_label}"),
+                            "Deterministic <1ms Shariah pre-trade veto active.",
+                            "Connect an API key + secret to re-arm automation.",
+                            "HALAL_PASS",
+                            10,
+                        );
                     }
                 }
             }
+            let autonomous_state = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &autonomous_state);
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "vault_update",
                 "ts_iso": Utc::now().to_rfc3339()
             }));
-            Json(json!({"ok": true, "deleted_id": id, "auto_paused": auto_paused})).into_response()
+            Json(json!({
+                "ok": true,
+                "deleted_id": id,
+                "auto_paused": auto_paused,
+                "autonomous_state": autonomous_state
+            }))
+            .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2228,7 +3284,11 @@ async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
 }
 
 async fn api_testnet_status(State(st): State<Arc<AppState>>) -> Response {
-    match TestnetLab::open(st.vault.vault_dir()).and_then(|lab| lab.status(&st.vault)) {
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    match TestnetLab::open(st.vault.vault_dir())
+        .and_then(|lab| lab.status_with_context(&st.ledger, &st.vault, usd_to_aed))
+    {
         Ok(status) => (StatusCode::OK, Json(json!(status))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2239,6 +3299,23 @@ async fn api_testnet_status(State(st): State<Arc<AppState>>) -> Response {
 }
 
 async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
+    let has_testnet = st
+        .vault
+        .has_binance_keys_by_network()
+        .map(|(t, _)| t)
+        .unwrap_or(false);
+    if !has_testnet {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "TESTNET_KEY_REQUIRED",
+                "required_provider": "binance_testnet",
+                "error": "Connect a verified Binance Testnet API key before running Practice Lab cycles."
+            })),
+        )
+            .into_response();
+    }
     let _guard = st.lab_cycle_gate.lock().await;
     let lab = match TestnetLab::open(st.vault.vault_dir()) {
         Ok(l) => l,
@@ -2252,11 +3329,14 @@ async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
     };
     match lab.run_cycle(&st.ledger, &st.vault, &st.brain).await {
         Ok(status) => {
+            let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
             st.brain.invalidate_briefing_cache();
             let note = format!(
                 "Practice Lab cycle #{} completed ({} mode, Gen {}): Evolving {:+.2}% ({} open) vs Frozen {:+.2}% and BTC {:+.2}%.",
                 status.cycles_completed,
-                status.autonomy_mode,
+                status.ai_mode,
                 status.evolution_generation,
                 status.evolving.return_pct,
                 status.evolving.open_positions,
@@ -2281,6 +3361,7 @@ async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
 }
 
 async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
+    let _guard = st.lab_cycle_gate.lock().await;
     let lab = match TestnetLab::open(st.vault.vault_dir()) {
         Ok(l) => l,
         Err(e) => {
@@ -2291,21 +3372,29 @@ async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
                 .into_response()
         }
     };
-    let mut candles = std::collections::HashMap::new();
-    for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT", "AVAXUSDT", "DOTUSDT", "HBARUSDT"] {
-        let pts = fetch_spot_candles_ohlcv(sym, "1W", false).await;
-        if pts.len() >= 72 {
-            candles.insert(sym.to_string(), pts);
-        }
-    }
-    let now = Utc::now().to_rfc3339();
-    match lab.evolve_strategies_oos(&candles, &now) {
-        Ok(promoted) => match lab.status(&st.vault) {
-            Ok(status) => (
-                StatusCode::OK,
-                Json(json!({ "ok": true, "promoted": promoted, "status": status })),
-            )
-                .into_response(),
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    match lab.run_evolution_pass(&st.ledger, &st.vault, &st.brain).await {
+        Ok(report) => match lab.status_with_context(&st.ledger, &st.vault, usd_to_aed) {
+            Ok(status) => {
+                st.broadcast_event(json!({
+                    "type": "state_changed",
+                    "reason": "strategy_evolution",
+                    "ts_iso": Utc::now().to_rfc3339()
+                }));
+                let state_json = st.build_state_json().await.ok();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "promoted": report.promoted_count,
+                        "report": report,
+                        "status": status,
+                        "state": state_json
+                    })),
+                )
+                    .into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "ok": false, "error": e })),
@@ -2313,7 +3402,7 @@ async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
                 .into_response(),
         },
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e })),
         )
             .into_response(),
@@ -2585,7 +3674,7 @@ mod tests {
         assert!(csv_body.starts_with("id,timestamp_utc,layer,type,symbol"));
 
         // 8. API Key Activation Guardrails, CMM Trained Embedded Weights & Personalization Memory
-        assert_eq!(health["db_schema_version"], 5);
+        assert_eq!(health["db_schema_version"], 6);
         let cmm_resp: Value = client
             .get(format!("{base}/api/cmm/status"))
             .send()
@@ -2622,7 +3711,156 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(missing_sec_resp.status().as_u16(), 400);
 
-        // Storing valid Testnet Key + Secret enables activation, and deleting auto-pauses
+        // 8b. Dynamic Autonomous Calibration, Explore Mode, Per-Check Verification & Aras Operational Memory
+        let state_before_key: Value = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(state_before_key["explore_mode"], true);
+        assert_eq!(state_before_key["setup_wizard_visible"], true);
+        assert_eq!(state_before_key["active_positions"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(state_before_key["auto_sync_status"]["interval_secs"], 60);
+        assert_eq!(state_before_key["autonomous_state"]["status"], "awaiting_api_key");
+        assert_eq!(state_before_key["autonomous_state"]["regime"], "Awaiting Exchange Key");
+        assert!(state_before_key["autonomous_state"]["signals"]["avg_rsi_14"].is_number());
+        assert!(state_before_key["autonomous_state"]["recommended_coins"].is_array());
+        assert_eq!(state_before_key["account_snapshot"]["connected"], false);
+
+        // Round 3 Server-Side Gates without API key:
+        // a) Practice Lab cycle MUST fail closed with TESTNET_KEY_REQUIRED
+        let lab_cycle_fail = client
+            .post(format!("{base}/api/testnet/cycle"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(lab_cycle_fail.status().as_u16(), 400);
+        let lab_cycle_err: Value = lab_cycle_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(lab_cycle_err["code"], "TESTNET_KEY_REQUIRED");
+
+        // b) Setting Practice Lab budget without Testnet key MUST fail closed
+        let budget_fail = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "practice_budget_usd": 5000.0 }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(budget_fail.status().as_u16(), 400);
+        let budget_err: Value = budget_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(budget_err["code"], "TESTNET_KEY_REQUIRED");
+
+        // c) Switching account_environment to Live without Live key MUST fail closed
+        let env_fail = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "account_environment": "live" }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(env_fail.status().as_u16(), 400);
+        let env_err: Value = env_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(env_err["code"], "API_KEY_REQUIRED");
+
+        // d) Modifying manual risk sliders while ai_mode == autonomous MUST fail closed
+        let slider_lock_fail = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "max_coin_alloc_pct": 22.0 }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(slider_lock_fail.status().as_u16(), 400);
+        let slider_err: Value = slider_lock_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(slider_err["code"], "AUTONOMOUS_LIMITS_LOCKED");
+
+        // e) Coin governance: Autonomous double-confirm on pin/exclude + restore
+        let pin_prompt: Value = client
+            .post(format!("{base}/api/coins/pin"))
+            .json(&json!({ "symbol": "BTCUSDT", "confirmed": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(pin_prompt["requires_confirmation"], true);
+
+        let pin_ok: Value = client
+            .post(format!("{base}/api/coins/pin"))
+            .json(&json!({ "symbol": "BTCUSDT", "confirmed": true }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(pin_ok["pinned"], true);
+
+        let excl_ok: Value = client
+            .post(format!("{base}/api/coins/exclude"))
+            .json(&json!({ "symbol": "SOLUSDT", "confirmed": true }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(excl_ok["excluded"], true);
+
+        let rest_ok: Value = client
+            .post(format!("{base}/api/coins/restore"))
+            .json(&json!({ "symbol": "SOLUSDT" }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(rest_ok["restored"], true);
+
+        // f) Notifications endpoint works cleanly
+        let notif_resp: Value = client
+            .get(format!("{base}/api/notifications"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(notif_resp["ok"], true);
+        assert!(notif_resp["notifications"].is_array());
+
+        // Policy refusal on WITHDRAW_ENABLED must return HTTP 400 with exact per-check fail/pass
+        let bad_wd_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance",
+                "label": "Unsafe Key",
+                "api_key": "KEY_WITHDRAW_ENABLED_1234567890ABCDEF",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(bad_wd_resp.status().as_u16(), 400);
+        let bad_wd_json: Value = bad_wd_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(bad_wd_json["ok"], false);
+        assert_eq!(bad_wd_json["checks"]["withdrawals_disabled"]["status"], "fail");
+        assert_eq!(bad_wd_json["checks"]["margin_disabled"]["status"], "pass");
+
+        let recal_no_key_resp = client
+            .post(format!("{base}/api/autonomous/recalibrate"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(recal_no_key_resp.status().as_u16(), 200);
+        let recal_no_key: Value = recal_no_key_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(recal_no_key["ok"], true);
+        assert_eq!(recal_no_key["autonomous_state"]["status"], "awaiting_api_key");
+
+        // Storing valid Testnet Key + Secret (verify_live=false -> checks MUST be "pending", never fake "pass")
         let ok_store: Value = client
             .post(format!("{base}/api/vault/store"))
             .json(&json!({
@@ -2639,15 +3877,107 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(ok_store["ok"], true);
+        assert_eq!(ok_store["checks"]["connection_read"]["status"], "pending");
+        assert_eq!(ok_store["autonomous_state"]["status"], "active");
         let tn_handle_id = ok_store["handle"]["id"]
             .as_str()
             .unwrap_or("")
             .to_string();
         assert!(!tn_handle_id.is_empty());
 
+        let state_with_key: Value = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(state_with_key["explore_mode"], false);
+        assert_eq!(state_with_key["setup_wizard_visible"], false);
+        assert_eq!(state_with_key["autonomous_state"]["status"], "active");
+        assert_eq!(state_with_key["auto_sync_status"]["enabled"], true);
+        assert_eq!(state_with_key["auto_sync_status"]["last_result"], "pending");
+        assert!(state_with_key["autonomous_state"]["signals"]["shariah_compliant_count"].as_u64().unwrap_or(0) > 0);
+
+        // Spot buy decision headline uses plain English ("Spot Buy"), never raw snake_case ("spot_buy")
+        let spot_buy_res: Value = client
+            .post(format!("{base}/api/ledger/entry"))
+            .json(&json!({
+                "tx_type": "spot_buy",
+                "symbol": "BTCUSDT",
+                "qty_fmt": "0.01000000",
+                "price_aed": "250000.0000",
+                "amount_aed": "2500.0000",
+                "fee_aed": "2.5000",
+                "note": "Halal Spot DCA entry"
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(spot_buy_res["ok"], true);
+        let decs_after_buy = spot_buy_res["state"]["decisions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            decs_after_buy.iter().any(|d| d["headline"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Spot Buy BTCUSDT")),
+            "expected plain-English Spot Buy headline in decisions: {decs_after_buy:?}"
+        );
+        assert!(
+            decs_after_buy.iter().all(|d| !d["headline"]
+                .as_str()
+                .unwrap_or("")
+                .contains("spot_buy")),
+            "raw snake_case spot_buy must never leak into decisions"
+        );
+        // Verify Aras AI operational user_memories synced cleanly!
+        let mems_after_key = state_with_key["user_memories"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(mems_after_key.iter().any(|m| m["key"] == "aras_operating_mode"));
+        assert!(mems_after_key.iter().any(|m| m["key"] == "aras_risk_authority"));
+        assert!(mems_after_key.iter().any(|m| m["key"] == "aras_account_status"));
+
+        // Switching Manual -> Autonomous updates aras_risk_authority memory cleanly
+        let to_manual: Value = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "autonomy_mode": "manual", "max_coin_alloc_pct": 12.0, "reserve_cash_pct": 25.0 }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(to_manual["ok"], true);
+        let manual_auth = to_manual["state"]["user_memories"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|m| m["key"] == "aras_risk_authority"))
+            .and_then(|m| m["value"].as_str())
+            .unwrap_or("");
+        assert!(manual_auth.contains("Manual Limits"), "got: {manual_auth}");
+
+        // Advisory mode strictly refuses arming automation
+        let adv_arm = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "ai_mode": "advisory", "bot_paused": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(adv_arm.status().as_u16(), 400);
+        let adv_err: Value = adv_arm.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(adv_err["code"], "ADVISORY_READ_ONLY");
+
         let unpause_ok = client
             .post(format!("{base}/api/profile"))
-            .json(&json!({ "execution_mode": "testnet", "bot_paused": false }))
+            .json(&json!({ "account_environment": "testnet", "ai_mode": "manual", "bot_paused": false }))
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -2663,6 +3993,18 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(del_resp["ok"], true);
         assert_eq!(del_resp["auto_paused"], true);
+        assert_eq!(del_resp["autonomous_state"]["status"], "awaiting_api_key");
+
+        let state_after_del: Value = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(state_after_del["explore_mode"], true);
+        assert_eq!(state_after_del["autonomous_state"]["status"], "awaiting_api_key");
 
         let mem_set: Value = client
             .post(format!("{base}/api/user-memory"))

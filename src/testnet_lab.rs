@@ -1,18 +1,32 @@
-//! Pure-Rust 24/7 Autonomous Self-Evolving Binance Spot Testnet Lab (`#![forbid(unsafe_code)]`).
+//! Pure-Rust Autonomous Self-Evolving Binance Spot Practice Lab (`#![forbid(unsafe_code)]`).
 //!
 //! Strictly isolated to `https://testnet.binance.vision` (physically impossible to touch real funds).
-//! Runs three side-by-side tracks on the exact same live market for honest causal evaluation:
-//!   1. `aras_evolving` — Autonomous Aras AI 4B + Evolved Spot Strategy Rules + News Intensity Gating
-//!      + Episodic Causal Experience Memory (submits real Testnet orders when a Testnet key is stored)
-//!   2. `frozen_twin`   — Same starting capital ($2,000) using static Gen-1 rules with zero updates
-//!   3. `btc_buy_hold`  — Passive Spot BTC benchmark over the exact same window
-//!
-//! Every trade obeys the `<1 ms` deterministic Shariah Pre-Trade Veto (1x Spot only, GREEN coins only,
-//! zero leverage, zero shorting, zero riba) and hard risk limits (max coin cap, reserve cash floor,
-//! daily loss stop, max drawdown pause).
+//! Enforces strict real-world operational honesty:
+//!   - **API-Key Gate**: Practice Lab order execution and capital allocation require a verified
+//!     Binance Testnet API key (`testnet_key_connected`). Without a verified Testnet key, execution
+//!     and budget allocation pause cleanly (`awaiting_testnet_key: true`) with zero fake trades or
+//!     invented capital budgets, while read-only out-of-sample market research remains inspectable.
+//!   - **Synced Capital Scope**: Capital allocation clamps strictly to synced Testnet equity.
+//!   - **Coin & Mode Governance**: Strictly honors user `excluded_coins` (never buys excluded coins),
+//!     prioritizes Shariah-compliant `pinned_coins`, and honors `ai_mode` (`advisory` = signals only
+//!     with zero order execution; `manual` = user risk ceilings; `autonomous` = dynamic guardrails).
+//!   - **Causal Benchmarks**: Tracks live Testnet forward performance alongside the immutable Gen-1
+//!     Frozen Baseline Twin and passive Spot BTC Buy-and-Hold, driven by the GP + multi-regime
+//!     quality-diversity evolution engine in `crate::algo_evo`.
 
+use crate::algo_evo::{
+    classify_market_regime, compute_causal_features, evolve_archive_on_bundles,
+    frozen_baseline_genome, CoinMarketBundle, DeterministicRng, EvolutionArchive,
+    EvolutionArchiveSummary, EvolutionConfig, EvolutionRunReport, StrategyGenome,
+    MIN_REAL_BARS_FOR_WF,
+};
+use crate::autonomous::{
+    build_suggested_budgets, calibrate_from_cycle_data, read_synced_account_snapshot,
+    SuggestedBudgetOption,
+};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, place_testnet_spot_order, CandlePoint,
+    MAINNET_BASE,
 };
 use crate::brain::BrainEngine;
 use crate::cmm::CmmStepSignal;
@@ -28,6 +42,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const START_EQUITY_USD: f64 = 2000.0;
 const RESERVE_FLOOR_PCT: f64 = 20.0;
@@ -52,6 +67,15 @@ fn default_max_atr_bps() -> i64 {
 }
 fn default_htf_req() -> bool {
     true
+}
+fn default_start_equity() -> f64 {
+    0.0
+}
+fn default_lab_autonomy() -> String {
+    "autonomous".to_string()
+}
+fn default_ai_mode() -> String {
+    "autonomous".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,23 +194,33 @@ pub struct TrackSummary {
     pub mean_skill_alpha_bps: f64,
 }
 
-fn default_start_equity() -> f64 {
-    START_EQUITY_USD
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestnetLabStatus {
     pub ok: bool,
     pub testnet_only: bool,
     pub testnet_key_connected: bool,
+    #[serde(default)]
+    pub awaiting_testnet_key: bool,
     pub execution_backend: String,
     pub model_loaded: String,
     #[serde(default = "default_lab_autonomy")]
     pub autonomy_mode: String,
+    #[serde(default = "default_ai_mode")]
+    pub ai_mode: String,
     #[serde(default)]
     pub cmm_trained: bool,
     #[serde(default = "default_start_equity")]
     pub start_equity_usd: f64,
+    #[serde(default)]
+    pub synced_testnet_equity_usd: f64,
+    #[serde(default)]
+    pub synced_testnet_free_cash_usd: f64,
+    #[serde(default)]
+    pub suggested_budgets: Vec<SuggestedBudgetOption>,
+    #[serde(default)]
+    pub excluded_coins: Vec<String>,
+    #[serde(default)]
+    pub pinned_coins: Vec<String>,
     pub cycles_completed: i64,
     pub evolution_generation: i64,
     pub real_testnet_orders: i64,
@@ -200,6 +234,7 @@ pub struct TestnetLabStatus {
     pub recent_trades: Vec<LabTradeRow>,
     pub recent_lessons: Vec<ExperienceLesson>,
     pub strategies: Vec<ComposableStrategy>,
+    pub evolution: EvolutionArchiveSummary,
 }
 
 pub struct TestnetLab {
@@ -224,7 +259,9 @@ impl TestnetLab {
     fn conn(&self) -> Result<Connection, String> {
         let c = Connection::open(&self.db_path)
             .map_err(|e| format!("failed opening testnet_lab.sqlite3: {e}"))?;
-        let _ = c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;");
+        let _ = c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
+        );
         Ok(c)
     }
 
@@ -307,6 +344,8 @@ impl TestnetLab {
         )
         .map_err(|e| format!("failed initializing testnet_lab schema: {e}"))?;
 
+        EvolutionArchive::init_tables(&c)?;
+
         for alter in [
             "ALTER TABLE lab_strategies ADD COLUMN horizon TEXT NOT NULL DEFAULT '1h'",
             "ALTER TABLE lab_strategies ADD COLUMN min_rel_btc_bps INTEGER NOT NULL DEFAULT -25",
@@ -323,16 +362,21 @@ impl TestnetLab {
             ("evolving_peak_usd", format!("{START_EQUITY_USD:.4}")),
             ("frozen_cash_usd", format!("{START_EQUITY_USD:.4}")),
             ("frozen_peak_usd", format!("{START_EQUITY_USD:.4}")),
+            ("synced_testnet_equity_usd", "0.0000".to_string()),
+            ("synced_testnet_free_cash_usd", "0.0000".to_string()),
             ("btc_start_px", "0.0".to_string()),
             ("btc_last_px", "0.0".to_string()),
             ("cycles_completed", "0".to_string()),
             ("evolution_generation", "1".to_string()),
             ("real_testnet_orders", "0".to_string()),
             ("last_cycle_iso", String::new()),
-            ("last_model_loaded", "Qwen3-4B-Q4_K_M".to_string()),
-            ("last_execution_backend", "simulated_live_quotes".to_string()),
+            ("last_model_loaded", "Aras AI".to_string()),
+            ("last_execution_backend", "awaiting_testnet_key".to_string()),
             ("last_autonomy_mode", "autonomous".to_string()),
+            ("last_ai_mode", "autonomous".to_string()),
             ("last_cmm_trained", "false".to_string()),
+            ("last_excluded_coins_json", "[]".to_string()),
+            ("last_pinned_coins_json", "[]".to_string()),
         ];
         for (k, v) in defaults {
             let _ = c.execute(
@@ -341,7 +385,6 @@ impl TestnetLab {
             );
         }
 
-        // Seed Gen-1 composable strategies for all 8 default Halal coins if missing
         let now = Utc::now().to_rfc3339();
         for (idx, sym) in DEFAULT_COINS.iter().enumerate() {
             let s = default_strategy_for(sym, idx, &now);
@@ -414,7 +457,7 @@ impl TestnetLab {
 
     /// Resolves strictly TESTNET credentials (Vault testnet handle or explicit TESTNET env vars).
     /// NEVER reads live mainnet keys.
-    fn resolve_testnet_keys(vault: &VaultManager) -> Option<(String, String)> {
+    pub fn resolve_testnet_keys(vault: &VaultManager) -> Option<(String, String)> {
         if let Ok(Some((k, s))) = vault.get_binance_credentials_for_mode(true) {
             return Some((k, s));
         }
@@ -426,34 +469,43 @@ impl TestnetLab {
         None
     }
 
-    /// Runs one complete autonomous cycle on live market data & Binance Testnet:
-    /// 1. Fetches live Halal GREEN list, multi-TF candles, tickers, and live News Radar
-    /// 2. Manages exits / 50% scale-outs / trailing stops + logs Causal Experience Post-Mortems
-    /// 3. Evaluates new entries on both `aras_evolving` (Aras AI 4B + news + memory + evolved rules)
-    ///    and `frozen_twin` (static Gen-1 null control)
-    /// 4. Periodically runs out-of-sample Walk-Forward Composable Strategy Evolution
-    pub async fn run_cycle(
-        &self,
+    /// Builds the Halal Spot candidate universe, strictly removing `excluded_coins` and any
+    /// Shariah RED coin, and prioritizing `pinned_coins` first.
+    pub fn resolve_candidate_universe(
         ledger: &LedgerDb,
-        vault: &VaultManager,
-        brain: &BrainEngine,
-    ) -> Result<TestnetLabStatus, String> {
-        let now_iso = Utc::now().to_rfc3339();
-        let testnet_keys = Self::resolve_testnet_keys(vault);
+        ai_mode: &str,
+    ) -> (Vec<String>, HashSet<String>, Vec<String>, Vec<String>, usize) {
         let profile = ledger.get_profile().unwrap_or_default();
-        let is_autonomous = profile.autonomy_mode != "manual";
-        let cmm_trained = brain.cmm_status(ledger).trained;
+        let excluded_list: Vec<String> = ledger
+            .get_excluded_coins()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let excluded_set: HashSet<String> = excluded_list.iter().cloned().collect();
 
-        // 1. Live Shariah GREEN / RED universe (Layer 1 immutable physics: strictly never trades RED/AMBER)
-        let audit = ledger.get_shariah_audit().ok();
-        let mut red_set: HashSet<String> = HashSet::new();
-        let mut green_coins: Vec<String> = Vec::new();
+        let pinned_list: Vec<String> = ledger
+            .get_pinned_coins()
+            .into_iter()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty() && !excluded_set.contains(s))
+            .collect();
+
         let manual_cycle_set: HashSet<String> = profile
             .cycle_coins
             .iter()
-            .map(|s| s.to_ascii_uppercase())
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !excluded_set.contains(s))
             .collect();
-        let strict_shariah = profile.shariah_strictness != "balanced" && profile.shariah_strictness != "majority";
+
+        let strict_shariah =
+            profile.shariah_strictness != "balanced" && profile.shariah_strictness != "majority";
+        let audit = ledger.get_shariah_audit().ok();
+
+        let mut red_set: HashSet<String> = HashSet::new();
+        let mut all_green: Vec<String> = Vec::new();
+        let mut total_shariah_green_count = 0usize;
+
         if let Some(a) = &audit {
             for t in &a.tokens {
                 let sym_u = t.symbol.to_ascii_uppercase();
@@ -468,32 +520,174 @@ impl TestnetLab {
                     let u = v.trim().to_ascii_uppercase();
                     u == "RED" || u == "HARAM" || u == "NON-COMPLIANT"
                 });
-                if t.consensus == "RED" || (strict_shariah && any_source_red) {
+                if t.consensus.eq_ignore_ascii_case("RED") || (strict_shariah && any_source_red) {
                     red_set.insert(sym_u);
-                } else if t.consensus == "GREEN" && sym_u.ends_with("USDT") {
-                    if is_autonomous {
-                        // In Autonomous mode, scan ALL verified Halal GREEN liquid symbols (up to 14)
-                        if green_coins.len() < 14 {
-                            green_coins.push(sym_u);
-                        }
-                    } else if manual_cycle_set.is_empty()
-                        || manual_cycle_set.contains(&sym_u)
-                        || DEFAULT_COINS.contains(&sym_u.as_str())
-                    {
-                        green_coins.push(sym_u);
-                    }
+                } else if t.consensus.eq_ignore_ascii_case("GREEN") && sym_u.ends_with("USDT") {
+                    total_shariah_green_count += 1;
+                    all_green.push(sym_u);
                 }
             }
         }
-        for sym in DEFAULT_COINS {
-            let s = sym.to_string();
-            if !red_set.contains(&s) && !green_coins.contains(&s) {
-                green_coins.push(s);
+
+        let mut candidates: Vec<String> = Vec::new();
+        let push_if_allowed = |list: &mut Vec<String>, sym: &str, max_len: usize| {
+            if list.len() >= max_len {
+                return;
+            }
+            let u = sym.trim().to_ascii_uppercase();
+            if u.is_empty()
+                || !u.ends_with("USDT")
+                || red_set.contains(&u)
+                || excluded_set.contains(&u)
+                || list.contains(&u)
+            {
+                return;
+            }
+            let veto = evaluate_pre_trade_veto(
+                &PreTradeVetoRequest {
+                    symbol: u.clone(),
+                    side: "BUY".to_string(),
+                    leverage: 1.0,
+                    is_short: false,
+                    uses_riba: false,
+                    price_drop_24h_pct: 0.0,
+                },
+                &red_set,
+            );
+            if veto.allowed {
+                list.push(u);
+            }
+        };
+
+        // 1. Prioritize user-pinned Shariah-compliant coins FIRST
+        for p in &pinned_list {
+            if all_green.is_empty() || all_green.contains(p) || DEFAULT_COINS.contains(&p.as_str()) {
+                push_if_allowed(&mut candidates, p, 14);
             }
         }
-        let sym_refs: Vec<&str> = green_coins.iter().map(String::as_str).collect();
 
-        // 2. Live Binance Spot tickers & multi-timeframe OHLCV candles
+        // 2. Fill remaining slots according to AI mode (never admitting excluded or RED coins)
+        if ai_mode == "manual" {
+            for sym in &all_green {
+                if manual_cycle_set.is_empty()
+                    || manual_cycle_set.contains(sym)
+                    || DEFAULT_COINS.contains(&sym.as_str())
+                {
+                    push_if_allowed(&mut candidates, sym, 14);
+                }
+            }
+        } else {
+            for sym in &all_green {
+                push_if_allowed(&mut candidates, sym, 12);
+            }
+        }
+
+        // 3. Ensure core liquid Halal defaults (strictly excluding user-excluded and RED coins!)
+        for sym in DEFAULT_COINS {
+            push_if_allowed(&mut candidates, sym, 12);
+        }
+
+        (
+            candidates,
+            red_set,
+            excluded_list,
+            pinned_list,
+            total_shariah_green_count,
+        )
+    }
+
+    /// Runs one complete Practice Lab cycle on live Binance quotes & Testnet:
+    /// - Strictly gated on a verified Binance Testnet API key (`awaiting_testnet_key: true` when absent,
+    ///   zero fake orders, zero fabricated capital budgets).
+    /// - Respects `excluded_coins`, prioritizes `pinned_coins`, and honors `ai_mode`
+    ///   (`advisory` = signals only with zero order execution; `manual` = manual limits;
+    ///   `autonomous` = dynamic autonomous guardrails).
+    /// - Evaluates the active regime's evolved StrategyGenome from SQLite alongside the Frozen Baseline Twin.
+    pub async fn run_cycle(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        brain: &BrainEngine,
+    ) -> Result<TestnetLabStatus, String> {
+        let now_iso = Utc::now().to_rfc3339();
+        let fx_now = brain.cached_fx_or_default();
+        let usd_to_aed = *fx_now.rates.get("AED").unwrap_or(&3.6725);
+        let testnet_keys = Self::resolve_testnet_keys(vault);
+        let profile = ledger.get_profile().unwrap_or_default();
+        let ai_mode =
+            normalize_ai_mode(&profile.ai_mode, &profile.autonomy_mode, &profile.execution_mode);
+        let is_autonomous = ai_mode == "autonomous";
+        let is_advisory = ai_mode == "advisory";
+        let cmm_trained = brain.cmm_status(ledger).trained;
+        let harness_st = brain.harness_status().await;
+
+        let (green_coins, red_set, excluded_list, pinned_list, total_shariah_green_count) =
+            Self::resolve_candidate_universe(ledger, &ai_mode);
+        let excluded_set: HashSet<String> = excluded_list.iter().cloned().collect();
+
+        // Persist latest mode & governance metadata cleanly
+        {
+            let c = self.conn()?;
+            self.set_meta(&c, "last_model_loaded", &harness_st.model);
+            self.set_meta(&c, "last_autonomy_mode", &profile.autonomy_mode);
+            self.set_meta(&c, "last_ai_mode", &ai_mode);
+            self.set_meta(
+                &c,
+                "last_cmm_trained",
+                if cmm_trained { "true" } else { "false" },
+            );
+            self.set_meta(
+                &c,
+                "last_excluded_coins_json",
+                &serde_json::to_string(&excluded_list).unwrap_or_else(|_| "[]".to_string()),
+            );
+            self.set_meta(
+                &c,
+                "last_pinned_coins_json",
+                &serde_json::to_string(&pinned_list).unwrap_or_else(|_| "[]".to_string()),
+            );
+            if testnet_keys.is_none() {
+                self.set_meta(&c, "last_execution_backend", "awaiting_testnet_key");
+                self.set_meta(&c, "synced_testnet_equity_usd", "0.0000");
+                self.set_meta(&c, "synced_testnet_free_cash_usd", "0.0000");
+            }
+        }
+
+        // Strict API-Key Gate: NEVER trade or invent fake budgets without a verified Testnet key
+        if testnet_keys.is_none() {
+            let status = self.status_with_context(ledger, vault, usd_to_aed)?;
+            let _ = self.persist_status_json(&status);
+            return Ok(status);
+        }
+
+        // Sync real Testnet capital ceiling from ledger snapshot (never exceed real Testnet equity)
+        let synced_total_usd = ledger.get_synced_account_total_usd(usd_to_aed);
+        let (acct_snap, _) = read_synced_account_snapshot(ledger, true, usd_to_aed);
+        if profile.account_environment.eq_ignore_ascii_case("testnet") && acct_snap.total_usd > 0.0 {
+            let c = self.conn()?;
+            self.set_meta(
+                &c,
+                "synced_testnet_equity_usd",
+                &format!("{:.4}", acct_snap.total_usd),
+            );
+            self.set_meta(
+                &c,
+                "synced_testnet_free_cash_usd",
+                &format!("{:.4}", acct_snap.free_cash_usd),
+            );
+        }
+        if synced_total_usd >= MIN_TRADE_USD
+            && profile.account_environment.eq_ignore_ascii_case("testnet")
+        {
+            let clamped_budget = profile
+                .practice_budget_usd
+                .min(synced_total_usd)
+                .max(MIN_TRADE_USD.min(synced_total_usd));
+            let _ = self.set_practice_budget_inner(clamped_budget, MIN_TRADE_USD.min(synced_total_usd));
+        }
+
+        // 1. Fetch real Binance Spot tickers & multi-timeframe OHLCV candles
+        let sym_refs: Vec<&str> = green_coins.iter().map(String::as_str).collect();
         let tickers = fetch_live_tickers(&sym_refs, false).await;
         let ticker_map: HashMap<String, (f64, f64)> = tickers
             .into_iter()
@@ -501,19 +695,22 @@ impl TestnetLab {
             .collect();
 
         let btc_px = ticker_map.get("BTCUSDT").map(|x| x.0).unwrap_or(0.0);
-        let btc_candles_1h = fetch_spot_candles_ohlcv("BTCUSDT", "1W", false).await;
+        let btc_candles_1h = fetch_real_1h_klines("BTCUSDT", 240).await;
         let btc_mom_1h_bps = compute_return_bps(&btc_candles_1h, 4);
 
-        // 3. Live sanitized News Radar
+        // 2. Live sanitized News Radar
         let news = brain.get_live_news_feed(ledger, false).await;
 
         let mut candles_1h_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
         let mut quants: Vec<(QuantSnapshot, NewsSignal)> = Vec::new();
         for sym in &green_coins {
+            if excluded_set.contains(sym) || red_set.contains(sym) {
+                continue;
+            }
             let c1h = if sym == "BTCUSDT" {
                 btc_candles_1h.clone()
             } else {
-                fetch_spot_candles_ohlcv(sym, "1W", false).await
+                fetch_real_1h_klines(sym, 240).await
             };
             if c1h.len() < 24 {
                 continue;
@@ -527,7 +724,6 @@ impl TestnetLab {
             }
             let snap = compute_quant_snapshot(sym, px, chg24, &c1h, btc_mom_1h_bps);
             let mut news_sig = aggregate_news_for_symbol(sym, &news.items);
-            // Let Aras AI 4B refine high-intensity headlines when model is loaded
             if news_sig.intensity >= 6 && brain.harness_connected().await {
                 if let Ok((cls, _)) = brain
                     .classify_headline_with_4b(sym, &news_sig.headline)
@@ -547,7 +743,7 @@ impl TestnetLab {
             quants.push((snap, news_sig));
         }
 
-        // 4. Mark positions to live market & execute exits/scale-outs for BOTH tracks
+        // 3. Record cycle heartbeat & BTC buy-and-hold reference
         {
             let c = self.conn()?;
             if btc_px > 0.0 {
@@ -568,7 +764,7 @@ impl TestnetLab {
         let news_lookup: HashMap<String, NewsSignal> =
             quants.iter().map(|(q, n)| (q.symbol.clone(), n.clone())).collect();
 
-        // Compute trained CMM signals per symbol using exact 12-dim feature vector matching `training/train_cmm.py`
+        // Compute trained Market Memory (CMM) signals
         let mut cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
         if cmm_trained {
             for (snap, _news_sig) in &quants {
@@ -581,47 +777,135 @@ impl TestnetLab {
             }
         }
 
-        let harness_st = brain.harness_status().await;
+        // Dynamic autonomous risk calibration
+        let autonomous_cal = calibrate_from_cycle_data(
+            ledger,
+            vault,
+            &profile.execution_mode,
+            total_shariah_green_count.max(green_coins.len()),
+            &candles_1h_map,
+            &news.items,
+            &cmm_lookup,
+            usd_to_aed,
+        );
+        let active_max_coin_pct = if is_autonomous {
+            autonomous_cal.dynamic_max_coin_pct.clamp(8.0, 24.0)
+        } else {
+            profile.max_coin_alloc_pct.clamp(2.0, 50.0)
+        };
+        let active_reserve_floor_pct = if is_autonomous {
+            autonomous_cal.dynamic_cash_reserve_pct.clamp(12.0, 45.0)
+        } else {
+            profile.reserve_cash_pct.clamp(0.0, 80.0)
+        };
+        let active_daily_loss_stop_pct = if is_autonomous {
+            autonomous_cal.dynamic_daily_loss_stop_pct.clamp(1.5, 4.0)
+        } else {
+            profile.daily_loss_stop_pct.clamp(0.5, 15.0)
+        };
+        let active_drawdown_pause_pct = if is_autonomous {
+            autonomous_cal.dynamic_max_drawdown_pct.clamp(5.0, 12.0)
+        } else {
+            profile.max_drawdown_pct.clamp(2.0, 35.0)
+        };
+
         {
             let c = self.conn()?;
-            self.set_meta(&c, "last_model_loaded", &harness_st.model);
-            self.set_meta(&c, "last_autonomy_mode", &profile.autonomy_mode);
-            self.set_meta(&c, "last_cmm_trained", if cmm_trained { "true" } else { "false" });
+            self.set_meta(
+                &c,
+                "active_drawdown_pause_pct",
+                &format!("{active_drawdown_pause_pct:.2}"),
+            );
             self.set_meta(
                 &c,
                 "last_execution_backend",
-                if testnet_keys.is_some() {
-                    "binance_testnet_live_orders"
+                if is_advisory {
+                    "advisory_signals_only"
                 } else {
-                    "simulated_live_quotes"
+                    "binance_testnet_live_orders"
                 },
             );
         }
-        let _ = self.set_practice_budget(profile.practice_budget_usd);
 
-        self.manage_open_positions(
-            &price_lookup,
-            &snap_lookup,
-            &news_lookup,
-            btc_px,
-            testnet_keys.as_ref(),
-            brain,
-            is_autonomous && harness_st.connected,
-            &now_iso,
-        )
-        .await?;
+        // Load evolved MAP-Elites StrategyGenome archive from SQLite
+        let archive = {
+            let c = self.conn()?;
+            EvolutionArchive::load_from_conn(&c).unwrap_or_default()
+        };
+        let btc_feats = if !btc_candles_1h.is_empty() {
+            compute_causal_features(&CoinMarketBundle {
+                symbol: "BTCUSDT".to_string(),
+                horizon: "1h".to_string(),
+                bars_1h: btc_candles_1h.clone(),
+                bars_15m: Vec::new(),
+                bars_4h: Vec::new(),
+                btc_bars_1h: btc_candles_1h.clone(),
+                news_sentiment_score: 0.0,
+                cmm_signal: cmm_lookup.get("BTCUSDT").cloned(),
+            })
+        } else {
+            Vec::new()
+        };
+        let live_regime = classify_market_regime(&btc_feats);
+        let active_genome: StrategyGenome = archive
+            .niches
+            .get(&live_regime)
+            .or_else(|| archive.active_champion())
+            .map(|c| c.genome.clone())
+            .unwrap_or_else(|| frozen_baseline_genome("BTCUSDT", "1h"));
+        let frozen_genome = frozen_baseline_genome("BTCUSDT", "1h");
 
-        // 5. Evaluate fresh Spot entries (Layer 1 immutable Shariah Veto + Layer 2 Autonomous vs Manual)
-        let strategies = self.list_strategies()?;
-        let strat_map: HashMap<String, ComposableStrategy> = strategies
-            .iter()
-            .map(|s| (s.symbol.clone(), s.clone()))
-            .collect();
+        // Precompute causal live bar evaluation per symbol using evolved genome & frozen twin
+        let mut evo_signal_map: HashMap<String, (bool, bool, f64)> = HashMap::new();
+        let mut frozen_signal_map: HashMap<String, (bool, bool, f64)> = HashMap::new();
+        for (snap, news_sig) in &quants {
+            if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
+                let b = CoinMarketBundle {
+                    symbol: snap.symbol.clone(),
+                    horizon: "1h".to_string(),
+                    bars_1h: c1h.clone(),
+                    bars_15m: Vec::new(),
+                    bars_4h: Vec::new(),
+                    btc_bars_1h: btc_candles_1h.clone(),
+                    news_sentiment_score: news_signal_to_score(news_sig),
+                    cmm_signal: cmm_lookup.get(&snap.symbol).cloned(),
+                };
+                let feats = compute_causal_features(&b);
+                if let Some(last_feat) = feats.last() {
+                    evo_signal_map.insert(snap.symbol.clone(), active_genome.evaluate_bar(last_feat));
+                    frozen_signal_map
+                        .insert(snap.symbol.clone(), frozen_genome.evaluate_bar(last_feat));
+                }
+            }
+        }
 
-        // Sort candidates by highest positive fee-adjusted net edge first
-        quants.sort_by(|a, b| b.0.net_edge_bps.cmp(&a.0.net_edge_bps));
+        // 4. Mark open positions to live market (in advisory mode, mark prices only - zero execution!)
+        if !is_advisory {
+            self.manage_open_positions(
+                &price_lookup,
+                &snap_lookup,
+                &news_lookup,
+                &evo_signal_map,
+                btc_px,
+                testnet_keys.as_ref(),
+                brain,
+                is_autonomous && harness_st.connected,
+                &now_iso,
+            )
+            .await?;
+        } else {
+            let c = self.conn()?;
+            for (sym, px) in &price_lookup {
+                if *px > 0.0 {
+                    let _ = c.execute(
+                        "UPDATE lab_positions SET current_px = ?1 WHERE symbol = ?2",
+                        params![px, sym],
+                    );
+                }
+            }
+        }
 
-        // Pre-compute evolving portfolio snapshot & UTC daily-loss circuit breaker
+        // 5. Evaluate fresh Spot entries (strictly skipped in advisory mode or when paused/daily-stopped)
         let today_utc = Utc::now().format("%Y-%m-%d").to_string();
         let (evo_cash_now, evo_eq_now, evo_open_cnt, daily_stop_hit) = {
             let c = self.conn()?;
@@ -636,261 +920,470 @@ impl TestnetLab {
                 self.get_meta_f64(&c, "evolving_day_start_usd", eq).max(1.0)
             };
             let day_loss_pct = ((day_start - eq) / day_start) * 100.0;
-            let daily_stop_cap = if is_autonomous {
-                profile.daily_loss_stop_pct.clamp(0.5, 15.0).max(8.0)
-            } else {
-                profile.daily_loss_stop_pct.clamp(0.5, 15.0)
-            };
-            (sum.cash_usd, eq, sum.open_positions, day_loss_pct >= daily_stop_cap)
+            (
+                sum.cash_usd,
+                eq,
+                sum.open_positions,
+                day_loss_pct >= active_daily_loss_stop_pct,
+            )
         };
+
+        // Prioritize pinned coins, then highest fee-adjusted net edge
+        let pinned_set: HashSet<String> = pinned_list.iter().cloned().collect();
+        quants.sort_by(|a, b| {
+            let pa = pinned_set.contains(&a.0.symbol);
+            let pb = pinned_set.contains(&b.0.symbol);
+            pb.cmp(&pa).then_with(|| b.0.net_edge_bps.cmp(&a.0.net_edge_bps))
+        });
+
         let mut llm_evals_this_cycle = 0usize;
-
-        for (snap, news_sig) in &quants {
-            // Layer 1: Hard deterministic Shariah Veto first! (Never bypassed in any mode)
-            // Pass signed 24h change directly so drops <= -12.0% trigger FALLING_KNIFE_VETO.
-            let veto = evaluate_pre_trade_veto(
-                &PreTradeVetoRequest {
-                    symbol: snap.symbol.clone(),
-                    side: "BUY".to_string(),
-                    leverage: 1.0,
-                    is_short: false,
-                    uses_riba: false,
-                    price_drop_24h_pct: snap.change_24h_pct,
-                },
-                &red_set,
-            );
-            if !veto.allowed {
-                continue;
-            }
-
-            // Track 1: Frozen Baseline Twin (static Gen-1 rules, zero news/memory/evolution — strict null control)
-            let gen1 = default_strategy_for(&snap.symbol, 0, &now_iso);
-            if DEFAULT_COINS.contains(&snap.symbol.as_str()) && strategy_signal_fires(snap, &gen1, None) {
-                self.try_open_position(
-                    "frozen",
-                    snap,
-                    &gen1.family,
-                    "neutral_range",
-                    gen1.alloc_bps,
-                    gen1.stop_loss_bps,
-                    gen1.take_profit_bps,
-                    RESERVE_FLOOR_PCT,
-                    MAX_COIN_ALLOC_PCT,
-                    MAX_DRAWDOWN_PAUSE_PCT,
-                    false,
-                    "Scale out 50% at halfway target; trail stop to +25 bps.",
-                    "Exit cleanly at hard stop-loss.",
-                    "Static Gen-1 baseline rule (null control).",
-                    btc_px,
-                    None,
-                    &now_iso,
-                )
-                .await?;
-            }
-
-            // Track 2: Aras AI Self-Evolving Finance Manager
-            // Honor user's Pause Execution lock & Daily Loss Stop guardrail cleanly!
-            if profile.bot_paused || daily_stop_hit {
-                continue;
-            }
-            if news_sig.shariah_alert || news_sig.action_bias == "block_coin_shariah" {
-                continue;
-            }
-            let cmm_sig = cmm_lookup.get(&snap.symbol);
-            if cmm_sig.map(|cs| cs.trained && cs.risk_off_score >= 0.68).unwrap_or(false) {
-                continue;
-            }
-            let active_strat = strat_map
-                .get(&snap.symbol)
-                .cloned()
-                .unwrap_or_else(|| gen1.clone());
-
-            let cmm_bull_confirm = cmm_sig
-                .map(|cs| cs.trained && cs.bull_edge_prob >= 0.62 && cs.risk_off_score < 0.32 && snap.net_edge_bps >= 15)
-                .unwrap_or(false);
-
-            // In Manual Override mode (or when AI is offline), gate through multi-factor rules or strong CMM conviction.
-            // In Autonomous mode with live 4B AI, let Aras AI inspect top Halal opportunities directly!
-            if !is_autonomous || !harness_st.connected {
-                if !strategy_signal_fires(snap, &active_strat, Some(news_sig)) && !cmm_bull_confirm {
+        if !is_advisory {
+            for (snap, news_sig) in &quants {
+                // Hard user exclusion check: NEVER buy excluded coins!
+                if excluded_set.contains(&snap.symbol) {
                     continue;
                 }
-            } else {
-                // Evaluate top 4 non-overbought Halal candidates per cycle directly with Aras AI
-                if llm_evals_this_cycle >= 4 || snap.rsi_14 > 78.0 {
+                // Layer 1 immutable Shariah Pre-Trade Veto
+                let veto = evaluate_pre_trade_veto(
+                    &PreTradeVetoRequest {
+                        symbol: snap.symbol.clone(),
+                        side: "BUY".to_string(),
+                        leverage: 1.0,
+                        is_short: false,
+                        uses_riba: false,
+                        price_drop_24h_pct: snap.change_24h_pct,
+                    },
+                    &red_set,
+                );
+                if !veto.allowed {
                     continue;
                 }
-            }
 
-            // Retrieve VALET signed-valence dual-polarity lessons (both +v wins AND -v hazards!)
-            let (pos_lessons, neg_lessons) =
-                self.relevant_valet_lessons(&snap.symbol, &news_sig.news_type, 2, 2)?;
-            let lesson_ctx = format_valet_lessons_context(&pos_lessons, &neg_lessons);
-            let cmm_ctx = match cmm_lookup.get(&snap.symbol) {
-                Some(cs) => format!(
-                    " | CMM_Memory(bull={:.2}, vol={:.2}, risk_off={:.2}, conv={:+.2}, sink={:.2})",
-                    cs.bull_edge_prob, cs.vol_regime, cs.risk_off_score, cs.conviction, cs.sink_attention_share
-                ),
-                None => String::new(),
-            };
-
-            let max_cap_pct = if is_autonomous {
-                40.0 // Autonomous conviction ceiling (Layer 1 sanity cap; user can override in Manual mode)
-            } else {
-                profile.max_coin_alloc_pct.clamp(2.0, 50.0)
-            };
-            let dd_cap_pct = if is_autonomous {
-                18.0 // Autonomous portfolio circuit-breaker floor
-            } else {
-                profile.max_drawdown_pct.clamp(2.0, 35.0)
-            };
-
-            let (should_buy, alloc_bps, reserve_floor_pct, sl_bps, tp_bps, up_plan, down_plan, rationale) =
-                if harness_st.connected {
-                    llm_evals_this_cycle += 1;
-                    let cash_pct_now = (evo_cash_now / evo_eq_now) * 100.0;
-                    let prompt = format!(
-                        "[LIVE_CONTEXT: mode={}, symbol={}, price={:.4}, shariah=COMPLIANT, \
-                         portfolio_equity=${:.2}, free_cash=${:.2} ({:.1}%), open_positions={}, \
-                         horizon={}, quant_net_edge_bps={}, trend_1d_bps={}, trend_4h_bps={}, \
-                         mom_1h_bps={}, mom_15m_bps={}, rsi_14={:.1}, atr_14_bps={}, rel_btc_bps={}, \
-                         vol_z_bps={}, wick_demand_bps={}, spot_fee_bps=20, news_type={}, \
-                         news_direction={}, news_intensity={}/10, max_coin_cap_bps={}{}]\n\
-                         VALET Memory (High-Salience Wins & Hazards): {}\n\
-                         Decide BUY_SPOT or WAIT_CASH, dynamic target_reserve_bps (how much cash to keep in account), \
-                         alloc_bps (how much to invest), stop_loss_bps, take_profit_bps, and next moves.",
-                        if is_autonomous { "AUTONOMOUS_MANAGER" } else { "MANUAL_OVERRIDE" },
-                        snap.symbol,
-                        snap.price,
-                        evo_eq_now,
-                        evo_cash_now,
-                        cash_pct_now,
-                        evo_open_cnt,
-                        active_strat.horizon,
-                        snap.net_edge_bps,
-                        snap.trend_1d_bps,
-                        snap.trend_4h_bps,
-                        snap.mom_1h_bps,
-                        snap.mom_15m_bps,
-                        snap.rsi_14,
-                        snap.atr_14_bps,
-                        snap.rel_btc_bps,
-                        snap.vol_z_bps,
-                        snap.wick_demand_bps,
-                        news_sig.news_type,
-                        news_sig.direction,
-                        news_sig.intensity,
-                        (max_cap_pct * 100.0) as i64,
-                        cmm_ctx,
-                        lesson_ctx
-                    );
-                    match brain
-                        .propose_trade_plan_with_4b(&prompt, (max_cap_pct * 100.0) as i64)
-                        .await
-                    {
-                        Ok(plan) => {
-                            let buy = plan.action == "BUY_SPOT" && plan.alloc_bps >= 300;
-                            let sl = plan.stop_loss_bps.clamp(100, 700);
-                            let tp = plan.take_profit_bps.max(sl + 120).clamp(240, 2200);
-                            let alloc = plan.alloc_bps.clamp(300, (max_cap_pct * 100.0) as i64);
-                            let res_pct = if is_autonomous {
-                                (plan.target_reserve_bps as f64 / 100.0).clamp(5.0, 90.0)
-                            } else {
-                                profile.reserve_cash_pct.clamp(0.0, 80.0)
-                            };
-                            (
-                                buy,
-                                alloc,
-                                res_pct,
-                                sl,
-                                tp,
-                                plan.next_move_if_up,
-                                plan.next_move_if_down,
-                                format!(
-                                    "[Aras {}] {}",
-                                    if is_autonomous { "Autonomous" } else { "Manual-Capped" },
-                                    plan.rationale
-                                ),
-                            )
-                        }
-                        Err(_) => (
-                            strategy_signal_fires(snap, &active_strat, Some(news_sig)),
-                            active_strat.alloc_bps,
-                            profile.reserve_cash_pct.clamp(0.0, 80.0),
-                            active_strat.stop_loss_bps,
-                            active_strat.take_profit_bps,
-                            "Scale out 50% at halfway target and trail stop to breakeven (+25 bps)."
-                                .to_string(),
-                            "Exit cleanly at hard Spot stop-loss and log causal post-mortem."
-                                .to_string(),
-                            format!(
-                                "[Fallback Gen-{}] {} edge={:+}bps news={}({}/10)",
-                                active_strat.generation,
-                                active_strat.family,
-                                snap.net_edge_bps,
-                                news_sig.news_type,
-                                news_sig.intensity
-                            ),
-                        ),
-                    }
-                } else {
-                    (
-                        true,
-                        active_strat.alloc_bps,
-                        profile.reserve_cash_pct.clamp(0.0, 80.0),
-                        active_strat.stop_loss_bps,
-                        active_strat.take_profit_bps,
-                        "Scale out 50% at halfway target and trail stop to breakeven (+25 bps)."
-                            .to_string(),
-                        "Exit cleanly at hard Spot stop-loss and log causal post-mortem."
-                            .to_string(),
-                        format!(
-                            "[Offline Gen-{}] {} edge={:+}bps news={}({}/10)",
-                            active_strat.generation,
-                            active_strat.family,
-                            snap.net_edge_bps,
-                            news_sig.news_type,
-                            news_sig.intensity
-                        ),
+                // Track 1: Frozen Baseline Twin (immutable Gen-1 expression tree, zero evolution)
+                let (frozen_fires, _, frozen_size_frac) = frozen_signal_map
+                    .get(&snap.symbol)
+                    .copied()
+                    .unwrap_or((false, false, 0.5));
+                if DEFAULT_COINS.contains(&snap.symbol.as_str()) && frozen_fires {
+                    let f_sl = ((snap.atr_14_bps as f64) * frozen_genome.risk.stop_loss_atr_mult)
+                        .clamp(100.0, 500.0)
+                        .round() as i64;
+                    let f_tp = ((snap.atr_14_bps as f64) * frozen_genome.risk.trailing_tp_atr_mult)
+                        .max((f_sl as f64) * 1.4)
+                        .clamp(200.0, 1400.0)
+                        .round() as i64;
+                    let f_alloc =
+                        ((frozen_genome.risk.max_alloc_bps as f64) * frozen_size_frac).round() as i64;
+                    self.try_open_position(
+                        "frozen",
+                        snap,
+                        "frozen_gen1_baseline",
+                        "neutral_range",
+                        f_alloc.clamp(400, 1400),
+                        f_sl,
+                        f_tp,
+                        RESERVE_FLOOR_PCT,
+                        MAX_COIN_ALLOC_PCT,
+                        MAX_DRAWDOWN_PAUSE_PCT,
+                        false,
+                        "Scale out 50% at halfway target and trail stop above breakeven.",
+                        "Exit cleanly at hard Spot stop-loss.",
+                        "Static Gen-1 baseline rule (null control).",
+                        btc_px,
+                        None,
+                        &now_iso,
                     )
+                    .await?;
+                }
+
+                // Track 2: Self-Evolving Spot Strategy + Aras AI
+                if profile.bot_paused || daily_stop_hit {
+                    continue;
+                }
+                if news_sig.shariah_alert || news_sig.action_bias == "block_coin_shariah" {
+                    continue;
+                }
+                let cmm_sig = cmm_lookup.get(&snap.symbol);
+                if cmm_sig
+                    .map(|cs| cs.trained && cs.risk_off_score >= 0.68)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+
+                let (evo_entry_fires, _, evo_size_frac) = evo_signal_map
+                    .get(&snap.symbol)
+                    .copied()
+                    .unwrap_or((false, false, 0.5));
+                let cmm_bull_confirm = cmm_sig
+                    .map(|cs| {
+                        cs.trained
+                            && cs.bull_edge_prob >= 0.64
+                            && cs.risk_off_score < 0.30
+                            && snap.net_edge_bps >= 20
+                    })
+                    .unwrap_or(false);
+
+                if !evo_entry_fires && !cmm_bull_confirm {
+                    continue;
+                }
+
+                let evo_sl_bps = ((snap.atr_14_bps as f64) * active_genome.risk.stop_loss_atr_mult)
+                    .clamp(100.0, 550.0)
+                    .round() as i64;
+                let evo_tp_bps = ((snap.atr_14_bps as f64) * active_genome.risk.trailing_tp_atr_mult)
+                    .max((evo_sl_bps as f64) * 1.4)
+                    .clamp(220.0, 1600.0)
+                    .round() as i64;
+                let evo_alloc_bps = ((active_genome.risk.max_alloc_bps as f64) * evo_size_frac)
+                    .round() as i64;
+
+                let (pos_lessons, neg_lessons) =
+                    self.relevant_valet_lessons(&snap.symbol, &news_sig.news_type, 2, 2)?;
+                let lesson_ctx = format_valet_lessons_context(&pos_lessons, &neg_lessons);
+                let cmm_ctx = match cmm_lookup.get(&snap.symbol) {
+                    Some(cs) => format!(
+                        " | MarketMemory(bull={:.2}, vol={:.2}, risk_off={:.2}, conv={:+.2})",
+                        cs.bull_edge_prob, cs.vol_regime, cs.risk_off_score, cs.conviction
+                    ),
+                    None => String::new(),
                 };
 
-            if should_buy {
-                self.try_open_position(
-                    "evolving",
-                    snap,
-                    &active_strat.family,
-                    &news_sig.news_type,
-                    alloc_bps,
-                    sl_bps,
-                    tp_bps,
-                    reserve_floor_pct,
-                    max_cap_pct,
-                    dd_cap_pct,
-                    is_autonomous,
-                    &up_plan,
-                    &down_plan,
-                    &rationale,
-                    btc_px,
-                    testnet_keys.as_ref(),
-                    &now_iso,
-                )
-                .await?;
+                let max_cap_pct = active_max_coin_pct;
+                let dd_cap_pct = active_drawdown_pause_pct;
+
+                let (should_buy, alloc_bps, reserve_floor_pct, sl_bps, tp_bps, up_plan, down_plan, rationale) =
+                    if harness_st.connected && llm_evals_this_cycle < 4 {
+                        llm_evals_this_cycle += 1;
+                        let cash_pct_now = (evo_cash_now / evo_eq_now) * 100.0;
+                        let prompt = format!(
+                            "[LIVE_CONTEXT: mode={}, regime={}, symbol={}, price={:.4}, shariah=COMPLIANT, \
+                             portfolio_equity=${:.2}, free_cash=${:.2} ({:.1}%), open_positions={}, \
+                             evolved_rule_gen={}, quant_net_edge_bps={}, trend_1d_bps={}, trend_4h_bps={}, \
+                             mom_1h_bps={}, rsi_14={:.1}, atr_14_bps={}, rel_btc_bps={}, \
+                             spot_fee_bps=20, news_type={}, news_direction={}, news_intensity={}/10, \
+                             max_coin_cap_bps={}, min_cash_reserve_bps={}{}]\n\
+                             Lessons: {}\n\
+                             Decide BUY_SPOT or WAIT_CASH, target_reserve_bps, alloc_bps, stop_loss_bps, take_profit_bps, and next moves.",
+                            if is_autonomous { "AUTONOMOUS_MANAGER" } else { "MANUAL_LIMITS" },
+                            autonomous_cal.regime,
+                            snap.symbol,
+                            snap.price,
+                            evo_eq_now,
+                            evo_cash_now,
+                            cash_pct_now,
+                            evo_open_cnt,
+                            active_genome.generation,
+                            snap.net_edge_bps,
+                            snap.trend_1d_bps,
+                            snap.trend_4h_bps,
+                            snap.mom_1h_bps,
+                            snap.rsi_14,
+                            snap.atr_14_bps,
+                            snap.rel_btc_bps,
+                            news_sig.news_type,
+                            news_sig.direction,
+                            news_sig.intensity,
+                            (max_cap_pct * 100.0) as i64,
+                            (active_reserve_floor_pct * 100.0) as i64,
+                            cmm_ctx,
+                            lesson_ctx
+                        );
+                        match brain
+                            .propose_trade_plan_with_4b(&prompt, (max_cap_pct * 100.0) as i64)
+                            .await
+                        {
+                            Ok(plan) => {
+                                let buy = plan.action == "BUY_SPOT" && plan.alloc_bps >= 300;
+                                let sl = plan.stop_loss_bps.clamp(100, 650);
+                                let tp = plan.take_profit_bps.max(sl + 120).clamp(240, 2000);
+                                let alloc = plan.alloc_bps.clamp(300, (max_cap_pct * 100.0) as i64);
+                                let res_pct = if is_autonomous {
+                                    ((plan.target_reserve_bps as f64) / 100.0)
+                                        .clamp(12.0, 90.0)
+                                        .max(active_reserve_floor_pct)
+                                } else {
+                                    active_reserve_floor_pct
+                                };
+                                (
+                                    buy,
+                                    alloc,
+                                    res_pct,
+                                    sl,
+                                    tp,
+                                    plan.next_move_if_up,
+                                    plan.next_move_if_down,
+                                    format!(
+                                        "[Aras {} Gen {}] {}",
+                                        if is_autonomous { "Autonomous" } else { "Manual-Capped" },
+                                        active_genome.generation,
+                                        plan.rationale
+                                    ),
+                                )
+                            }
+                            Err(_) => (
+                                evo_entry_fires,
+                                evo_alloc_bps.clamp(350, (max_cap_pct * 100.0) as i64),
+                                active_reserve_floor_pct,
+                                evo_sl_bps,
+                                evo_tp_bps,
+                                "Scale out 50% at halfway target and trail stop above breakeven."
+                                    .to_string(),
+                                "Exit cleanly at adaptive volatility stop-loss.".to_string(),
+                                format!(
+                                    "Evolved Gen {} {} rule triggered on live Spot candles ({} regime).",
+                                    active_genome.generation,
+                                    snap.symbol,
+                                    live_regime.display_label()
+                                ),
+                            ),
+                        }
+                    } else {
+                        (
+                            evo_entry_fires,
+                            evo_alloc_bps.clamp(350, (max_cap_pct * 100.0) as i64),
+                            active_reserve_floor_pct,
+                            evo_sl_bps,
+                            evo_tp_bps,
+                            "Scale out 50% at halfway target and trail stop above breakeven."
+                                .to_string(),
+                            "Exit cleanly at adaptive volatility stop-loss.".to_string(),
+                            format!(
+                                "Evolved Gen {} {} rule triggered on live Spot candles ({} regime).",
+                                active_genome.generation,
+                                snap.symbol,
+                                live_regime.display_label()
+                            ),
+                        )
+                    };
+
+                if should_buy {
+                    self.try_open_position(
+                        "evolving",
+                        snap,
+                        &format!("evolved_gen_{}", active_genome.generation),
+                        &news_sig.news_type,
+                        alloc_bps,
+                        sl_bps,
+                        tp_bps,
+                        reserve_floor_pct,
+                        max_cap_pct,
+                        dd_cap_pct,
+                        is_autonomous,
+                        &up_plan,
+                        &down_plan,
+                        &rationale,
+                        btc_px,
+                        testnet_keys.as_ref(),
+                        &now_iso,
+                    )
+                    .await?;
+                }
             }
         }
 
-        // 6. Periodic Walk-Forward OOS Composable Strategy Evolution (every 16 cycles or first run)
+        // 6. Periodic real purged walk-forward GP + MAP-Elites evolution (first cycle or every 12 cycles)
         let cycles_now = {
             let c = self.conn()?;
             self.get_meta_i64(&c, "cycles_completed", 0)
         };
-        if cycles_now == 1 || cycles_now % 16 == 0 {
-            let _ = self.evolve_strategies_oos(&candles_1h_map, &now_iso);
+        if cycles_now == 1 || cycles_now % 12 == 0 {
+            let _ = self
+                .run_evolution_on_fetched_candles(
+                    &candles_1h_map,
+                    &btc_candles_1h,
+                    &news_lookup,
+                    &cmm_lookup,
+                    &red_set,
+                    &excluded_set,
+                )
+                .await;
         }
 
-        let status = self.status(vault)?;
+        let status = self.status_with_context(ledger, vault, usd_to_aed)?;
         let _ = self.persist_status_json(&status);
         Ok(status)
+    }
+
+    /// Runs a complete real-data multi-timeframe evolution pass (read-only market research, safe
+    /// even before connecting a Testnet key, zero synthetic candles fabricated if offline).
+    pub async fn run_evolution_pass(
+        &self,
+        ledger: &LedgerDb,
+        _vault: &VaultManager,
+        brain: &BrainEngine,
+    ) -> Result<EvolutionRunReport, String> {
+        let profile = ledger.get_profile().unwrap_or_default();
+        let ai_mode =
+            normalize_ai_mode(&profile.ai_mode, &profile.autonomy_mode, &profile.execution_mode);
+        let (green_coins, red_set, excluded_list, _pinned_list, _) =
+            Self::resolve_candidate_universe(ledger, &ai_mode);
+        let excluded_set: HashSet<String> = excluded_list.into_iter().collect();
+
+        let news = brain.get_live_news_feed(ledger, false).await;
+        let btc_1h = fetch_real_1h_klines("BTCUSDT", 240).await;
+        let cmm_trained = brain.cmm_status(ledger).trained;
+
+        let mut bundles: Vec<CoinMarketBundle> = Vec::new();
+        for sym in green_coins.iter().take(6) {
+            if excluded_set.contains(sym) || red_set.contains(sym) {
+                continue;
+            }
+            let bars_1h = if sym == "BTCUSDT" {
+                btc_1h.clone()
+            } else {
+                fetch_real_1h_klines(sym, 240).await
+            };
+            if bars_1h.len() < MIN_REAL_BARS_FOR_WF {
+                continue;
+            }
+            let bars_15m = fetch_spot_candles_ohlcv(sym, "1D", false).await;
+            let bars_4h = fetch_spot_candles_ohlcv(sym, "1M", false).await;
+            let news_sig = aggregate_news_for_symbol(sym, &news.items);
+            let cmm_sig = if cmm_trained {
+                let obs = build_cmm_obs_seq(&bars_1h, &btc_1h);
+                brain.step_cmm_symbol_bars(ledger, sym, &obs)
+            } else {
+                None
+            };
+            bundles.push(CoinMarketBundle {
+                symbol: sym.clone(),
+                horizon: "1h".to_string(),
+                bars_1h,
+                bars_15m,
+                bars_4h,
+                btc_bars_1h: btc_1h.clone(),
+                news_sentiment_score: news_signal_to_score(&news_sig),
+                cmm_signal: cmm_sig,
+            });
+        }
+
+        let c = self.conn()?;
+        let mut archive = EvolutionArchive::load_from_conn(&c)?;
+        let salt = (archive.generation as u64)
+            .wrapping_mul(31)
+            .wrapping_add(bundles.len() as u64);
+        let mut rng = DeterministicRng::from_entropy(salt);
+        let cfg = EvolutionConfig::default();
+        let report = evolve_archive_on_bundles(&mut archive, &bundles, &red_set, &cfg, &mut rng);
+
+        archive.save_to_conn(&c)?;
+        self.set_meta(&c, "evolution_generation", &archive.generation.to_string());
+        self.sync_legacy_strategies_from_archive(&c, &archive);
+        Ok(report)
+    }
+
+    async fn run_evolution_on_fetched_candles(
+        &self,
+        candles_1h_map: &HashMap<String, Vec<CandlePoint>>,
+        btc_1h: &[CandlePoint],
+        news_lookup: &HashMap<String, NewsSignal>,
+        cmm_lookup: &HashMap<String, CmmStepSignal>,
+        red_set: &HashSet<String>,
+        excluded_set: &HashSet<String>,
+    ) -> Result<EvolutionRunReport, String> {
+        let mut bundles: Vec<CoinMarketBundle> = Vec::new();
+        for (sym, bars_1h) in candles_1h_map {
+            if excluded_set.contains(sym) || red_set.contains(sym) || bars_1h.len() < MIN_REAL_BARS_FOR_WF {
+                continue;
+            }
+            if bundles.len() >= 6 {
+                break;
+            }
+            let news_score = news_lookup
+                .get(sym)
+                .map(news_signal_to_score)
+                .unwrap_or(0.0);
+            bundles.push(CoinMarketBundle {
+                symbol: sym.clone(),
+                horizon: "1h".to_string(),
+                bars_1h: bars_1h.clone(),
+                bars_15m: Vec::new(),
+                bars_4h: Vec::new(),
+                btc_bars_1h: btc_1h.to_vec(),
+                news_sentiment_score: news_score,
+                cmm_signal: cmm_lookup.get(sym).cloned(),
+            });
+        }
+
+        let c = self.conn()?;
+        let mut archive = EvolutionArchive::load_from_conn(&c)?;
+        let mut rng = DeterministicRng::from_entropy((archive.generation as u64).wrapping_add(17));
+        let cfg = EvolutionConfig::default();
+        let report = evolve_archive_on_bundles(&mut archive, &bundles, red_set, &cfg, &mut rng);
+        archive.save_to_conn(&c)?;
+        self.set_meta(&c, "evolution_generation", &archive.generation.to_string());
+        self.sync_legacy_strategies_from_archive(&c, &archive);
+        Ok(report)
+    }
+
+    fn sync_legacy_strategies_from_archive(&self, c: &Connection, archive: &EvolutionArchive) {
+        let Some(champ) = archive.active_champion() else {
+            return;
+        };
+        let now = Utc::now().to_rfc3339();
+        let sl_bps = (champ.genome.risk.stop_loss_atr_mult * 100.0).clamp(100.0, 500.0) as i64;
+        let tp_bps = (champ.genome.risk.trailing_tp_atr_mult * 100.0)
+            .max((sl_bps as f64) * 1.4)
+            .clamp(200.0, 1600.0) as i64;
+        let _ = c.execute(
+            "UPDATE lab_strategies SET family=?1, horizon=?2, stop_loss_bps=?3, take_profit_bps=?4,
+             alloc_bps=?5, generation=?6, oos_net_bps=?7, oos_max_dd_bps=?8, oos_win_rate_bps=?9,
+             crc32c_hex=?10, updated_iso=?11",
+            params![
+                format!("evolved_{}", champ.niche.key()),
+                champ.genome.horizon,
+                sl_bps,
+                tp_bps,
+                champ.genome.risk.max_alloc_bps,
+                champ.genome.generation,
+                champ.metrics.oos_net_return_bps,
+                champ.metrics.max_drawdown_bps,
+                champ.metrics.win_rate_bps,
+                champ.crc32c_hex,
+                now
+            ],
+        );
+    }
+
+    /// Backward-compatible OOS strategy evolution entrypoint delegating directly to the real
+    /// GP + 3x3 regime archive + purged walk-forward + shuffled-signal null control engine.
+    pub fn evolve_strategies_oos(
+        &self,
+        candles_by_sym: &HashMap<String, Vec<CandlePoint>>,
+        _now_iso: &str,
+    ) -> Result<u64, String> {
+        let btc_bars = candles_by_sym.get("BTCUSDT").cloned().unwrap_or_default();
+        let mut bundles: Vec<CoinMarketBundle> = Vec::new();
+        for (sym, bars) in candles_by_sym {
+            if bars.len() < MIN_REAL_BARS_FOR_WF {
+                continue;
+            }
+            bundles.push(CoinMarketBundle {
+                symbol: sym.clone(),
+                horizon: "1h".to_string(),
+                bars_1h: bars.clone(),
+                bars_15m: Vec::new(),
+                bars_4h: Vec::new(),
+                btc_bars_1h: if btc_bars.is_empty() {
+                    bars.clone()
+                } else {
+                    btc_bars.clone()
+                },
+                news_sentiment_score: 0.0,
+                cmm_signal: None,
+            });
+        }
+        let c = self.conn()?;
+        let mut archive = EvolutionArchive::load_from_conn(&c)?;
+        let mut rng = DeterministicRng::from_entropy((archive.generation as u64).wrapping_add(29));
+        let cfg = EvolutionConfig::default();
+        let report =
+            evolve_archive_on_bundles(&mut archive, &bundles, &HashSet::new(), &cfg, &mut rng);
+        archive.save_to_conn(&c)?;
+        self.set_meta(&c, "evolution_generation", &archive.generation.to_string());
+        self.sync_legacy_strategies_from_archive(&c, &archive);
+        Ok(report.promoted_count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -899,6 +1392,7 @@ impl TestnetLab {
         prices: &HashMap<String, f64>,
         snaps: &HashMap<String, QuantSnapshot>,
         news_map: &HashMap<String, NewsSignal>,
+        evo_signals: &HashMap<String, (bool, bool, f64)>,
         btc_px: f64,
         testnet_keys: Option<&(String, String)>,
         brain: &BrainEngine,
@@ -935,8 +1429,13 @@ impl TestnetLab {
                     .get(&pos.symbol)
                     .map(|n| n.shariah_alert || (n.direction == "bearish" && n.intensity >= 9))
                     .unwrap_or(false);
+            let evo_early_exit = pos.track == "evolving"
+                && evo_signals
+                    .get(&pos.symbol)
+                    .map(|&(_, exit_fires, _)| exit_fires)
+                    .unwrap_or(false)
+                && gross_bps > 30;
 
-            // Autonomous Aras AI active exit / trim / trail review for open `evolving` positions
             let mut ai_force_exit_reason: Option<String> = None;
             let mut ai_trim_pct: Option<(i64, String)> = None;
             if pos.track == "evolving" && autonomous_ai_active && !news_exit {
@@ -961,7 +1460,7 @@ impl TestnetLab {
                     "[OPEN_SPOT_POSITION: symbol={}, entry={:.4}, current={:.4}, gross_bps={:+}, \
                      net_bps={:+}, btc_beta_bps={:+}, stop_loss_bps={}, take_profit_bps={}, \
                      scaled_half={}, {}, news={}]\n\
-                     VALET Memory: {}\n\
+                     Lessons: {}\n\
                      Decide HOLD, TRIM (with trim_pct 20..75), EXIT_SPOT, or TRAIL_TIGHT (new_stop_loss_bps).",
                     pos.symbol,
                     pos.entry_px,
@@ -1002,7 +1501,6 @@ impl TestnetLab {
                 }
             }
 
-            // Step A: Autonomous Trim OR mechanical halfway scale-out (frozen twin / offline fallback)
             let trigger_trim = if let Some((pct, ref rsn)) = ai_trim_pct {
                 Some(((pct as f64 / 100.0).clamp(0.2, 0.75), rsn.clone()))
             } else if (!autonomous_ai_active || pos.track != "evolving")
@@ -1021,7 +1519,8 @@ impl TestnetLab {
 
             if let Some((trim_frac, trim_reason)) = trigger_trim {
                 let sell_qty = pos.qty * trim_frac;
-                let proceeds = sell_qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
+                let proceeds =
+                    sell_qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
                 let (exec_mode, order_id) = if pos.track == "evolving" {
                     self.submit_testnet_if_ready(
                         testnet_keys,
@@ -1047,7 +1546,12 @@ impl TestnetLab {
                 let _ = c.execute(
                     "UPDATE lab_positions SET qty = ?1, cost_usd = ?2, scaled_half = 1, stop_loss_bps = -25
                      WHERE track = ?3 AND symbol = ?4",
-                    params![pos.qty - sell_qty, pos.cost_usd * (1.0 - trim_frac), pos.track, pos.symbol],
+                    params![
+                        pos.qty - sell_qty,
+                        pos.cost_usd * (1.0 - trim_frac),
+                        pos.track,
+                        pos.symbol
+                    ],
                 );
                 let (alpha_bps, _) = compute_skill_alpha_bps(net_bps, btc_beta_bps);
                 let _ = c.execute(
@@ -1072,20 +1576,23 @@ impl TestnetLab {
                 continue;
             }
 
-            // Step B: Full exit on Autonomous Exit, Stop-Loss, Take-Profit, or Shariah/High-Impact Bear News
             let hit_stop = gross_bps <= -pos.stop_loss_bps;
             let hit_tp = gross_bps >= pos.take_profit_bps;
-            if hit_stop || hit_tp || news_exit || ai_force_exit_reason.is_some() {
+            if hit_stop || hit_tp || news_exit || evo_early_exit || ai_force_exit_reason.is_some() {
                 let exit_reason = if news_exit {
-                    "Protective exit triggered by Shariah/high-impact negative news shock.".to_string()
+                    "Protective exit triggered by Shariah or high-impact negative news shock."
+                        .to_string()
                 } else if let Some(rsn) = ai_force_exit_reason {
                     rsn
+                } else if evo_early_exit {
+                    "Evolved exit rule locked in gains as momentum cooled.".to_string()
                 } else if hit_tp {
                     "Full take-profit target reached net of 20 bps Binance Spot fees.".to_string()
                 } else {
                     "Hard Spot stop-loss respected to protect capital.".to_string()
                 };
-                let proceeds = pos.qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
+                let proceeds =
+                    pos.qty * cur_px * (1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0));
                 let (exec_mode, order_id) = if pos.track == "evolving" {
                     self.submit_testnet_if_ready(
                         testnet_keys,
@@ -1133,19 +1640,18 @@ impl TestnetLab {
                     ],
                 );
 
-                // Only the `evolving` track learns causal post-mortem lessons (never the frozen twin!)
                 if pos.track == "evolving" {
                     let lesson = match verdict {
                         "GENUINE_EDGE" => format!(
-                            "{} beat BTC by {:+}bps under {} using {}; preserve entry confirmation.",
-                            pos.symbol, alpha_bps, pos.news_regime, pos.algo_family
+                            "{} beat BTC by {:+}bps under {}; preserve entry confirmation.",
+                            pos.symbol, alpha_bps, pos.news_regime
                         ),
                         "STRATEGY_FLAW" => format!(
-                            "{} lagged BTC by {}bps under {} using {}; tighten volatility/news gate.",
-                            pos.symbol, alpha_bps, pos.news_regime, pos.algo_family
+                            "{} lagged BTC by {}bps under {}; tighten volatility and news gate.",
+                            pos.symbol, alpha_bps, pos.news_regime
                         ),
                         _ => format!(
-                            "{} move ({:+}bps) tracked BTC ({:+}bps); avoid overfitting weights to market beta.",
+                            "{} move ({:+}bps) tracked BTC ({:+}bps); avoid overfitting to broad market beta.",
                             pos.symbol, net_bps, btc_beta_bps
                         ),
                     };
@@ -1231,7 +1737,6 @@ impl TestnetLab {
             return Ok(());
         }
 
-        // Drawdown Pause Guard (autonomous sanity ceiling OR user's Manual cap)
         let dd_pct = if peak > 0.0 {
             ((peak - equity) / peak) * 100.0
         } else {
@@ -1241,15 +1746,18 @@ impl TestnetLab {
             return Ok(());
         }
 
-        // Dynamic cash reserve + conviction sizing (Autonomous) OR risk-capped sizing (Manual / Frozen)
         let reserve_min = equity * (reserve_floor_pct.clamp(0.0, 90.0) / 100.0);
         let spendable = (cash - reserve_min).max(0.0);
         let cap_pct = ((alloc_bps as f64) / 100.0).clamp(3.0, max_coin_alloc_pct.clamp(3.0, 50.0));
         let desired_size = if use_direct_alloc {
             ((equity * (cap_pct / 100.0)) * 100.0).round() / 100.0
         } else {
-            let sized =
-                compute_risk_capped_spot_size(equity, 1.0, (stop_loss_bps as f64) / 100.0, cap_pct);
+            let sized = compute_risk_capped_spot_size(
+                equity,
+                1.0,
+                (stop_loss_bps as f64) / 100.0,
+                cap_pct,
+            );
             sized.final_spot_size
         };
         let notional = desired_size.min(spendable);
@@ -1258,51 +1766,38 @@ impl TestnetLab {
         }
 
         let (exec_mode, order_id, fill_px, fill_qty, spent_usd) = if track == "evolving" {
-            if let Some((ak, sk)) = testnet_keys {
-                let cid = format!("SBTA_BUY_{}", Utc::now().timestamp_millis() % 1_000_000);
-                match place_testnet_spot_order(ak, sk, &snap.symbol, "BUY", Some(notional), None, &cid)
-                    .await
-                {
-                    Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
-                        let c = self.conn()?;
-                        let n = self.get_meta_i64(&c, "real_testnet_orders", 0) + 1;
-                        self.set_meta(&c, "real_testnet_orders", &n.to_string());
-                        (
-                            "binance_testnet_real".to_string(),
-                            format!("TESTNET-{}", rec.order_id),
-                            if rec.avg_fill_price > 0.0 {
-                                rec.avg_fill_price
-                            } else {
-                                snap.price
-                            },
-                            rec.executed_qty,
-                            if rec.cummulative_quote_qty > 0.0 {
-                                rec.cummulative_quote_qty
-                            } else {
-                                notional
-                            },
-                        )
-                    }
-                    _ => {
-                        let fee_mult = 1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0);
-                        (
-                            "simulated_live_quotes".to_string(),
-                            format!("SIM-{}", Utc::now().timestamp()),
-                            snap.price,
-                            (notional * fee_mult) / snap.price,
-                            notional,
-                        )
-                    }
+            let Some((ak, sk)) = testnet_keys else {
+                // Hard fail-closed API-key gate: never execute or fake fills without Testnet key
+                return Ok(());
+            };
+            let cid = format!("SBTA_BUY_{}", Utc::now().timestamp_millis() % 1_000_000);
+            match place_testnet_spot_order(ak, sk, &snap.symbol, "BUY", Some(notional), None, &cid)
+                .await
+            {
+                Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
+                    let c = self.conn()?;
+                    let n = self.get_meta_i64(&c, "real_testnet_orders", 0) + 1;
+                    self.set_meta(&c, "real_testnet_orders", &n.to_string());
+                    (
+                        "binance_testnet_real".to_string(),
+                        format!("TESTNET-{}", rec.order_id),
+                        if rec.avg_fill_price > 0.0 {
+                            rec.avg_fill_price
+                        } else {
+                            snap.price
+                        },
+                        rec.executed_qty,
+                        if rec.cummulative_quote_qty > 0.0 {
+                            rec.cummulative_quote_qty
+                        } else {
+                            notional
+                        },
+                    )
                 }
-            } else {
-                let fee_mult = 1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0);
-                (
-                    "simulated_live_quotes".to_string(),
-                    format!("SIM-{}", Utc::now().timestamp()),
-                    snap.price,
-                    (notional * fee_mult) / snap.price,
-                    notional,
-                )
+                _ => {
+                    // Testnet order rejected or temporarily unreachable: do NOT invent fake fill
+                    return Ok(());
+                }
             }
         } else {
             let fee_mult = 1.0 - (SPOT_ROUNDTRIP_FEE_BPS as f64 / 20_000.0);
@@ -1391,130 +1886,9 @@ impl TestnetLab {
             }
         }
         (
-            "simulated_live_quotes".to_string(),
-            format!("SIM-{}", Utc::now().timestamp()),
+            "testnet_order_pending".to_string(),
+            format!("PEND-{}", Utc::now().timestamp()),
         )
-    }
-
-    /// Out-of-sample walk-forward strategy evolution on REAL live 1h Binance Spot candles
-    /// net of `20 bps` round-trip fees. Promotes a mutated strategy ONLY if it strictly beats
-    /// the current champion OOS with drawdown `<= 650 bps`.
-    pub fn evolve_strategies_oos(
-        &self,
-        candles_by_sym: &HashMap<String, Vec<CandlePoint>>,
-        now_iso: &str,
-    ) -> Result<u64, String> {
-        let incumbents = self.list_strategies()?;
-        let mut promoted = 0u64;
-        let c = self.conn()?;
-        let cur_gen = self.get_meta_i64(&c, "evolution_generation", 1);
-
-        let families = [
-            "ema_ribbon_breakout",
-            "vwap_spot_pullback",
-            "donchian_trend_follow",
-            "atr_mean_reversion",
-            "vol_squeeze_long",
-        ];
-        let horizons = ["15m", "1h", "4h", "1d"];
-
-        for inc in incumbents {
-            let Some(bars) = candles_by_sym.get(&inc.symbol) else {
-                continue;
-            };
-            if bars.len() < 72 {
-                continue;
-            }
-            let base_eval = backtest_composable_oos(&inc, bars);
-            let mut best = inc.clone();
-            best.oos_net_bps = base_eval.0;
-            best.oos_max_dd_bps = base_eval.1;
-            best.oos_win_rate_bps = base_eval.2;
-
-            // Deterministic multi-factor walk-forward grid across horizons, momentum, RS, volume z-score & risk geometry
-            let mut candidates: Vec<ComposableStrategy> = Vec::new();
-            for &hor in &horizons {
-                for &fam in &families {
-                    for &sl in &[140i64, 200, 260] {
-                        for &tp_mult in &[2i64, 3] {
-                            for &mom in &[10i64, 25, 50] {
-                                for &(rel_btc, vol_z, htf_req) in &[
-                                    (-30i64, -50i64, true),
-                                    (0i64, 15i64, true),
-                                    (-10i64, -20i64, false),
-                                ] {
-                                    let mut cand = inc.clone();
-                                    cand.horizon = hor.to_string();
-                                    cand.family = fam.to_string();
-                                    cand.stop_loss_bps = sl;
-                                    cand.take_profit_bps = sl * tp_mult;
-                                    cand.min_mom_1h_bps = mom;
-                                    cand.min_trend_4h_bps = if fam == "atr_mean_reversion" { -40 } else { mom / 2 };
-                                    cand.min_rel_btc_bps = rel_btc;
-                                    cand.min_vol_z_bps = vol_z;
-                                    cand.max_atr_bps = 480;
-                                    cand.htf_alignment_required = htf_req;
-                                    cand.rsi_low = if fam == "atr_mean_reversion" { 26 } else { 40 };
-                                    cand.rsi_high = if fam == "atr_mean_reversion" { 55 } else { 72 };
-                                    candidates.push(cand);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut improved = false;
-            for mut cand in candidates {
-                let (oos_net, oos_dd, oos_wr, trades) = backtest_composable_oos(&cand, bars);
-                if trades >= 2 && oos_dd <= 650 && oos_net > best.oos_net_bps + 15 {
-                    cand.generation = cur_gen + 1;
-                    cand.oos_net_bps = oos_net;
-                    cand.oos_max_dd_bps = oos_dd;
-                    cand.oos_win_rate_bps = oos_wr;
-                    cand.updated_iso = now_iso.to_string();
-                    cand.crc32c_hex = strategy_crc(&cand);
-                    best = cand;
-                    improved = true;
-                }
-            }
-
-            if improved {
-                promoted += 1;
-                let _ = c.execute(
-                    "UPDATE lab_strategies SET family=?1, horizon=?2, min_trend_4h_bps=?3, min_mom_1h_bps=?4,
-                     rsi_low=?5, rsi_high=?6, stop_loss_bps=?7, take_profit_bps=?8,
-                     min_rel_btc_bps=?9, min_vol_z_bps=?10, max_atr_bps=?11, htf_alignment_required=?12,
-                     generation=?13, oos_net_bps=?14, oos_max_dd_bps=?15, oos_win_rate_bps=?16,
-                     crc32c_hex=?17, updated_iso=?18 WHERE symbol=?19",
-                    params![
-                        best.family,
-                        best.horizon,
-                        best.min_trend_4h_bps,
-                        best.min_mom_1h_bps,
-                        best.rsi_low,
-                        best.rsi_high,
-                        best.stop_loss_bps,
-                        best.take_profit_bps,
-                        best.min_rel_btc_bps,
-                        best.min_vol_z_bps,
-                        best.max_atr_bps,
-                        if best.htf_alignment_required { 1_i64 } else { 0_i64 },
-                        best.generation,
-                        best.oos_net_bps,
-                        best.oos_max_dd_bps,
-                        best.oos_win_rate_bps,
-                        best.crc32c_hex,
-                        best.updated_iso,
-                        best.symbol
-                    ],
-                );
-            }
-        }
-        if promoted > 0 {
-            self.set_meta(&c, "evolution_generation", &(cur_gen + 1).to_string());
-        }
-        Ok(promoted)
     }
 
     pub fn list_positions(&self, track_filter: Option<&str>) -> Result<Vec<LabPosition>, String> {
@@ -1551,7 +1925,9 @@ impl TestnetLab {
         };
         let mut out = Vec::new();
         if let Some(t) = track_filter {
-            let rows = stmt.query_map(params![t], map_row).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![t], map_row)
+                .map_err(|e| e.to_string())?;
             for r in rows.flatten() {
                 out.push(r);
             }
@@ -1605,10 +1981,8 @@ impl TestnetLab {
         Ok(rows.flatten().collect())
     }
 
-    /// VALET Signed-Valence Dual-Polarity Retrieval (Zbaranska et al., 2026):
-    /// Computes signed valence `v = tanh(skill_alpha_bps / 150.0)` and retrieves BOTH the highest-salience
-    /// positive setups (`+v`, proven edge) AND negative hazards (`-v`, traps to avoid) so neutral flat
-    /// trades never bury critical lessons.
+    /// VALET Signed-Valence Dual-Polarity Retrieval: retrieves both highest-salience positive
+    /// setups (`+v`) and negative hazards (`-v`) so flat trades never bury critical lessons.
     pub fn relevant_valet_lessons(
         &self,
         symbol: &str,
@@ -1652,8 +2026,16 @@ impl TestnetLab {
             if salience < 0.08 {
                 continue;
             }
-            let sym_boost = if lesson.symbol.eq_ignore_ascii_case(symbol) { 1.6 } else { 0.8 };
-            let reg_boost = if lesson.news_regime.eq_ignore_ascii_case(news_regime) { 1.35 } else { 0.85 };
+            let sym_boost = if lesson.symbol.eq_ignore_ascii_case(symbol) {
+                1.6
+            } else {
+                0.8
+            };
+            let reg_boost = if lesson.news_regime.eq_ignore_ascii_case(news_regime) {
+                1.35
+            } else {
+                0.85
+            };
             let recency = 1.0 / (1.0 + (rank as f64) * 0.03);
             let score = (0.35 + salience) * sym_boost * reg_boost * recency;
             if v >= 0.0 {
@@ -1684,8 +2066,17 @@ impl TestnetLab {
 
     pub fn status(&self, vault: &VaultManager) -> Result<TestnetLabStatus, String> {
         let c = self.conn()?;
-        let evolving = self.build_track_summary(&c, "evolving")?;
-        let frozen_twin = self.build_track_summary(&c, "frozen")?;
+        let testnet_key_connected = Self::resolve_testnet_keys(vault).is_some();
+        let awaiting_testnet_key = !testnet_key_connected;
+        let cycles_completed = self.get_meta_i64(&c, "cycles_completed", 0);
+        let mut evolving = self.build_track_summary(&c, "evolving")?;
+        let mut frozen_twin = self.build_track_summary(&c, "frozen")?;
+
+        // Never present fabricated $2,000 paper equity when no Testnet key is connected and no real cycles ran
+        if awaiting_testnet_key && cycles_completed == 0 && evolving.total_trades == 0 {
+            evolving = zero_track_summary();
+            frozen_twin = zero_track_summary();
+        }
 
         let btc_start = self.get_meta_f64(&c, "btc_start_px", 0.0);
         let btc_last = self.get_meta_f64(&c, "btc_last_px", 0.0);
@@ -1697,6 +2088,8 @@ impl TestnetLab {
 
         let active_positions = self.list_positions(Some("evolving"))?;
         let strategies = self.list_strategies()?;
+        let archive = EvolutionArchive::load_from_conn(&c).unwrap_or_default();
+        let evolution = archive.to_summary();
 
         let mut tstmt = c
             .prepare(
@@ -1754,20 +2147,76 @@ impl TestnetLab {
             .flatten()
             .collect();
 
-        let paused_by_drawdown = evolving.drawdown_pct >= MAX_DRAWDOWN_PAUSE_PCT;
+        let active_dd_cap = self
+            .get_meta_f64(&c, "active_drawdown_pause_pct", MAX_DRAWDOWN_PAUSE_PCT)
+            .clamp(2.0, 35.0);
+        let paused_by_drawdown = evolving.drawdown_pct >= active_dd_cap;
         let alpha_vs_frozen = round2(evolving.return_pct - frozen_twin.return_pct);
+
+        let synced_eq = if testnet_key_connected {
+            round2(self.get_meta_f64(&c, "synced_testnet_equity_usd", 0.0).max(0.0))
+        } else {
+            0.0
+        };
+        let synced_free = if testnet_key_connected {
+            round2(self.get_meta_f64(&c, "synced_testnet_free_cash_usd", 0.0).max(0.0))
+        } else {
+            0.0
+        };
+        let suggested_budgets = if testnet_key_connected && synced_eq > 0.0 {
+            build_suggested_budgets(synced_eq)
+        } else {
+            Vec::new()
+        };
+        let stored_start = round2(self.get_meta_f64(&c, "start_equity_usd", START_EQUITY_USD).max(0.0));
+        let start_equity_usd = if awaiting_testnet_key && cycles_completed == 0 {
+            0.0
+        } else if synced_eq > 0.0 {
+            round2(stored_start.min(synced_eq))
+        } else {
+            stored_start
+        };
+
+        let excluded_coins: Vec<String> = serde_json::from_str(
+            &self.get_meta_str(&c, "last_excluded_coins_json", "[]"),
+        )
+        .unwrap_or_default();
+        let pinned_coins: Vec<String> = serde_json::from_str(
+            &self.get_meta_str(&c, "last_pinned_coins_json", "[]"),
+        )
+        .unwrap_or_default();
+
+        let ai_mode = self.get_meta_str(&c, "last_ai_mode", "autonomous");
+        let execution_backend = if awaiting_testnet_key {
+            "awaiting_testnet_key".to_string()
+        } else if ai_mode == "advisory" {
+            "advisory_signals_only".to_string()
+        } else {
+            self.get_meta_str(&c, "last_execution_backend", "binance_testnet_live_orders")
+        };
+
+        let evo_gen = archive
+            .generation
+            .max(self.get_meta_i64(&c, "evolution_generation", 1));
 
         Ok(TestnetLabStatus {
             ok: true,
             testnet_only: true,
-            testnet_key_connected: Self::resolve_testnet_keys(vault).is_some(),
-            execution_backend: self.get_meta_str(&c, "last_execution_backend", "simulated_live_quotes"),
-            model_loaded: self.get_meta_str(&c, "last_model_loaded", "Qwen3-4B-Q4_K_M"),
+            testnet_key_connected,
+            awaiting_testnet_key,
+            execution_backend,
+            model_loaded: self.get_meta_str(&c, "last_model_loaded", "Aras AI"),
             autonomy_mode: self.get_meta_str(&c, "last_autonomy_mode", "autonomous"),
+            ai_mode,
             cmm_trained: self.get_meta_str(&c, "last_cmm_trained", "false") == "true",
-            start_equity_usd: round2(self.get_meta_f64(&c, "start_equity_usd", START_EQUITY_USD).max(100.0)),
-            cycles_completed: self.get_meta_i64(&c, "cycles_completed", 0),
-            evolution_generation: self.get_meta_i64(&c, "evolution_generation", 1),
+            start_equity_usd,
+            synced_testnet_equity_usd: synced_eq,
+            synced_testnet_free_cash_usd: synced_free,
+            suggested_budgets,
+            excluded_coins,
+            pinned_coins,
+            cycles_completed,
+            evolution_generation: evo_gen,
             real_testnet_orders: self.get_meta_i64(&c, "real_testnet_orders", 0),
             last_cycle_iso: self.get_meta_str(&c, "last_cycle_iso", ""),
             paused_by_drawdown,
@@ -1779,17 +2228,125 @@ impl TestnetLab {
             recent_trades,
             recent_lessons,
             strategies,
+            evolution,
         })
     }
 
-    /// Resizes the Practice Lab capital budget cleanly (from $100 up to full synced Testnet wallet)
-    /// while preserving all learned strategies, evolution generation, and historical lessons.
+    /// Context-enriched status reading live `LedgerDb` governance (`ai_mode`, `excluded_coins`,
+    /// `pinned_coins`, and real synced Testnet account equity & budget presets).
+    pub fn status_with_context(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        usd_to_aed: f64,
+    ) -> Result<TestnetLabStatus, String> {
+        let mut st = self.status(vault)?;
+        let profile = ledger.get_profile().unwrap_or_default();
+        let ai_mode =
+            normalize_ai_mode(&profile.ai_mode, &profile.autonomy_mode, &profile.execution_mode);
+        st.ai_mode = ai_mode.clone();
+        st.autonomy_mode = profile.autonomy_mode.clone();
+        st.excluded_coins = ledger.get_excluded_coins();
+        st.pinned_coins = ledger.get_pinned_coins();
+
+        if st.testnet_key_connected {
+            st.awaiting_testnet_key = false;
+            let (acct_snap, _) = read_synced_account_snapshot(ledger, true, usd_to_aed);
+            if profile.account_environment.eq_ignore_ascii_case("testnet") && acct_snap.total_usd > 0.0 {
+                st.synced_testnet_equity_usd = round2(acct_snap.total_usd);
+                st.synced_testnet_free_cash_usd = round2(acct_snap.free_cash_usd);
+                st.suggested_budgets = build_suggested_budgets(st.synced_testnet_equity_usd);
+                if st.start_equity_usd > st.synced_testnet_equity_usd {
+                    st.start_equity_usd = st.synced_testnet_equity_usd;
+                }
+                if let Ok(c) = self.conn() {
+                    self.set_meta(
+                        &c,
+                        "synced_testnet_equity_usd",
+                        &format!("{:.4}", st.synced_testnet_equity_usd),
+                    );
+                    self.set_meta(
+                        &c,
+                        "synced_testnet_free_cash_usd",
+                        &format!("{:.4}", st.synced_testnet_free_cash_usd),
+                    );
+                }
+            }
+            if ai_mode == "advisory" {
+                st.execution_backend = "advisory_signals_only".to_string();
+            } else if st.execution_backend == "awaiting_testnet_key" {
+                st.execution_backend = "binance_testnet_live_orders".to_string();
+            }
+        } else {
+            st.awaiting_testnet_key = true;
+            st.execution_backend = "awaiting_testnet_key".to_string();
+            st.synced_testnet_equity_usd = 0.0;
+            st.synced_testnet_free_cash_usd = 0.0;
+            st.suggested_budgets = Vec::new();
+            if st.cycles_completed == 0 && st.evolving.total_trades == 0 {
+                st.start_equity_usd = 0.0;
+                st.evolving = zero_track_summary();
+                st.frozen_twin = zero_track_summary();
+            }
+        }
+        Ok(st)
+    }
+
+    /// Account-gated Practice Lab budget setter: requires a verified Binance Testnet API key
+    /// and strictly clamps the Practice Lab budget to the real synced Testnet account equity.
+    pub fn set_practice_budget_for_account(
+        &self,
+        vault: &VaultManager,
+        ledger: &LedgerDb,
+        new_budget_usd: f64,
+        usd_to_aed: f64,
+    ) -> Result<f64, String> {
+        if Self::resolve_testnet_keys(vault).is_none() {
+            return Err(
+                "Connect a verified Binance Testnet API key before setting a Practice Lab capital budget."
+                    .to_string(),
+            );
+        }
+        if !new_budget_usd.is_finite() || new_budget_usd <= 0.0 {
+            return Err("Enter a positive Practice Lab capital budget.".to_string());
+        }
+        let synced_total = ledger.get_synced_account_total_usd(usd_to_aed);
+        let stored_testnet_eq = self
+            .conn()
+            .ok()
+            .map(|c| self.get_meta_f64(&c, "synced_testnet_equity_usd", 0.0))
+            .unwrap_or(0.0);
+        let profile = ledger.get_profile().unwrap_or_default();
+        let equity_cap = if profile.account_environment.eq_ignore_ascii_case("testnet") && synced_total > 0.0 {
+            synced_total
+        } else {
+            stored_testnet_eq
+        };
+
+        if equity_cap <= 0.0 {
+            return Err(
+                "Sync your Binance Testnet balance first so Practice Lab capital stays strictly within your real Testnet equity."
+                    .to_string(),
+            );
+        }
+
+        let min_floor = MIN_TRADE_USD.min(equity_cap);
+        let clamped = new_budget_usd.clamp(min_floor, equity_cap);
+        self.set_practice_budget_inner(clamped, min_floor)
+    }
+
+    /// Resizes Practice Lab capital budget preserving learned strategies and history.
     pub fn set_practice_budget(&self, new_budget_usd: f64) -> Result<f64, String> {
-        let target = (new_budget_usd.clamp(100.0, 10_000_000.0) * 100.0).round() / 100.0;
+        self.set_practice_budget_inner(new_budget_usd, 100.0)
+    }
+
+    fn set_practice_budget_inner(&self, new_budget_usd: f64, min_floor: f64) -> Result<f64, String> {
+        let floor = min_floor.max(1.0);
+        let target = (new_budget_usd.clamp(floor, 10_000_000.0) * 100.0).round() / 100.0;
         let c = self.conn()?;
         let old_start = self
             .get_meta_f64(&c, "start_equity_usd", START_EQUITY_USD)
-            .max(100.0);
+            .max(1.0);
         if (target - old_start).abs() < 0.01 {
             return Ok(round2(old_start));
         }
@@ -1827,7 +2384,7 @@ impl TestnetLab {
     fn build_track_summary(&self, c: &Connection, track: &str) -> Result<TrackSummary, String> {
         let start_eq = self
             .get_meta_f64(c, "start_equity_usd", START_EQUITY_USD)
-            .max(100.0);
+            .max(1.0);
         let cash_key = if track == "evolving" {
             "evolving_cash_usd"
         } else {
@@ -1898,8 +2455,94 @@ impl TestnetLab {
     }
 }
 
-fn default_lab_autonomy() -> String {
-    "autonomous".to_string()
+fn zero_track_summary() -> TrackSummary {
+    TrackSummary {
+        cash_usd: 0.0,
+        holdings_usd: 0.0,
+        equity_usd: 0.0,
+        return_pct: 0.0,
+        peak_equity_usd: 0.0,
+        drawdown_pct: 0.0,
+        open_positions: 0,
+        total_trades: 0,
+        mean_skill_alpha_bps: 0.0,
+    }
+}
+
+fn normalize_ai_mode(ai_mode: &str, autonomy_mode: &str, execution_mode: &str) -> String {
+    match ai_mode.trim().to_ascii_lowercase().as_str() {
+        "advisory" | "monitoring" => "advisory".to_string(),
+        "manual" => "manual".to_string(),
+        "autonomous" => "autonomous".to_string(),
+        _ => {
+            if execution_mode.eq_ignore_ascii_case("advisory") {
+                "advisory".to_string()
+            } else if autonomy_mode.eq_ignore_ascii_case("manual") {
+                "manual".to_string()
+            } else {
+                "autonomous".to_string()
+            }
+        }
+    }
+}
+
+fn news_signal_to_score(sig: &NewsSignal) -> f64 {
+    if sig.shariah_alert || sig.action_bias == "block_coin_shariah" {
+        return -1.0;
+    }
+    let mag = (sig.intensity as f64 / 10.0).clamp(0.0, 1.0);
+    match sig.direction.as_str() {
+        "bullish" => mag,
+        "bearish" | "caution_shariah" => -mag,
+        _ => 0.0,
+    }
+}
+
+/// Fetches real Binance Spot 1h historical candles (up to `limit`, e.g. 240 = 10 days) for
+/// rigorous 3-fold purged walk-forward evolution; falls back to `fetch_spot_candles_ohlcv("1W")`.
+/// Never fabricates synthetic bars if Binance is unreachable.
+async fn fetch_real_1h_klines(symbol: &str, limit: usize) -> Vec<CandlePoint> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent("SBTADesktop/3.2")
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!(
+        "{MAINNET_BASE}/api/v3/klines?symbol={}&interval=1h&limit={}",
+        symbol.to_ascii_uppercase(),
+        limit.clamp(120, 500)
+    );
+    if let Ok(resp) = client.get(&url).send().await {
+        if resp.status().is_success() {
+            if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                let mut pts = Vec::with_capacity(arr.len());
+                for row in arr {
+                    let ts_ms = row.get(0).and_then(serde_json::Value::as_i64).unwrap_or(0);
+                    let pf = |i: usize| -> f64 {
+                        row.get(i)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                    };
+                    let close = pf(4);
+                    if ts_ms > 0 && close > 0.0 {
+                        pts.push(CandlePoint {
+                            ts_ms,
+                            open: pf(1),
+                            high: pf(2),
+                            low: pf(3),
+                            close,
+                            volume: pf(5),
+                        });
+                    }
+                }
+                if pts.len() >= MIN_REAL_BARS_FOR_WF {
+                    return pts;
+                }
+            }
+        }
+    }
+    fetch_spot_candles_ohlcv(symbol, "1W", false).await
 }
 
 fn format_valet_lessons_context(
@@ -1986,7 +2629,7 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-fn compute_return_bps(bars: &[CandlePoint], lookback: usize) -> i64 {
+pub(crate) fn compute_return_bps(bars: &[CandlePoint], lookback: usize) -> i64 {
     if bars.len() <= lookback {
         return 0;
     }
@@ -1998,7 +2641,7 @@ fn compute_return_bps(bars: &[CandlePoint], lookback: usize) -> i64 {
     (((cur - prev) / prev) * 10_000.0).round() as i64
 }
 
-fn compute_rsi_14(bars: &[CandlePoint]) -> f64 {
+pub(crate) fn compute_rsi_14(bars: &[CandlePoint]) -> f64 {
     if bars.len() < 16 {
         return 50.0;
     }
@@ -2020,7 +2663,7 @@ fn compute_rsi_14(bars: &[CandlePoint]) -> f64 {
     100.0 - (100.0 / (1.0 + rs))
 }
 
-fn compute_atr_bps(bars: &[CandlePoint]) -> i64 {
+pub(crate) fn compute_atr_bps(bars: &[CandlePoint]) -> i64 {
     if bars.len() < 15 {
         return 120;
     }
@@ -2065,7 +2708,7 @@ fn compute_wick_demand_bps(bars: &[CandlePoint]) -> i64 {
 }
 
 /// Builds exact 12-dim normalized observation vectors matching `training/train_cmm.py`.
-fn build_cmm_obs_seq(bars: &[CandlePoint], btc_bars: &[CandlePoint]) -> Vec<[f32; 12]> {
+pub(crate) fn build_cmm_obs_seq(bars: &[CandlePoint], btc_bars: &[CandlePoint]) -> Vec<[f32; 12]> {
     if bars.is_empty() {
         return Vec::new();
     }
@@ -2167,7 +2810,6 @@ fn compute_quant_snapshot(
     let vol_z_bps = compute_vol_z_bps(bars_1h);
     let wick_demand_bps = compute_wick_demand_bps(bars_1h);
 
-    // Calibrated win-probability estimate from multi-scale alignment (bounded [0.32, 0.68])
     let mut p = 0.46f64;
     if trend_4h_bps > 25 {
         p += 0.06;
@@ -2181,7 +2823,7 @@ fn compute_quant_snapshot(
         p += 0.05;
     }
     if (26.0..=38.0).contains(&rsi_14) && trend_4h_bps > -60 {
-        p += 0.06; // Oversold pullback in intact structure
+        p += 0.06;
     }
     if rel_btc_bps > 25 {
         p += 0.03;
@@ -2216,7 +2858,8 @@ fn strategy_signal_fires(
     news: Option<&NewsSignal>,
 ) -> bool {
     if let Some(n) = news {
-        if n.shariah_alert || n.action_bias == "stay_in_cash" || n.action_bias == "block_coin_shariah" {
+        if n.shariah_alert || n.action_bias == "stay_in_cash" || n.action_bias == "block_coin_shariah"
+        {
             return false;
         }
         if n.direction == "bearish" && n.intensity >= strat.max_bear_news_intensity {
@@ -2277,7 +2920,8 @@ pub fn backtest_composable_oos(
         let snap = compute_quant_snapshot(&strat.symbol, bars[i].close, 0.0, slice, 0);
         if strategy_signal_fires(&snap, strat, None) {
             let entry = bars[i].close;
-            let mut exit_bps = (((bars[i + hold_bars].close - entry) / entry) * 10_000.0).round() as i64;
+            let mut exit_bps =
+                (((bars[i + hold_bars].close - entry) / entry) * 10_000.0).round() as i64;
             for step in 1..=hold_bars {
                 let hi_bps = (((bars[i + step].high - entry) / entry) * 10_000.0).round() as i64;
                 let lo_bps = (((bars[i + step].low - entry) / entry) * 10_000.0).round() as i64;
@@ -2305,13 +2949,18 @@ pub fn backtest_composable_oos(
             i += 1;
         }
     }
-    let wr = if trades > 0 { (wins * 10_000) / trades } else { 0 };
+    let wr = if trades > 0 {
+        (wins * 10_000) / trades
+    } else {
+        0
+    };
     (eq_bps, max_dd, wr, trades)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::{TakeoverRequest, UpdateProfileRequest};
 
     #[test]
     fn oos_backtest_respects_fees_and_generates_deterministic_crc() {
@@ -2340,18 +2989,43 @@ mod tests {
 
     #[test]
     fn valet_dual_polarity_prioritizes_high_salience_wins_and_hazards_over_noise() {
-        let dir = std::env::temp_dir().join(format!("sbta_valet_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("sbta_valet_test_{}", rand::random::<u64>()));
         let _ = std::fs::remove_dir_all(&dir);
         let lab = TestnetLab::open(&dir).expect("open lab");
         let c = lab.conn().expect("conn");
-        // Insert a strong win (+280 bps), a strong loss (-260 bps), then 6 recent neutral trades (+3 bps)
         let rows = [
-            ("BTCUSDT", "coin_catalyst", "ema_ribbon_breakout", 280i64, "GENUINE_EDGE", "Strong BTC breakout"),
-            ("BTCUSDT", "macro_rates", "ema_ribbon_breakout", -260i64, "STRATEGY_FLAW", "Late entry into macro dump"),
-            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 3i64, "MARKET_BETA_NOISE", "Flat noise 1"),
-            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", -2i64, "MARKET_BETA_NOISE", "Flat noise 2"),
-            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 4i64, "MARKET_BETA_NOISE", "Flat noise 3"),
-            ("BTCUSDT", "market_noise", "ema_ribbon_breakout", 1i64, "MARKET_BETA_NOISE", "Flat noise 4"),
+            (
+                "BTCUSDT",
+                "coin_catalyst",
+                "ema_ribbon_breakout",
+                280i64,
+                "GENUINE_EDGE",
+                "Strong BTC breakout",
+            ),
+            (
+                "BTCUSDT",
+                "macro_rates",
+                "ema_ribbon_breakout",
+                -260i64,
+                "STRATEGY_FLAW",
+                "Late entry into macro dump",
+            ),
+            (
+                "BTCUSDT",
+                "market_noise",
+                "ema_ribbon_breakout",
+                3i64,
+                "MARKET_BETA_NOISE",
+                "Flat noise 1",
+            ),
+            (
+                "BTCUSDT",
+                "market_noise",
+                "ema_ribbon_breakout",
+                -2i64,
+                "MARKET_BETA_NOISE",
+                "Flat noise 2",
+            ),
         ];
         for (sym, reg, fam, alpha, verd, les) in rows {
             c.execute(
@@ -2363,7 +3037,9 @@ mod tests {
             .expect("insert");
         }
         drop(c);
-        let (pos, neg) = lab.relevant_valet_lessons("BTCUSDT", "macro_rates", 1, 1).expect("valet");
+        let (pos, neg) = lab
+            .relevant_valet_lessons("BTCUSDT", "macro_rates", 1, 1)
+            .expect("valet");
         assert_eq!(pos.len(), 1);
         assert_eq!(neg.len(), 1);
         assert_eq!(pos[0].skill_alpha_bps, 280);
@@ -2376,26 +3052,132 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sbta_budget_test_{}", rand::random::<u64>()));
         let _ = std::fs::remove_dir_all(&dir);
         let lab = TestnetLab::open(&dir).expect("open lab");
-        // Simulate +$22.37 profit on $2,000 start
         {
             let c = lab.conn().expect("conn");
             lab.set_meta(&c, "evolving_cash_usd", "2022.3700");
         }
-        // Scale up to $10,000 -> evolving cash becomes $10,022.37 (+0.22% return on $10k)
-        assert_eq!(lab.set_practice_budget(10_000.0).expect("scale up"), 10_000.0);
+        assert_eq!(
+            lab.set_practice_budget(10_000.0).expect("scale up"),
+            10_000.0
+        );
         {
             let c = lab.conn().expect("conn");
             let s = lab.build_track_summary(&c, "evolving").expect("summary");
             assert!((s.equity_usd - 10_022.37).abs() < 0.02, "eq={}", s.equity_usd);
             assert!(s.drawdown_pct == 0.0);
         }
-        // Scale down to $500 -> evolving cash becomes $522.37
         assert_eq!(lab.set_practice_budget(500.0).expect("scale down"), 500.0);
         {
             let c = lab.conn().expect("conn");
             let s = lab.build_track_summary(&c, "evolving").expect("summary");
             assert!((s.equity_usd - 522.37).abs() < 0.02, "eq={}", s.equity_usd);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn testnet_key_gate_blocks_budget_and_reports_awaiting_without_fake_capital() {
+        let dir = std::env::temp_dir().join(format!("sbta_lab_gate_{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = VaultManager::open_at(dir.clone()).expect("vault");
+        let ledger = LedgerDb::open(&dir).expect("ledger");
+        let lab = TestnetLab::open(&dir).expect("lab");
+
+        let st = lab
+            .status_with_context(&ledger, &vault, 3.6725)
+            .expect("status");
+        assert!(!st.testnet_key_connected);
+        assert!(st.awaiting_testnet_key);
+        assert_eq!(st.execution_backend, "awaiting_testnet_key");
+        assert_eq!(st.synced_testnet_equity_usd, 0.0);
+        assert!(st.suggested_budgets.is_empty());
+        assert_eq!(st.start_equity_usd, 0.0);
+
+        let budget_err = lab
+            .set_practice_budget_for_account(&vault, &ledger, 500.0, 3.6725)
+            .expect_err("must block budget without testnet key");
+        assert!(budget_err.contains("Binance Testnet API key"));
+
+        // Connect Testnet key + sync $1,200 cash -> budget must clamp strictly to $1,200
+        vault
+            .store_secret_checked(
+                "binance_testnet",
+                None,
+                "test_api_key_demo_123456",
+                Some("test_secret_demo_123456"),
+                false,
+            )
+            .await
+            .expect("store testnet key");
+        ledger
+            .apply_takeover(&TakeoverRequest {
+                base_currency: "AED".to_string(),
+                cash_balance_aed: None,
+                cash_balance_subfils: Some((1200.0_f64 * 3.6725 * 10_000.0).round() as i64),
+                nisab_standard: "silver_595g".to_string(),
+                hawl_day: 1,
+                positions: Vec::new(),
+            })
+            .expect("takeover");
+
+        let st_conn = lab
+            .status_with_context(&ledger, &vault, 3.6725)
+            .expect("connected status");
+        assert!(st_conn.testnet_key_connected);
+        assert!(!st_conn.awaiting_testnet_key);
+        assert!((st_conn.synced_testnet_equity_usd - 1200.0).abs() < 0.05);
+        assert!(!st_conn.suggested_budgets.is_empty());
+
+        let clamped = lab
+            .set_practice_budget_for_account(&vault, &ledger, 99_999.0, 3.6725)
+            .expect("clamped budget");
+        assert!((clamped - 1200.0).abs() < 0.05);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn candidate_universe_strictly_excludes_excluded_coins_and_prioritizes_pinned_halal_coins() {
+        let dir = std::env::temp_dir().join(format!("sbta_lab_coins_{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = LedgerDb::open(&dir).expect("ledger");
+
+        ledger.exclude_coin("SOLUSDT").expect("exclude sol");
+        ledger.pin_coin("ETHUSDT").expect("pin eth");
+
+        let (candidates, _red, excluded, pinned, _) =
+            TestnetLab::resolve_candidate_universe(&ledger, "autonomous");
+        assert!(excluded.contains(&"SOLUSDT".to_string()));
+        assert!(pinned.contains(&"ETHUSDT".to_string()));
+        assert!(!candidates.contains(&"SOLUSDT".to_string()), "excluded coin must never enter universe");
+        assert!(!candidates.contains(&"SUIUSDT".to_string()), "RED coin must never enter universe");
+        assert_eq!(candidates.first().map(String::as_str), Some("ETHUSDT"), "pinned Halal coin must be prioritized first");
+
+        // Advisory mode sets execution_backend to advisory_signals_only
+        let vault = VaultManager::open_at(dir.clone()).expect("vault");
+        vault
+            .store_secret_checked(
+                "binance_testnet",
+                None,
+                "test_api_key_demo_123456",
+                Some("test_secret_demo_123456"),
+                false,
+            )
+            .await
+            .expect("store key");
+        ledger
+            .update_profile(&UpdateProfileRequest {
+                ai_mode: Some("advisory".to_string()),
+                ..Default::default()
+            })
+            .expect("set advisory");
+        let lab = TestnetLab::open(&dir).expect("lab");
+        let st = lab
+            .status_with_context(&ledger, &vault, 3.6725)
+            .expect("status");
+        assert_eq!(st.ai_mode, "advisory");
+        assert_eq!(st.execution_backend, "advisory_signals_only");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

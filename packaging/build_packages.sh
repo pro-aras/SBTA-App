@@ -282,11 +282,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "All-in-one desktop installer with automatic private Aras AI setup, trained Market Memory, and native Windows, macOS, and Linux builds",
-    "Required Binance API key activation guardrails so trading cannot start without matching Testnet or Official Spot credentials",
-    "Eliminated silent Windows console flashes and sleep-blocker triggers using native Windows execution-state power management",
-    "Unified multi-factor strategy evolution across 15m/1h/4h/1d horizons, Bitcoin relative strength, volume surges, candle demand, and News Radar plus persistent user personalization memory",
-    "Continuous 10-minute Testnet Practice Lab scheduler built directly into the desktop app with full Halal 1x Spot and Lunar Zakat tracking"
+    "Self-contained Windows desktop installer with the official SBTA taskbar, window, and installer icon and zero external library setup",
+    "Redesigned account-first onboarding with live Binance API permission checks and a dedicated Explore Mode for browsing before connecting",
+    "True Autonomous Aras AI with live dynamic risk calibration, locked guardrails, separated Environment and AI Mode controls, and coin pinning or exclusion",
+    "Live Notification Center for unexplained balance drops, separated Active Spot Positions and Watchlist, and automatic 60-second portfolio sync",
+    "Rebuilt Strategy Discovery engine with out-of-sample walk-forward validation across multi-timeframe market signals, News Radar, and Market Memory"
   ],
   "artifacts": [
     {

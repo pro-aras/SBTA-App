@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 pub mod algo_evo;
+pub mod autonomous;
 pub mod binance;
 pub mod brain;
 pub mod cmm;

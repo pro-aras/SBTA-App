@@ -30,13 +30,22 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_OPENSSL=OFF \
             -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_BORINGSSL=OFF \
+            -DLLAMA_BUILD_LIBRESSL=OFF \
+            -DGGML_BACKEND_DL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF
           cmake --build /tmp/llama-build --target llama-server -j
           mkdir -p target/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/release/sbta-infer
           ls -lh target/release/sbta-infer
+          ldd target/release/sbta-infer
+          if ldd target/release/sbta-infer | grep -iE 'libssl|libcrypto|libcurl|libllama|libggml'; then
+            echo "ERROR: Linux sbta-infer linked forbidden external shared library!" >&2
+            exit 1
+          fi
       - name: Run unit tests & build Linux x64 release
         run: |
           cargo test
@@ -72,13 +81,22 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_OPENSSL=OFF \
             -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_BORINGSSL=OFF \
+            -DLLAMA_BUILD_LIBRESSL=OFF \
+            -DGGML_BACKEND_DL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF
           cmake --build /tmp/llama-build --target llama-server -j
           mkdir -p target/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/release/sbta-infer
           ls -lh target/release/sbta-infer
+          ldd target/release/sbta-infer
+          if ldd target/release/sbta-infer | grep -iE 'libssl|libcrypto|libcurl|libllama|libggml'; then
+            echo "ERROR: Linux sbta-infer linked forbidden external shared library!" >&2
+            exit 1
+          fi
       - name: Run unit tests & build Linux ARM64 release
         run: |
           cargo test
@@ -111,9 +129,14 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TOOLS=ON `
             -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_OPENSSL=OFF `
             -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_BORINGSSL=OFF `
+            -DLLAMA_BUILD_LIBRESSL=OFF `
+            -DGGML_BACKEND_DL=OFF `
             -DGGML_NATIVE=OFF `
             -DGGML_OPENMP=OFF `
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed: $LASTEXITCODE" }
           cmake --build C:\llama-build --config Release --target llama-server --parallel
@@ -123,10 +146,209 @@ jobs:
           New-Item -ItemType Directory -Force -Path target\release | Out-Null
           Copy-Item $srv.FullName target\release\sbta-infer.exe -Force
           Get-Item target\release\sbta-infer.exe
-      - name: Run tests & build Windows release
+      - name: Run tests & build Windows release (static MSVC CRT)
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo test
-          cargo build --release
+          cargo test --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed: $LASTEXITCODE" }
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force -Path target\release | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\sbta-live.exe target\release\sbta-live.exe -Force
+          Get-Item target\release\sbta-live.exe
+      - name: Verify zero non-system DLL imports and embedded Windows app icon
+        shell: pwsh
+        run: |
+          @'
+          import struct
+          import sys
+
+          FORBIDDEN_SUBSTRINGS = (
+              "libssl",
+              "libcrypto",
+              "libcurl",
+              "ggml",
+              "llama",
+              "vcruntime",
+              "msvcp",
+              "concrt",
+              "vcomp",
+              "libomp",
+              "libgcc",
+              "libstdc",
+              "libwinpthread",
+              "webview2loader",
+              "sqlite",
+          )
+
+          ALLOWED_WINDOWS_SYSTEM_DLLS = {
+              "activeds.dll", "advapi32.dll", "authz.dll", "avrt.dll",
+              "bcrypt.dll", "bcryptprimitives.dll", "cabinet.dll", "cfgmgr32.dll",
+              "combase.dll", "comctl32.dll", "comdlg32.dll", "credui.dll",
+              "crypt32.dll", "cryptbase.dll", "cryptsp.dll", "cryptui.dll",
+              "d2d1.dll", "d3d11.dll", "dbghelp.dll", "dcomp.dll",
+              "dhcpcsvc.dll", "dnsapi.dll", "dsrole.dll", "dwmapi.dll",
+              "dwrite.dll", "dxcore.dll", "dxgi.dll", "fltlib.dll",
+              "fwpuclnt.dll", "gdi32.dll", "gdi32full.dll", "glu32.dll",
+              "gpapi.dll", "hid.dll", "httpapi.dll", "icu.dll",
+              "imagehlp.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll",
+              "kernelbase.dll", "ktmw32.dll", "logoncli.dll", "mfplat.dll",
+              "mpr.dll", "msacm32.dll", "msasn1.dll", "msi.dll",
+              "msimg32.dll", "msvcrt.dll", "mswsock.dll", "ncrypt.dll",
+              "netapi32.dll", "netutils.dll", "normaliz.dll", "ntdll.dll",
+              "ntdsapi.dll", "ole32.dll", "oleacc.dll", "oleaut32.dll",
+              "olepro32.dll", "onecoreuap.dll", "opengl32.dll", "pdh.dll",
+              "powrprof.dll", "propsys.dll", "psapi.dll", "rasapi32.dll",
+              "rpcrt4.dll", "rtworkq.dll", "samcli.dll", "sechost.dll",
+              "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
+              "shlwapi.dll", "slc.dll", "sppc.dll", "srvcli.dll",
+              "sspicli.dll", "taskschd.dll", "tbs.dll", "ucrtbase.dll",
+              "uiautomationcore.dll", "urlmon.dll", "user32.dll", "userenv.dll",
+              "usp10.dll", "uxtheme.dll", "version.dll", "virtdisk.dll",
+              "wbemprox.dll", "wer.dll", "wevtapi.dll", "wevtfwd.dll",
+              "win32u.dll", "winbio.dll", "winbrand.dll", "windowscodecs.dll",
+              "winhttp.dll", "wininet.dll", "winmm.dll", "winscard.dll",
+              "winspool.drv", "winsta.dll", "wintrust.dll", "wkscli.dll",
+              "wlanapi.dll", "wldap32.dll", "ws2_32.dll", "wtsapi32.dll",
+              "xmllite.dll",
+          }
+
+          def parse_pe(path):
+              with open(path, "rb") as f:
+                  data = f.read()
+              if len(data) < 64 or data[:2] != b"MZ":
+                  raise RuntimeError(f"{path}: invalid DOS MZ header")
+              pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+              if data[pe_off:pe_off + 4] != b"PE\x00\x00":
+                  raise RuntimeError(f"{path}: invalid PE signature")
+              _, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+              opt_off = pe_off + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              if magic == 0x20B:  # PE32+
+                  image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+                  dd_off = opt_off + 112
+                  num_dd = struct.unpack_from("<I", data, opt_off + 108)[0]
+              elif magic == 0x10B:  # PE32
+                  image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+                  dd_off = opt_off + 96
+                  num_dd = struct.unpack_from("<I", data, opt_off + 92)[0]
+              else:
+                  raise RuntimeError(f"{path}: unsupported PE optional magic {magic:#x}")
+
+              sec_off = opt_off + opt_size
+              sections = []
+              for i in range(num_sections):
+                  o = sec_off + i * 40
+                  vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, o + 8)
+                  sections.append((vaddr, max(vsize, rsize), rptr, rsize))
+
+              def rva_to_off(rva):
+                  for vaddr, span, rptr, rsize in sections:
+                      if vaddr <= rva < vaddr + span:
+                          delta = rva - vaddr
+                          if delta < rsize:
+                              return rptr + delta
+                  return None
+
+              def read_cstr(rva):
+                  off = rva_to_off(rva)
+                  if off is None:
+                      return None
+                  end = data.find(b"\x00", off)
+                  if end == -1:
+                      return None
+                  return data[off:end].decode("ascii", errors="replace")
+
+              def get_dd(idx):
+                  if idx >= num_dd:
+                      return (0, 0)
+                  return struct.unpack_from("<II", data, dd_off + idx * 8)
+
+              imports = []
+              # Standard Import Directory (index 1)
+              imp_rva, imp_size = get_dd(1)
+              if imp_rva and imp_size:
+                  off = rva_to_off(imp_rva)
+                  while off is not None and off + 20 <= len(data):
+                      orig_thunk, ts, fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, off)
+                      if not any((orig_thunk, ts, fwd, name_rva, first_thunk)):
+                          break
+                      dll = read_cstr(name_rva)
+                      if dll:
+                          imports.append(dll)
+                      off += 20
+
+              # Delay-Load Import Directory (index 13)
+              dimp_rva, dimp_size = get_dd(13)
+              if dimp_rva and dimp_size:
+                  off = rva_to_off(dimp_rva)
+                  while off is not None and off + 32 <= len(data):
+                      attrs, name_val, hmod, iat, int_, bound, unload, ts = struct.unpack_from("<IIIIIIII", data, off)
+                      if not any((attrs, name_val, hmod, iat, int_, bound, unload, ts)):
+                          break
+                      name_rva = name_val if (attrs & 1) else (name_val - image_base)
+                      dll = read_cstr(name_rva)
+                      if dll:
+                          imports.append(dll)
+                      off += 32
+
+              # Resource Directory (index 2): collect top-level integer resource type IDs
+              rsrc_types = set()
+              rsrc_rva, rsrc_size = get_dd(2)
+              if rsrc_rva and rsrc_size:
+                  off = rva_to_off(rsrc_rva)
+                  if off is not None and off + 16 <= len(data):
+                      _, _, _, _, n_named, n_id = struct.unpack_from("<IIHHHH", data, off)
+                      entry_off = off + 16 + n_named * 8
+                      for i in range(n_id):
+                          if entry_off + (i + 1) * 8 <= len(data):
+                              res_id, _ = struct.unpack_from("<II", data, entry_off + i * 8)
+                              rsrc_types.add(res_id)
+
+              return sorted(set(imports), key=str.lower), rsrc_types
+
+          def is_allowed_system_dll(name):
+              low = name.lower()
+              if any(bad in low for bad in FORBIDDEN_SUBSTRINGS):
+                  return False
+              if low.startswith("api-ms-win-") or low.startswith("ext-ms-win-"):
+                  return True
+              return low in ALLOWED_WINDOWS_SYSTEM_DLLS
+
+          targets = [
+              ("target/release/sbta-infer.exe", False),
+              ("target/release/sbta-live.exe", True),
+          ]
+
+          failures = []
+          for path, require_icon in targets:
+              dlls, rsrc_types = parse_pe(path)
+              print(f"=== {path} ({len(dlls)} imported DLLs) ===")
+              for dll in dlls:
+                  ok = is_allowed_system_dll(dll)
+                  status = "OK" if ok else "FORBIDDEN"
+                  print(f"  [{status}] {dll}")
+                  if not ok:
+                      failures.append(f"{path}: forbidden or non-system DLL import '{dll}'")
+              if not dlls:
+                  failures.append(f"{path}: PE import table parsed 0 DLLs (unexpected)")
+              if require_icon:
+                  has_icon = (3 in rsrc_types) and (14 in rsrc_types)
+                  print(f"  [RESOURCE] RT_ICON(3)={3 in rsrc_types}, RT_GROUP_ICON(14)={14 in rsrc_types}")
+                  if not has_icon:
+                      failures.append(f"{path}: missing embedded Win32 RT_ICON / RT_GROUP_ICON resource")
+
+          if failures:
+              print("\nPE DEPENDENCY / ICON GATE FAILED:", file=sys.stderr)
+              for msg in failures:
+                  print(f"  - {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          print("\nPASS: Both Windows binaries import ONLY built-in Windows OS DLLs, and sbta-live.exe embeds RT_GROUP_ICON.")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Windows PE DLL/icon verification failed: $LASTEXITCODE" }
       - name: Compile double-click Windows Setup Wizard (.exe)
         shell: pwsh
         run: |
@@ -162,6 +384,11 @@ jobs:
           install -m 0755 /tmp/llama-arm64/llama-server target/aarch64-apple-darwin/release/sbta-infer
           cp -pP /tmp/llama-arm64/lib*.dylib target/aarch64-apple-darwin/release/
           file target/aarch64-apple-darwin/release/sbta-infer | grep -q arm64
+          otool -L target/aarch64-apple-darwin/release/sbta-infer
+          if otool -L target/aarch64-apple-darwin/release/sbta-infer | grep -iE '/usr/local/|/opt/homebrew/|libssl|libcrypto|libcurl'; then
+            echo "ERROR: macOS arm64 sbta-infer linked forbidden external dylib!" >&2
+            exit 1
+          fi
           ls -lh target/aarch64-apple-darwin/release/
       - name: Build macOS Apple Silicon (arm64) release
         run: |
@@ -196,7 +423,11 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_OPENSSL=OFF \
             -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_BORINGSSL=OFF \
+            -DLLAMA_BUILD_LIBRESSL=OFF \
+            -DGGML_BACKEND_DL=OFF \
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF \
             -DGGML_METAL=OFF \
@@ -205,6 +436,11 @@ jobs:
           mkdir -p target/x86_64-apple-darwin/release
           install -m 0755 /tmp/llama-build/bin/llama-server target/x86_64-apple-darwin/release/sbta-infer
           ls -lh target/x86_64-apple-darwin/release/sbta-infer
+          otool -L target/x86_64-apple-darwin/release/sbta-infer
+          if otool -L target/x86_64-apple-darwin/release/sbta-infer | grep -iE '/usr/local/|/opt/homebrew/|libssl|libcrypto|libcurl|libllama|libggml'; then
+            echo "ERROR: macOS Intel sbta-infer linked forbidden external dylib!" >&2
+            exit 1
+          fi
       - name: Run tests & build macOS Intel (x86_64) release
         run: |
           cargo test

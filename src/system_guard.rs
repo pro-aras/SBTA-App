@@ -348,7 +348,7 @@ impl SystemGuard {
                     );
                     Some(st.last_action.clone())
                 } else {
-                    st.last_action = "Connection healthy (IP + DNS + Binance reachable)".to_string();
+                    st.last_action = "Market Feed Online (public market quotes reachable)".to_string();
                     None
                 }
             } else {

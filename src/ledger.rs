@@ -22,7 +22,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 5;
+pub const TARGET_SCHEMA_VERSION: i32 = 6;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationRow {
+    pub id: i64,
+    pub kind: String,
+    pub severity: String,
+    pub title: String,
+    pub message: String,
+    pub amount_usd: f64,
+    pub created_utc: String,
+    pub read: bool,
+    pub resolved: bool,
+    pub resolution_kind: String,
+    pub resolution_note: String,
+    pub requires_prompt: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMemoryItem {
@@ -90,6 +106,14 @@ pub struct ReconciliationView {
     pub dust_sweeps_aed: String,
     pub purification_owed_subfils: i64,
     pub purification_owed_aed: String,
+    #[serde(default)]
+    pub pending_unclassified_outflow_subfils: i64,
+    #[serde(default)]
+    pub pending_unclassified_outflow_aed: String,
+    #[serde(default)]
+    pub pending_unclassified_inflow_subfils: i64,
+    #[serde(default)]
+    pub pending_unclassified_inflow_aed: String,
     pub expected_total_equity_subfils: i64,
     pub expected_total_equity_aed: String,
     pub actual_total_equity_subfils: i64,
@@ -252,6 +276,10 @@ pub struct UserProfile {
     pub execution_mode: String,
     #[serde(default = "default_autonomy_mode")]
     pub autonomy_mode: String,
+    #[serde(default = "default_account_environment")]
+    pub account_environment: String,
+    #[serde(default = "default_ai_mode")]
+    pub ai_mode: String,
     #[serde(default)]
     pub keep_awake_enabled: bool,
     #[serde(default = "default_auto_net_refresh")]
@@ -266,10 +294,22 @@ pub struct UserProfile {
     pub shariah_strictness: String,
     pub cycle_coins: Vec<String>,
     pub watchlist_coins: Vec<String>,
+    #[serde(default)]
+    pub pinned_coins: Vec<String>,
+    #[serde(default)]
+    pub excluded_coins: Vec<String>,
     pub updated_iso: String,
 }
 
 fn default_autonomy_mode() -> String {
+    "autonomous".to_string()
+}
+
+fn default_account_environment() -> String {
+    "testnet".to_string()
+}
+
+fn default_ai_mode() -> String {
     "autonomous".to_string()
 }
 
@@ -290,6 +330,8 @@ impl Default for UserProfile {
             theme_mode: "dark".to_string(),
             execution_mode: "testnet".to_string(),
             autonomy_mode: "autonomous".to_string(),
+            account_environment: "testnet".to_string(),
+            ai_mode: "autonomous".to_string(),
             keep_awake_enabled: false,
             auto_net_refresh_enabled: true,
             practice_budget_usd: 2000.0,
@@ -311,12 +353,14 @@ impl Default for UserProfile {
                 "DOTUSDT".to_string(),
                 "HBARUSDT".to_string(),
             ],
+            pinned_coins: Vec::new(),
+            excluded_coins: Vec::new(),
             updated_iso: Utc::now().to_rfc3339(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateProfileRequest {
     pub onboarding_completed: Option<bool>,
     pub user_name: Option<String>,
@@ -324,6 +368,8 @@ pub struct UpdateProfileRequest {
     pub theme_mode: Option<String>,
     pub execution_mode: Option<String>,
     pub autonomy_mode: Option<String>,
+    pub account_environment: Option<String>,
+    pub ai_mode: Option<String>,
     pub keep_awake_enabled: Option<bool>,
     pub auto_net_refresh_enabled: Option<bool>,
     pub practice_budget_usd: Option<f64>,
@@ -337,6 +383,8 @@ pub struct UpdateProfileRequest {
     pub hawl_day: Option<u32>,
     pub cycle_coins: Option<Vec<String>>,
     pub watchlist_coins: Option<Vec<String>>,
+    pub pinned_coins: Option<Vec<String>>,
+    pub excluded_coins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -871,9 +919,19 @@ impl LedgerDb {
                 .unwrap_or(0);
         }
 
-        // Clear ledger entries & unwind logs on fresh takeover so reconciliation starts exact
+        // Clear ledger entries & unclassified suspense buckets on fresh takeover so reconciliation starts exact
         tx.execute("DELETE FROM ledger_entries", [])
             .map_err(|e| format!("failed resetting ledger entries: {e}"))?;
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', '0')
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            [],
+        );
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', '0')
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            [],
+        );
         let starting_capital = cash_subfils.saturating_add(total_pos_cost);
         tx.execute(
             "UPDATE account_config
@@ -920,7 +978,9 @@ impl LedgerDb {
         for e in &entries {
             match e.tx_type.as_str() {
                 "deposit" => net_deposits = net_deposits.saturating_add(e.amount_subfils),
-                "card_spend" => card_outflows = card_outflows.saturating_add(e.amount_subfils),
+                "card_spend" | "cash_withdrawal" | "external_transfer" => {
+                    card_outflows = card_outflows.saturating_add(e.amount_subfils)
+                }
                 "dust_sweep" => dust_sweeps = dust_sweeps.saturating_add(e.amount_subfils),
                 _ => {}
             }
@@ -928,6 +988,31 @@ impl LedgerDb {
                 realized_trading_pnl = realized_trading_pnl.saturating_add(e.pnl_impact_subfils);
             }
         }
+
+        let pending_outflow: i64 = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
+        let pending_inflow: i64 = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+            .max(0);
 
         let mut total_pos_value = 0_i64;
         let mut total_unrealized_pnl = 0_i64;
@@ -942,11 +1027,13 @@ impl LedgerDb {
             .saturating_add(net_deposits)
             .saturating_add(trading_pnl);
 
-        // Two-layer exact accounting identity:
-        // expected_total_equity = trading_capital - card_personal_outflows + dust_sweeps
+        // Two-layer exact accounting identity (with unclassified suspense isolation):
+        // expected_total_equity = trading_capital - card_personal_outflows - pending_outflow + pending_inflow + dust_sweeps
         // actual_total_equity   = cash_balance + total_positions_value - purification_owed
         let expected_total = trading_capital
             .saturating_sub(card_outflows)
+            .saturating_sub(pending_outflow)
+            .saturating_add(pending_inflow)
             .saturating_add(dust_sweeps);
         let actual_total = cfg
             .cash_balance_subfils
@@ -976,6 +1063,10 @@ impl LedgerDb {
             dust_sweeps_aed: format_subfils(dust_sweeps),
             purification_owed_subfils: cfg.purification_owed_subfils,
             purification_owed_aed: format_subfils(cfg.purification_owed_subfils),
+            pending_unclassified_outflow_subfils: pending_outflow,
+            pending_unclassified_outflow_aed: format_subfils(pending_outflow),
+            pending_unclassified_inflow_subfils: pending_inflow,
+            pending_unclassified_inflow_aed: format_subfils(pending_inflow),
             expected_total_equity_subfils: expected_total,
             expected_total_equity_aed: format_subfils(expected_total),
             actual_total_equity_subfils: actual_total,
@@ -1924,7 +2015,13 @@ impl LedgerDb {
     }
 
     pub fn get_profile(&self) -> Result<UserProfile, String> {
-        let autonomy_mode = self.get_meta("autonomy_mode", "autonomous");
+        let autonomy_mode_meta = self.get_meta("autonomy_mode", "autonomous");
+        let account_env_meta = self.get_meta("account_environment", "");
+        let ai_mode_meta = self.get_meta("ai_mode", "");
+        let pinned_coins: Vec<String> = serde_json::from_str(&self.get_meta("pinned_coins_json", "[]"))
+            .unwrap_or_default();
+        let excluded_coins: Vec<String> = serde_json::from_str(&self.get_meta("excluded_coins_json", "[]"))
+            .unwrap_or_default();
         let keep_awake_enabled = self.get_meta("keep_awake_enabled", "0") == "1";
         let auto_net_refresh_enabled = self.get_meta("auto_net_refresh_enabled", "1") != "0";
         let practice_budget_usd = self
@@ -1957,7 +2054,9 @@ impl LedgerDb {
                         display_currency: r.get(2)?,
                         theme_mode: r.get(3)?,
                         execution_mode: r.get(4)?,
-                        autonomy_mode: autonomy_mode.clone(),
+                        autonomy_mode: autonomy_mode_meta.clone(),
+                        account_environment: String::new(),
+                        ai_mode: String::new(),
                         keep_awake_enabled,
                         auto_net_refresh_enabled,
                         practice_budget_usd,
@@ -1969,6 +2068,8 @@ impl LedgerDb {
                         shariah_strictness: r.get(10)?,
                         cycle_coins: serde_json::from_str(&cyc_s).unwrap_or_default(),
                         watchlist_coins: serde_json::from_str(&wl_s).unwrap_or_default(),
+                        pinned_coins: pinned_coins.clone(),
+                        excluded_coins: excluded_coins.clone(),
                         updated_iso: r.get(13)?,
                     })
                 },
@@ -1976,11 +2077,49 @@ impl LedgerDb {
             .optional()
             .map_err(|e| format!("failed reading user_profile: {e}"))?;
         let mut out = row.unwrap_or_default();
-        out.autonomy_mode = if autonomy_mode == "manual" {
+
+        let env = match account_env_meta.trim().to_ascii_lowercase().as_str() {
+            "live" => "live".to_string(),
+            "testnet" => "testnet".to_string(),
+            _ => {
+                if out.execution_mode.eq_ignore_ascii_case("testnet") {
+                    "testnet".to_string()
+                } else {
+                    "live".to_string()
+                }
+            }
+        };
+        let ai_mode = match ai_mode_meta.trim().to_ascii_lowercase().as_str() {
+            "autonomous" => "autonomous".to_string(),
+            "manual" => "manual".to_string(),
+            "advisory" => "advisory".to_string(),
+            _ => {
+                if out.execution_mode.eq_ignore_ascii_case("advisory") {
+                    "advisory".to_string()
+                } else if autonomy_mode_meta == "manual" {
+                    "manual".to_string()
+                } else {
+                    "autonomous".to_string()
+                }
+            }
+        };
+
+        out.account_environment = env;
+        out.ai_mode = ai_mode.clone();
+        out.autonomy_mode = if ai_mode == "manual" {
             "manual".to_string()
         } else {
             "autonomous".to_string()
         };
+        out.execution_mode = if out.account_environment == "testnet" {
+            "testnet".to_string()
+        } else if out.ai_mode == "advisory" {
+            "advisory".to_string()
+        } else {
+            "auto_guarded".to_string()
+        };
+        out.pinned_coins = pinned_coins;
+        out.excluded_coins = excluded_coins;
         out.keep_awake_enabled = keep_awake_enabled;
         out.auto_net_refresh_enabled = auto_net_refresh_enabled;
         out.practice_budget_usd = practice_budget_usd;
@@ -2010,18 +2149,61 @@ impl LedgerDb {
                 p.theme_mode = t;
             }
         }
+        // Legacy fields map cleanly into orthogonal (account_environment, ai_mode)
         if let Some(ref v) = req.execution_mode {
             let m = v.trim().to_ascii_lowercase();
-            if matches!(m.as_str(), "testnet" | "advisory" | "auto_guarded") {
-                p.execution_mode = m;
+            if m == "testnet" {
+                if req.account_environment.is_none() {
+                    p.account_environment = "testnet".to_string();
+                }
+            } else if m == "advisory" {
+                if req.account_environment.is_none() {
+                    p.account_environment = "live".to_string();
+                }
+                if req.ai_mode.is_none() {
+                    p.ai_mode = "advisory".to_string();
+                }
+            } else if m == "auto_guarded" || m == "live" {
+                if req.account_environment.is_none() {
+                    p.account_environment = "live".to_string();
+                }
+                if req.ai_mode.is_none() && p.ai_mode == "advisory" {
+                    p.ai_mode = p.autonomy_mode.clone();
+                }
             }
         }
         if let Some(ref v) = req.autonomy_mode {
             let a = v.trim().to_ascii_lowercase();
-            if matches!(a.as_str(), "autonomous" | "manual") {
-                p.autonomy_mode = a;
+            if matches!(a.as_str(), "autonomous" | "manual") && req.ai_mode.is_none() {
+                p.ai_mode = a;
             }
         }
+        // Explicit divided Round 3 fields take precedence
+        if let Some(ref v) = req.account_environment {
+            let e = v.trim().to_ascii_lowercase();
+            if matches!(e.as_str(), "testnet" | "live") {
+                p.account_environment = e;
+            }
+        }
+        if let Some(ref v) = req.ai_mode {
+            let m = v.trim().to_ascii_lowercase();
+            if matches!(m.as_str(), "autonomous" | "manual" | "advisory") {
+                p.ai_mode = m;
+            }
+        }
+        // Canonical bidirectional sync
+        p.autonomy_mode = if p.ai_mode == "manual" {
+            "manual".to_string()
+        } else {
+            "autonomous".to_string()
+        };
+        p.execution_mode = if p.account_environment == "testnet" {
+            "testnet".to_string()
+        } else if p.ai_mode == "advisory" {
+            "advisory".to_string()
+        } else {
+            "auto_guarded".to_string()
+        };
         if let Some(v) = req.keep_awake_enabled {
             p.keep_awake_enabled = v;
         }
@@ -2035,6 +2217,10 @@ impl LedgerDb {
         }
         if let Some(v) = req.bot_paused {
             p.bot_paused = v;
+        }
+        // Monitoring Only (advisory) strictly blocks active execution
+        if p.ai_mode == "advisory" {
+            p.bot_paused = true;
         }
         if let Some(v) = req.max_coin_alloc_pct {
             if v.is_finite() {
@@ -2079,6 +2265,22 @@ impl LedgerDb {
                 .collect::<Vec<_>>();
             p.watchlist_coins.sort();
             p.watchlist_coins.dedup();
+        }
+        if let Some(ref coins) = req.pinned_coins {
+            p.pinned_coins = coins
+                .iter()
+                .map(|s| normalize_symbol(s))
+                .collect::<Vec<_>>();
+            p.pinned_coins.sort();
+            p.pinned_coins.dedup();
+        }
+        if let Some(ref coins) = req.excluded_coins {
+            p.excluded_coins = coins
+                .iter()
+                .map(|s| normalize_symbol(s))
+                .collect::<Vec<_>>();
+            p.excluded_coins.sort();
+            p.excluded_coins.dedup();
         }
         p.updated_iso = Utc::now().to_rfc3339();
 
@@ -2157,6 +2359,28 @@ impl LedgerDb {
             params![p.autonomy_mode],
         );
         let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('account_environment', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![p.account_environment],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('ai_mode', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![p.ai_mode],
+        );
+        let pin_json = serde_json::to_string(&p.pinned_coins).unwrap_or_else(|_| "[]".into());
+        let excl_json = serde_json::to_string(&p.excluded_coins).unwrap_or_else(|_| "[]".into());
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('pinned_coins_json', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![pin_json],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('excluded_coins_json', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![excl_json],
+        );
+        let _ = guard.execute(
             "INSERT INTO app_meta(k, v) VALUES('keep_awake_enabled', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![if p.keep_awake_enabled { "1" } else { "0" }],
@@ -2172,6 +2396,368 @@ impl LedgerDb {
             params![format!("{:.2}", p.practice_budget_usd)],
         );
         Ok(p)
+    }
+
+    /// Returns user-pinned Halal coins (`*USDT`), prioritizing them across screening, autonomous scans, and Practice Lab.
+    pub fn get_pinned_coins(&self) -> Vec<String> {
+        serde_json::from_str(&self.get_meta("pinned_coins_json", "[]")).unwrap_or_default()
+    }
+
+    /// Returns user-excluded coins (`*USDT`); Autonomous Aras AI and Practice Lab strictly never buy excluded coins.
+    pub fn get_excluded_coins(&self) -> Vec<String> {
+        serde_json::from_str(&self.get_meta("excluded_coins_json", "[]")).unwrap_or_default()
+    }
+
+    /// Pins a Shariah-compliant coin into `pinned_coins` & `cycle_coins`, removing it from `excluded_coins`.
+    pub fn pin_coin(&self, symbol: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        let sym = normalize_symbol(symbol);
+        if self.red_symbols().contains(&sym) {
+            return Err(format!(
+                "Cannot pin {sym}: it is flagged non-compliant by Shariah screening."
+            ));
+        }
+        let mut prof = self.get_profile()?;
+        if !prof.pinned_coins.contains(&sym) {
+            prof.pinned_coins.push(sym.clone());
+            prof.pinned_coins.sort();
+            prof.pinned_coins.dedup();
+        }
+        prof.excluded_coins.retain(|c| c != &sym);
+        if !prof.cycle_coins.contains(&sym) {
+            prof.cycle_coins.push(sym.clone());
+            prof.cycle_coins.sort();
+            prof.cycle_coins.dedup();
+        }
+        let req = UpdateProfileRequest {
+            cycle_coins: Some(prof.cycle_coins),
+            pinned_coins: Some(prof.pinned_coins),
+            excluded_coins: Some(prof.excluded_coins),
+            ..Default::default()
+        };
+        let updated = self.update_profile(&req)?;
+        Ok((updated.pinned_coins, updated.excluded_coins))
+    }
+
+    /// Excludes a coin from Autonomous/Lab purchases and removes it from active cycle, pins, and watchlist.
+    pub fn exclude_coin(&self, symbol: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        let sym = normalize_symbol(symbol);
+        let mut prof = self.get_profile()?;
+        if !prof.excluded_coins.contains(&sym) {
+            prof.excluded_coins.push(sym.clone());
+            prof.excluded_coins.sort();
+            prof.excluded_coins.dedup();
+        }
+        prof.pinned_coins.retain(|c| c != &sym);
+        prof.cycle_coins.retain(|c| c != &sym);
+        prof.watchlist_coins.retain(|c| c != &sym);
+        let req = UpdateProfileRequest {
+            cycle_coins: Some(prof.cycle_coins),
+            watchlist_coins: Some(prof.watchlist_coins),
+            pinned_coins: Some(prof.pinned_coins),
+            excluded_coins: Some(prof.excluded_coins),
+            ..Default::default()
+        };
+        let updated = self.update_profile(&req)?;
+        Ok((updated.pinned_coins, updated.excluded_coins))
+    }
+
+    /// Re-enables a previously excluded coin so Aras AI may consider it again.
+    pub fn restore_coin(&self, symbol: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        let sym = normalize_symbol(symbol);
+        let mut prof = self.get_profile()?;
+        prof.excluded_coins.retain(|c| c != &sym);
+        let req = UpdateProfileRequest {
+            excluded_coins: Some(prof.excluded_coins),
+            ..Default::default()
+        };
+        let updated = self.update_profile(&req)?;
+        Ok((updated.pinned_coins, updated.excluded_coins))
+    }
+
+    /// Returns total real synced account equity in USD from SQLite ledger (`cash + positions`).
+    pub fn get_synced_account_total_usd(&self, usd_to_aed: f64) -> f64 {
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let cash_sub = self
+            .get_config()
+            .map(|c| c.cash_balance_subfils.max(0))
+            .unwrap_or(0);
+        let pos_sub: i64 = self
+            .list_positions()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| p.value_subfils.max(0))
+            .sum();
+        let total_sub = cash_sub.saturating_add(pos_sub);
+        ((total_sub as f64 / (fx * 10_000.0)) * 100.0).round() / 100.0
+    }
+
+    /// Returns `(pending_unclassified_outflow_usd, pending_unclassified_inflow_usd)` suspense totals.
+    pub fn get_pending_unclassified_usd(&self, usd_to_aed: f64) -> (f64, f64) {
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let out_sub = self
+            .get_meta("pending_unclassified_outflow_subfils", "0")
+            .parse::<i64>()
+            .unwrap_or(0)
+            .max(0);
+        let in_sub = self
+            .get_meta("pending_unclassified_inflow_subfils", "0")
+            .parse::<i64>()
+            .unwrap_or(0)
+            .max(0);
+        let out_usd = ((out_sub as f64 / (fx * 10_000.0)) * 100.0).round() / 100.0;
+        let in_usd = ((in_sub as f64 / (fx * 10_000.0)) * 100.0).round() / 100.0;
+        (out_usd, in_usd)
+    }
+
+    pub fn list_notifications(&self, limit: usize) -> Result<Vec<NotificationRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, kind, severity, title, message, amount_usd, created_utc,
+                        read, resolved, resolution_kind, resolution_note, requires_prompt
+                 FROM notifications
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare notifications failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok(NotificationRow {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    severity: r.get(2)?,
+                    title: r.get(3)?,
+                    message: r.get(4)?,
+                    amount_usd: r.get(5)?,
+                    created_utc: r.get(6)?,
+                    read: r.get::<_, i64>(7)? != 0,
+                    resolved: r.get::<_, i64>(8)? != 0,
+                    resolution_kind: r.get(9)?,
+                    resolution_note: r.get(10)?,
+                    requires_prompt: r.get::<_, i64>(11)? != 0,
+                })
+            })
+            .map_err(|e| format!("query notifications failed: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect notifications failed: {e}"))?;
+        Ok(rows)
+    }
+
+    pub fn unread_notifications_count(&self) -> usize {
+        let Ok(guard) = self.conn.lock() else {
+            return 0;
+        };
+        guard
+            .query_row(
+                "SELECT COUNT(*) FROM notifications WHERE read = 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn mark_notifications_read(&self, id: Option<i64>, all: bool) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        if all || id.is_none() {
+            let n = guard
+                .execute("UPDATE notifications SET read = 1 WHERE read = 0", [])
+                .map_err(|e| format!("mark all notifications read failed: {e}"))?;
+            Ok(n)
+        } else if let Some(nid) = id {
+            let n = guard
+                .execute("UPDATE notifications SET read = 1 WHERE id = ?1", params![nid])
+                .map_err(|e| format!("mark notification read failed: {e}"))?;
+            Ok(n)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Resolves a balance-mismatch notification atomically, moving funds cleanly from the
+    /// unclassified suspense bucket into the Two-Layer Ledger while keeping exact 0.0000 discrepancy.
+    pub fn resolve_notification(
+        &self,
+        id: i64,
+        resolution_kind: &str,
+        override_amount_usd: Option<f64>,
+        note: Option<&str>,
+        usd_to_aed: f64,
+    ) -> Result<NotificationRow, String> {
+        let clean_kind = match resolution_kind.trim().to_ascii_lowercase().as_str() {
+            "personal_card_spend" => "personal_card_spend",
+            "cash_withdrawal" => "cash_withdrawal",
+            "external_transfer" => "external_transfer",
+            "external_deposit" => "external_deposit",
+            "dismiss_remind_later" => "dismiss_remind_later",
+            other => {
+                return Err(format!(
+                    "Unsupported resolution choice '{other}'. Choose Card Spend, Cash Withdrawal, External Transfer, External Deposit, or Remind Me Later."
+                ));
+            }
+        };
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let clean_note: String = note.unwrap_or("").trim().chars().take(200).collect();
+        let now = Utc::now().to_rfc3339();
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("resolve notification tx failed: {e}"))?;
+
+        let existing: Option<(String, i64, f64, i64)> = tx
+            .query_row(
+                "SELECT kind, amount_subfils, amount_usd, resolved FROM notifications WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("lookup notification failed: {e}"))?;
+
+        let (notif_kind, stored_subfils, stored_usd, already_resolved) = existing
+            .ok_or_else(|| "Notification not found.".to_string())?;
+
+        if clean_kind == "dismiss_remind_later" {
+            tx.execute(
+                "UPDATE notifications SET read = 1, requires_prompt = 0, resolution_kind = 'dismiss_remind_later', resolution_note = ?1 WHERE id = ?2",
+                params![clean_note, id],
+            )
+            .map_err(|e| format!("snooze notification failed: {e}"))?;
+        } else if already_resolved == 0 {
+            let eff_subfils = if let Some(amt_u) = override_amount_usd.filter(|v| v.is_finite() && *v > 0.0) {
+                (amt_u * fx * 10_000.0).round() as i64
+            } else if stored_subfils > 0 {
+                stored_subfils
+            } else {
+                (stored_usd.max(0.0) * fx * 10_000.0).round() as i64
+            };
+
+            let (layer, tx_type, meta_key, default_note) = match clean_kind {
+                "personal_card_spend" => (
+                    "personal",
+                    "card_spend",
+                    "pending_unclassified_outflow_subfils",
+                    "Confirmed personal Binance Card spend (excluded from trading P&L)",
+                ),
+                "cash_withdrawal" => (
+                    "personal",
+                    "cash_withdrawal",
+                    "pending_unclassified_outflow_subfils",
+                    "Confirmed personal cash withdrawal (excluded from trading P&L)",
+                ),
+                "external_transfer" => (
+                    "personal",
+                    "external_transfer",
+                    "pending_unclassified_outflow_subfils",
+                    "Confirmed external transfer out (excluded from trading P&L)",
+                ),
+                _ => (
+                    "funding",
+                    "deposit",
+                    "pending_unclassified_inflow_subfils",
+                    "Confirmed external deposit into exchange balance",
+                ),
+            };
+
+            // Only adjust suspense bucket matching direction; keep exact 0.0000 discrepancy!
+            let is_inflow_notif = notif_kind == "balance_mismatch_inflow";
+            let bucket_key = if is_inflow_notif && clean_kind == "external_deposit" {
+                "pending_unclassified_inflow_subfils"
+            } else {
+                meta_key
+            };
+            let cur_pending: i64 = tx
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = ?1",
+                    params![bucket_key],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            let cleared = eff_subfils.min(cur_pending);
+            let remaining = cur_pending.saturating_sub(cleared);
+            tx.execute(
+                "INSERT INTO app_meta(k, v) VALUES(?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![bucket_key, remaining.to_string()],
+            )
+            .map_err(|e| format!("update suspense bucket failed: {e}"))?;
+
+            if cleared > 0 {
+                let entry_note = if clean_note.is_empty() {
+                    default_note.to_string()
+                } else {
+                    clean_note.clone()
+                };
+                tx.execute(
+                    "INSERT INTO ledger_entries(ts_iso, layer, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note)
+                     VALUES (?1, ?2, ?3, 'CASH', 0, ?4, 0, 0, ?5)",
+                    params![now, layer, tx_type, cleared, entry_note],
+                )
+                .map_err(|e| format!("insert resolved classification entry failed: {e}"))?;
+            }
+
+            tx.execute(
+                "UPDATE notifications
+                 SET read = 1, resolved = 1, requires_prompt = 0, resolution_kind = ?1, resolution_note = ?2
+                 WHERE id = ?3",
+                params![clean_kind, clean_note, id],
+            )
+            .map_err(|e| format!("mark notification resolved failed: {e}"))?;
+        }
+
+        let updated = tx
+            .query_row(
+                "SELECT id, kind, severity, title, message, amount_usd, created_utc,
+                        read, resolved, resolution_kind, resolution_note, requires_prompt
+                 FROM notifications WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(NotificationRow {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        severity: r.get(2)?,
+                        title: r.get(3)?,
+                        message: r.get(4)?,
+                        amount_usd: r.get(5)?,
+                        created_utc: r.get(6)?,
+                        read: r.get::<_, i64>(7)? != 0,
+                        resolved: r.get::<_, i64>(8)? != 0,
+                        resolution_kind: r.get(9)?,
+                        resolution_note: r.get(10)?,
+                        requires_prompt: r.get::<_, i64>(11)? != 0,
+                    })
+                },
+            )
+            .map_err(|e| format!("read resolved notification failed: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("commit notification resolution failed: {e}"))?;
+        Ok(updated)
     }
 
     pub fn upsert_user_memory(
@@ -2834,20 +3420,98 @@ impl LedgerDb {
             }
         }
 
-        let starting_cap = if same_network {
-            prev_start_subfils.saturating_add(net_flow_subfils).max(0)
-        } else {
-            cash_subfils.saturating_add(total_basis_subfils)
-        };
         let net_flow_usd = if same_network {
             (net_flow_subfils as f64) / (fx * 10_000.0)
         } else {
             0.0
         };
 
+        let mut starting_cap = if same_network {
+            prev_start_subfils
+        } else {
+            cash_subfils.saturating_add(total_basis_subfils)
+        };
+
         if !same_network {
             tx.execute("DELETE FROM ledger_entries", [])
                 .map_err(|e| format!("reset entries on network switch: {e}"))?;
+            let _ = tx.execute(
+                "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', '0')
+                 ON CONFLICT(k) DO UPDATE SET v = '0'",
+                [],
+            );
+            let _ = tx.execute(
+                "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', '0')
+                 ON CONFLICT(k) DO UPDATE SET v = '0'",
+                [],
+            );
+        } else if net_flow_usd.abs() >= 1.00 {
+            // Isolate unexplained external outflows/inflows >= $1.00 into suspense buckets
+            // so Pure Spot Trading P&L stays protected and reconciliation holds exact 0.0000!
+            let abs_sub = net_flow_subfils.abs();
+            let abs_usd = (net_flow_usd.abs() * 100.0).round() / 100.0;
+            if net_flow_subfils < 0 {
+                let cur_out: i64 = tx
+                    .query_row(
+                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0);
+                let next_out = cur_out.saturating_add(abs_sub);
+                let _ = tx.execute(
+                    "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![next_out.to_string()],
+                );
+                let msg = format!(
+                    "Your synced Binance balance dropped by ${abs_usd:.2} outside recorded SBTA Spot trades. Did you spend or withdraw these funds? Until you confirm, Pure Spot Trading P&L stays protected and Aras AI scales to your real remaining balance."
+                );
+                let _ = tx.execute(
+                    "INSERT INTO notifications(
+                        kind, severity, title, message, amount_usd, amount_subfils,
+                        created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                     ) VALUES ('balance_mismatch_outflow', 'info', 'Unexplained balance drop detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
+                    params![msg, abs_usd, abs_sub, now],
+                );
+            } else {
+                let cur_in: i64 = tx
+                    .query_row(
+                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0);
+                let next_in = cur_in.saturating_add(abs_sub);
+                let _ = tx.execute(
+                    "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![next_in.to_string()],
+                );
+                let msg = format!(
+                    "Your synced Binance balance increased by ${abs_usd:.2} outside recorded SBTA Spot trades. Was this an external deposit or transfer? Until you confirm, your Spot trading return stays accurate and Aras AI scales to your updated balance."
+                );
+                let _ = tx.execute(
+                    "INSERT INTO notifications(
+                        kind, severity, title, message, amount_usd, amount_subfils,
+                        created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                     ) VALUES ('balance_mismatch_inflow', 'info', 'New external funds detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
+                    params![msg, abs_usd, abs_sub, now],
+                );
+            }
+        } else if net_flow_subfils != 0 {
+            // Sub-dollar rounding / dust (< $1.00): keep reconciliation exact without noisy prompts
+            starting_cap = prev_start_subfils.saturating_add(net_flow_subfils).max(0);
         }
         tx.execute(
             "UPDATE account_config
@@ -3231,6 +3895,27 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v4->v5 failed: {e}"))?;
     }
+    if current_ver < 6 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                amount_usd REAL NOT NULL DEFAULT 0.0,
+                amount_subfils INTEGER NOT NULL DEFAULT 0,
+                created_utc TEXT NOT NULL,
+                read INTEGER NOT NULL DEFAULT 0,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolution_kind TEXT NOT NULL DEFAULT '',
+                resolution_note TEXT NOT NULL DEFAULT '',
+                requires_prompt INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 6;",
+        )
+        .map_err(|e| format!("migration v5->v6 failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -3578,6 +4263,75 @@ mod tests {
         );
         let st3 = db.compute_statement()?;
         assert_eq!(st3.reconciliation.discrepancy_subfils, 0);
+
+        // Sync 4: Unexplained $250 cash spend outside SBTA -> isolates in suspense, creates notification,
+        // keeps Trading P&L untouched and discrepancy == 0.0000; resolving as personal_card_spend clears suspense cleanly!
+        let pnl_before_spend = st3.reconciliation.trading_pnl_subfils;
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "9750.0"), ("MOCK", "50000.0")]),
+            &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
+            3.6725,
+        )?;
+        let st4 = db.compute_statement()?;
+        assert_eq!(st4.reconciliation.discrepancy_subfils, 0);
+        assert_eq!(st4.reconciliation.trading_pnl_subfils, pnl_before_spend);
+        let (pend_out, pend_in) = db.get_pending_unclassified_usd(3.6725);
+        assert!((pend_out - 250.0).abs() < 0.05, "pend_out={pend_out}");
+        assert!(pend_in > 49_000.0, "pend_in={pend_in}");
+
+        let notifs = db.list_notifications(10)?;
+        let out_notif = notifs
+            .iter()
+            .find(|n| n.kind == "balance_mismatch_outflow" && !n.resolved)
+            .expect("expected outflow mismatch notification");
+        assert!(out_notif.requires_prompt);
+        let resolved = db.resolve_notification(
+            out_notif.id,
+            "personal_card_spend",
+            None,
+            Some("Groceries on Binance Card"),
+            3.6725,
+        )?;
+        assert!(resolved.resolved);
+        assert!(!resolved.requires_prompt);
+        let (pend_out_after, _) = db.get_pending_unclassified_usd(3.6725);
+        assert!(pend_out_after < 0.01, "suspense should be cleared, got {pend_out_after}");
+        let st5 = db.compute_statement()?;
+        assert_eq!(st5.reconciliation.discrepancy_subfils, 0);
+        assert_eq!(st5.reconciliation.trading_pnl_subfils, pnl_before_spend);
+        assert!(st5.reconciliation.card_personal_outflows_subfils > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn coin_governance_pin_exclude_restore_and_mode_split_work_cleanly() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_coin_gov_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        let (pins, excls) = db.pin_coin("btc")?;
+        assert!(pins.contains(&"BTCUSDT".to_string()));
+        assert!(excls.is_empty());
+
+        let (pins2, excls2) = db.exclude_coin("BTCUSDT")?;
+        assert!(!pins2.contains(&"BTCUSDT".to_string()));
+        assert!(excls2.contains(&"BTCUSDT".to_string()));
+        assert_eq!(db.get_excluded_coins(), vec!["BTCUSDT".to_string()]);
+
+        let (_, excls3) = db.restore_coin("BTCUSDT")?;
+        assert!(excls3.is_empty());
+
+        let p = db.update_profile(&UpdateProfileRequest {
+            account_environment: Some("live".to_string()),
+            ai_mode: Some("advisory".to_string()),
+            bot_paused: Some(false),
+            ..Default::default()
+        })?;
+        assert_eq!(p.account_environment, "live");
+        assert_eq!(p.ai_mode, "advisory");
+        assert_eq!(p.execution_mode, "advisory");
+        assert!(p.bot_paused, "advisory mode must always keep bot_paused=true");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

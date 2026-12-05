@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.1"
+  #define MyAppVersion "3.2.2"
 #endif
 
 [Setup]
@@ -23,7 +23,7 @@ Compression=lzma2/normal
 SolidCompression=no
 WizardStyle=modern
 SetupIconFile=..\..\assets\sbta-logo.ico
-UninstallDisplayIcon={app}\sbta-live.exe
+UninstallDisplayIcon={app}\sbta-logo.ico
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
@@ -39,12 +39,13 @@ Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{tmp}\aras-ai-4b-q4_k_m.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\assets\sbta-logo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\API_CONTRACT.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\SBTA"; Filename: "{app}\sbta-live.exe"
-Name: "{group}\Uninstall SBTA"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\SBTA"; Filename: "{app}\sbta-live.exe"; Tasks: desktopicon
+Name: "{group}\SBTA"; Filename: "{app}\sbta-live.exe"; IconFilename: "{app}\sbta-logo.ico"
+Name: "{group}\Uninstall SBTA"; Filename: "{uninstallexe}"; IconFilename: "{app}\sbta-logo.ico"
+Name: "{autodesktop}\SBTA"; Filename: "{app}\sbta-live.exe"; IconFilename: "{app}\sbta-logo.ico"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\sbta-live.exe"; Description: "Launch SBTA and begin guided setup"; Flags: nowait postinstall skipifsilent

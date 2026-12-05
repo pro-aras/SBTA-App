@@ -32,6 +32,11 @@ use tao::platform::unix::WindowExtUnix;
 #[cfg(target_os = "linux")]
 use wry::WebViewBuilderExtUnix;
 
+#[cfg(target_os = "windows")]
+use tao::dpi::PhysicalSize;
+#[cfg(target_os = "windows")]
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows};
+
 #[cfg(target_os = "linux")]
 const TRANSPARENT_SHELL_CSS: &str = "\
 window.sbta-transparent-shell, \
@@ -138,14 +143,57 @@ fn configure_linux_transparent_shell(gtk_win: &gtk::ApplicationWindow, vbox: &gt
     }
 }
 
-fn decode_embedded_icon() -> Option<Icon> {
+fn downsample_rgba_half(src: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
+    let dst_w = (width / 2).max(1);
+    let dst_h = (height / 2).max(1);
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+    for dy in 0..dst_h {
+        let sy0 = dy * 2;
+        let sy1 = (sy0 + 1).min(height - 1);
+        for dx in 0..dst_w {
+            let sx0 = dx * 2;
+            let sx1 = (sx0 + 1).min(width - 1);
+
+            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+            let mut r_pre = 0u32;
+            let mut g_pre = 0u32;
+            let mut b_pre = 0u32;
+            let mut a_sum = 0u32;
+
+            for (sx, sy) in coords {
+                let idx = ((sy * width + sx) * 4) as usize;
+                let a = u32::from(src[idx + 3]);
+                r_pre += u32::from(src[idx]) * a;
+                g_pre += u32::from(src[idx + 1]) * a;
+                b_pre += u32::from(src[idx + 2]) * a;
+                a_sum += a;
+            }
+
+            let out_idx = ((dy * dst_w + dx) * 4) as usize;
+            if a_sum == 0 {
+                out[out_idx..out_idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let half = a_sum / 2;
+                out[out_idx] = ((r_pre + half) / a_sum).min(255) as u8;
+                out[out_idx + 1] = ((g_pre + half) / a_sum).min(255) as u8;
+                out[out_idx + 2] = ((b_pre + half) / a_sum).min(255) as u8;
+                out[out_idx + 3] = ((a_sum + 2) / 4).min(255) as u8;
+            }
+        }
+    }
+
+    (out, dst_w, dst_h)
+}
+
+fn decode_embedded_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let decoder = png::Decoder::new(Cursor::new(EMBEDDED_LOGO_PNG));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
 
-    let rgba = match info.color_type {
+    let mut rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
@@ -171,7 +219,22 @@ fn decode_embedded_icon() -> Option<Icon> {
         _ => return None,
     };
 
-    Icon::from_rgba(rgba, info.width, info.height).ok()
+    let mut width = info.width;
+    let mut height = info.height;
+    // Stay within the 256x256 Win32 ICON_BIG ceiling while preserving sharp alpha edges.
+    while width > 256 || height > 256 {
+        let (next, nw, nh) = downsample_rgba_half(&rgba, width, height);
+        rgba = next;
+        width = nw;
+        height = nh;
+    }
+
+    Some((rgba, width, height))
+}
+
+fn decode_embedded_icon() -> Option<Icon> {
+    let (rgba, width, height) = decode_embedded_icon_rgba()?;
+    Icon::from_rgba(rgba, width, height).ok()
 }
 
 /// Launches the native SBTA desktop shell on the current (main) thread and runs until closed.
@@ -195,8 +258,30 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
         .with_resizable(true);
 
-    if let Some(icon) = decode_embedded_icon() {
-        wb = wb.with_window_icon(Some(icon));
+    #[cfg(target_os = "windows")]
+    {
+        // Attach BOTH ICON_SMALL (with_window_icon) and ICON_BIG (with_taskbar_icon) so
+        // the Windows taskbar, Alt-Tab switcher, and window shell always display the real
+        // SBTA logo. Prefer the multi-resolution Win32 .ico resource embedded by build.rs
+        // (resource ID 1) with fallback to the embedded 256x256 RGBA PNG logo.
+        let window_icon = Icon::from_resource(1, Some(PhysicalSize::new(32, 32)))
+            .ok()
+            .or_else(decode_embedded_icon);
+        let taskbar_icon = Icon::from_resource(1, None)
+            .ok()
+            .or_else(decode_embedded_icon);
+        if let Some(icon) = window_icon {
+            wb = wb.with_window_icon(Some(icon));
+        }
+        if let Some(icon) = taskbar_icon {
+            wb = wb.with_taskbar_icon(Some(icon));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(icon) = decode_embedded_icon() {
+            wb = wb.with_window_icon(Some(icon));
+        }
     }
 
     let window = wb
@@ -322,8 +407,25 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_window_command, WindowCommand};
+    use super::{decode_embedded_icon, decode_embedded_icon_rgba, parse_window_command, WindowCommand};
     use tao::window::ResizeDirection;
+
+    #[test]
+    fn decodes_embedded_logo_within_windows_icon_ceiling() {
+        let (rgba, width, height) =
+            decode_embedded_icon_rgba().expect("embedded SBTA logo PNG must decode");
+        assert_eq!(width, 256);
+        assert_eq!(height, 256);
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+        // Original SBTA rounded-squircle logo has transparent outer corners and opaque center.
+        assert_eq!(rgba[3], 0, "top-left corner must stay transparent");
+        let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+        assert_eq!(rgba[center_idx + 3], 255, "logo center must be opaque");
+        assert!(
+            decode_embedded_icon().is_some(),
+            "decoded RGBA logo must construct a valid tao window Icon"
+        );
+    }
 
     #[test]
     fn parses_all_eight_resize_directions() {

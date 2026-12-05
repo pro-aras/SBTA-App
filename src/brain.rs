@@ -10,6 +10,9 @@
 use crate::algo_evo::{
     detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, ALGO_FAMILIES, HORIZONS,
 };
+use crate::autonomous::{
+    has_matching_binance_key, resolve_current_calibration, AutonomousCalibration,
+};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_scaled, verify_binance_account,
     CandlePoint,
@@ -311,21 +314,23 @@ impl BrainEngine {
             "profile",
             0.95,
         );
-        let risk_label = if new.max_coin_alloc_pct <= 12.0 && new.daily_loss_stop_pct <= 3.0 {
-            "Conservative Spot sizing & strict daily stop"
+        let risk_label = if new.autonomy_mode == "autonomous" {
+            "Autonomous Aras AI dynamically adapts Spot risk limits under Shariah rules"
+        } else if new.max_coin_alloc_pct <= 12.0 && new.daily_loss_stop_pct <= 3.0 {
+            "Conservative manual Spot caps & strict daily stop"
         } else if new.max_coin_alloc_pct >= 25.0 {
-            "Active Spot sizing within Halal rules"
+            "Active manual Spot caps within Halal rules"
         } else {
-            "Balanced Spot risk guardrails"
+            "Balanced manual Spot guardrails"
         };
         let _ = ledger.upsert_user_memory("risk_comfort", "risk", risk_label, "profile", 0.9);
         let _ = ledger.upsert_user_memory(
             "autonomy_preference",
             "execution",
             if new.autonomy_mode == "manual" {
-                "Prefers explicit manual guardrail caps"
+                "Manual Limits: Aras AI decides trades within fixed user guardrail caps"
             } else {
-                "Prefers autonomous Spot risk sizing under Shariah limits"
+                "Autonomous Aras AI: full authority to set and adapt risk limits continuously"
             },
             "profile",
             0.9,
@@ -339,6 +344,218 @@ impl BrainEngine {
                 0.85,
             );
         }
+    }
+
+    /// Persists structured operational context into `user_memories` whenever onboarding completes,
+    /// API keys are connected/removed, manual caps change, or the user toggles Autonomous vs Manual.
+    pub fn sync_aras_operational_memory(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        cal: &AutonomousCalibration,
+    ) {
+        let profile = ledger.get_profile().unwrap_or_default();
+        let has_key = has_matching_binance_key(vault, &profile.account_environment);
+        let env_label = if profile.account_environment == "live" {
+            "Official Binance (Live)"
+        } else {
+            "Binance Testnet (Practice)"
+        };
+
+        let operating_mode = if !has_key {
+            "Explore Mode (no Binance API key connected, read-only, zero orders)".to_string()
+        } else if profile.ai_mode == "advisory" {
+            format!(
+                "{env_label} · Monitoring Only (analyzes real holdings and advises buy/hold/sell with zero order execution)"
+            )
+        } else if profile.account_environment == "live" {
+            format!(
+                "{env_label} · {} ({})",
+                if profile.ai_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
+                if profile.bot_paused {
+                    "paused until armed"
+                } else {
+                    "armed for 1x Halal Spot execution"
+                }
+            )
+        } else {
+            format!(
+                "{env_label} · {} ({})",
+                if profile.ai_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
+                if profile.bot_paused {
+                    "paused, zero real money"
+                } else {
+                    "active practice funds, zero real money"
+                }
+            )
+        };
+        let _ = ledger.upsert_user_memory(
+            "aras_operating_mode",
+            "operations",
+            &operating_mode,
+            "system_sync",
+            0.99,
+        );
+
+        let risk_authority = if profile.ai_mode == "advisory" {
+            "Monitoring Only (Advisory): Aras AI monitors live holdings, candles, RSI, Shariah screening, and news to advise without placing orders.".to_string()
+        } else if profile.ai_mode == "autonomous" {
+            if cal.status == "active" {
+                format!(
+                    "Autonomous authority ({}): dynamic max coin {:.1}%, cash reserve {:.1}%, daily stop {:.1}%, max drawdown {:.1}% (RSI {:.0}, vol {:.2}%).",
+                    cal.regime,
+                    cal.dynamic_max_coin_pct,
+                    cal.dynamic_cash_reserve_pct,
+                    cal.dynamic_daily_loss_stop_pct,
+                    cal.dynamic_max_drawdown_pct,
+                    cal.signals.avg_rsi_14,
+                    cal.signals.avg_volatility_pct
+                )
+            } else {
+                "Autonomous authority selected, awaiting verified Binance API key before adapting live limits.".to_string()
+            }
+        } else {
+            format!(
+                "Manual Limits active: Aras AI decides from live market, RSI, Shariah, and news while obeying caps (max coin {:.1}%, reserve {:.1}%, daily stop {:.1}%, max DD {:.1}%).",
+                profile.max_coin_alloc_pct,
+                profile.reserve_cash_pct,
+                profile.daily_loss_stop_pct,
+                profile.max_drawdown_pct
+            )
+        };
+        let _ = ledger.upsert_user_memory(
+            "aras_risk_authority",
+            "operations",
+            &risk_authority,
+            "system_sync",
+            0.99,
+        );
+
+        // Coin governance memory (pinned & user-excluded coins)
+        let gov_summary = if profile.pinned_coins.is_empty() && profile.excluded_coins.is_empty() {
+            "All Shariah-compliant coins open to Aras AI (no manual exclusions).".to_string()
+        } else {
+            let pins = if profile.pinned_coins.is_empty() {
+                "none".to_string()
+            } else {
+                profile.pinned_coins.join(", ")
+            };
+            let excls = if profile.excluded_coins.is_empty() {
+                "none".to_string()
+            } else {
+                profile.excluded_coins.join(", ")
+            };
+            format!("Pinned Halal coins: {pins}. Excluded by user (never buy): {excls}.")
+        };
+        let _ = ledger.upsert_user_memory(
+            "aras_coin_governance",
+            "operations",
+            &gov_summary,
+            "system_sync",
+            0.97,
+        );
+
+        // Unexplained balance-mismatch suspense memory (so Aras AI can gently remind the user)
+        let fx_now = self.cached_fx_or_default();
+        let usd_to_aed = *fx_now.rates.get("AED").unwrap_or(&3.6725);
+        let (pend_out, pend_in) = ledger.get_pending_unclassified_usd(usd_to_aed);
+        if pend_out >= 1.0 || pend_in >= 1.0 {
+            let gap_msg = if pend_out >= 1.0 && pend_in >= 1.0 {
+                format!(
+                    "Unclassified balance changes pending confirmation: ${pend_out:.2} outflow and ${pend_in:.2} inflow. Pure Spot P&L is protected and sizing scales to real remaining balance."
+                )
+            } else if pend_out >= 1.0 {
+                format!(
+                    "Unclassified ${pend_out:.2} balance drop pending user confirmation (card spend or withdrawal). Pure Spot P&L stays protected and Aras AI scales to real remaining balance."
+                )
+            } else {
+                format!(
+                    "Unclassified ${pend_in:.2} external balance increase pending confirmation. Pure Spot P&L stays protected."
+                )
+            };
+            let _ = ledger.upsert_user_memory(
+                "aras_pending_balance_gap",
+                "account",
+                &gap_msg,
+                "system_sync",
+                0.98,
+            );
+        } else {
+            let _ = ledger.delete_user_memory("aras_pending_balance_gap");
+        }
+
+        let account_status = if !has_key {
+            "No verified Binance API key connected (Explore Mode).".to_string()
+        } else if cal.account_snapshot.total_usd > 0.0 {
+            let held = if cal.account_snapshot.held_halal_coins.is_empty() {
+                "none".to_string()
+            } else {
+                cal.account_snapshot
+                    .held_halal_coins
+                    .iter()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "Verified {} account synced: ${:.2} total, ${:.2} free cash, held Halal coins: {}.",
+                cal.signals.active_mode,
+                cal.account_snapshot.total_usd,
+                cal.account_snapshot.free_cash_usd,
+                held
+            )
+        } else {
+            format!(
+                "Verified {} API key connected; ready for live balance sync.",
+                cal.signals.active_mode
+            )
+        };
+        let _ = ledger.upsert_user_memory(
+            "aras_account_status",
+            "account",
+            &account_status,
+            "system_sync",
+            0.98,
+        );
+
+        let coins_str = if !profile.cycle_coins.is_empty() {
+            profile
+                .cycle_coins
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else if !cal.recommended_coins.is_empty() {
+            cal.recommended_coins
+                .iter()
+                .take(6)
+                .map(|c| c.symbol.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            "BTCUSDT, ETHUSDT, SOLUSDT, ADAUSDT".to_string()
+        };
+        let capital_scope = format!(
+            "Budget ${:.0} ({}), focus Halal coins: {}.",
+            profile.practice_budget_usd, profile.display_currency, coins_str
+        );
+        let _ = ledger.upsert_user_memory(
+            "aras_capital_scope",
+            "account",
+            &capital_scope,
+            "system_sync",
+            0.96,
+        );
     }
 
     pub async fn harness_status(&self) -> HarnessStatus {
@@ -398,14 +615,18 @@ impl BrainEngine {
             .ok()
             .and_then(|l| l.status(vault).ok());
 
+        let auto_cal = resolve_current_calibration(ledger, vault);
+        let has_key = has_matching_binance_key(vault, &profile.execution_mode);
         let lab_cycles = lab.as_ref().map(|s| s.cycles_completed).unwrap_or(0);
         let cache_key = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             now_local.format("%Y-%m-%d-%H"),
             profile.user_name,
+            profile.execution_mode,
             profile.autonomy_mode,
             profile.bot_paused,
             profile.display_currency,
+            auto_cal.regime,
             lab_cycles / 4
         );
         if !force {
@@ -464,11 +685,37 @@ impl BrainEngine {
             18..=22 => format!("Good evening{name_part}"),
             _ => format!("Quiet night{name_part}"),
         };
-        let fallback_summary = if let Some(ref s) = lab {
+        let fallback_summary = if !has_key {
             format!(
-                "{} mode ({}) · Lab Gen {} at {:+.2}% across {} cycles · {}",
-                if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous Aras AI" },
+                "Explore Mode (no API key connected) · {} · {}",
+                if profile.autonomy_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
+                hawl_line
+            )
+        } else if profile.execution_mode == "advisory" {
+            format!(
+                "Live Binance Advisory Only · {} ({}) · {}",
+                if profile.autonomy_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
+                auto_cal.regime,
+                hawl_line
+            )
+        } else if let Some(ref s) = lab {
+            format!(
+                "{} ({}) · {} · Lab Gen {} at {:+.2}% across {} cycles · {}",
+                if profile.autonomy_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
                 if profile.bot_paused { "Paused" } else { "Active" },
+                auto_cal.regime,
                 s.evolution_generation,
                 s.evolving.return_pct,
                 s.cycles_completed,
@@ -476,9 +723,14 @@ impl BrainEngine {
             )
         } else {
             format!(
-                "{} · {} · {}",
+                "{} · {} ({}) · {}",
                 weekday,
-                if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous Aras AI" },
+                if profile.autonomy_mode == "manual" {
+                    "Manual Limits"
+                } else {
+                    "Autonomous Aras AI"
+                },
+                auto_cal.regime,
                 hawl_line
             )
         };
@@ -493,13 +745,17 @@ impl BrainEngine {
         };
 
         if self.harness_connected().await {
-            let sys = "You are Aras AI, the living on-device finance companion inside SBTA. Output EXACTLY two short lines with zero em-dashes and zero quotes:\nLINE1: A natural, warm, time-and-weekday-aware greeting (3 to 7 words max, include user's name if provided).\nLINE2: One crisp sentence (max 22 words) updating the user on what you are monitoring or how the Practice Lab / portfolio stands using ONLY verified facts.";
+            let sys = "You are Aras AI, the living on-device finance companion inside SBTA. Output EXACTLY two short lines with zero em-dashes and zero quotes:\nLINE1: A natural, warm, time-and-weekday-aware greeting (3 to 7 words max, include user's name if provided).\nLINE2: One crisp sentence (max 22 words) updating the user on what you are monitoring or how the account stands using ONLY verified facts.";
             let user_prompt = format!(
-                "Local time: {weekday}, {date_str} ({day_part}) | User: {} | Mode: {} ({}) | Autonomy: {} | {lab_line} {hawl_line}",
+                "Local time: {weekday}, {date_str} ({day_part}) | User: {} | Key Connected: {} | Mode: {} ({}) | Authority: {} | Regime: {} | Dynamic Reserve: {:.1}% | Max Coin: {:.1}% | {lab_line} {hawl_line}",
                 if profile.user_name.is_empty() { "Investor" } else { &profile.user_name },
+                if has_key { "YES" } else { "NO (Explore Mode)" },
                 profile.execution_mode,
                 if profile.bot_paused { "Paused" } else { "Active" },
-                profile.autonomy_mode
+                profile.autonomy_mode,
+                auto_cal.regime,
+                auto_cal.dynamic_cash_reserve_pct,
+                auto_cal.dynamic_max_coin_pct
             );
             if let Ok(comp) = self
                 .harness
@@ -551,23 +807,50 @@ impl BrainEngine {
         ledger: &LedgerDb,
     ) -> Option<String> {
         let profile = ledger.get_profile().ok()?;
-        let fallback = format!(
-            "Noted your update ({event_summary}). I have synced your {} workspace preferences while keeping 1x Halal Spot protection active.",
-            if profile.autonomy_mode == "manual" { "Manual Override" } else { "Autonomous" }
-        );
+        let auto_cal = crate::autonomous::load_calibration(ledger);
+        let (eff_coin, eff_res, eff_daily, eff_dd) = if profile.autonomy_mode == "autonomous" {
+            if let Some(ref c) = auto_cal {
+                (
+                    c.dynamic_max_coin_pct,
+                    c.dynamic_cash_reserve_pct,
+                    c.dynamic_daily_loss_stop_pct,
+                    c.dynamic_max_drawdown_pct,
+                )
+            } else {
+                (12.0, 30.0, 2.0, 7.0)
+            }
+        } else {
+            (
+                profile.max_coin_alloc_pct,
+                profile.reserve_cash_pct,
+                profile.daily_loss_stop_pct,
+                profile.max_drawdown_pct,
+            )
+        };
+        let fallback = if profile.autonomy_mode == "manual" {
+            format!(
+                "Noted your update ({event_summary}). I will continue analyzing live trends, RSI, Shariah screening, and news while strictly obeying your Manual Limits (max coin {:.1}%, reserve {:.1}%, daily stop {:.1}%).",
+                eff_coin, eff_res, eff_daily
+            )
+        } else {
+            format!(
+                "Noted your update ({event_summary}). Autonomous Aras AI has reconfigured your live guardrails (max coin {:.1}%, reserve {:.1}%, daily stop {:.1}%) while keeping 1x Halal Spot protection locked.",
+                eff_coin, eff_res, eff_daily
+            )
+        };
         if !self.harness_connected().await {
             return Some(fallback);
         }
-        let sys = "You are Aras AI inside SBTA. The user just changed a setting manually in the app. In 1 to 2 crisp, helpful sentences (zero em-dashes, no canned self-intro), acknowledge exactly what they changed, explain the practical impact on autonomous vs manual Halal Spot management, and offer one concise suggestion if relevant.";
+        let sys = "You are Aras AI inside SBTA. The user just changed a setting in the app. In 1 to 2 crisp, helpful sentences (zero em-dashes, no canned self-intro), acknowledge exactly what they changed, explain the practical impact on Autonomous Aras AI vs Manual Limits Halal Spot management, and offer one concise suggestion if relevant.";
         let user_prompt = format!(
-            "User manual change: {event_summary}\nCurrent state: autonomy_mode={}, execution_mode={}, paused={}, max_coin={}%, reserve={}%, daily_stop={}%, max_dd={}%, currency={}",
+            "User change: {event_summary}\nCurrent state: autonomy_mode={}, execution_mode={}, paused={}, active_max_coin={:.1}%, active_reserve={:.1}%, active_daily_stop={:.1}%, active_max_dd={:.1}%, currency={}",
             profile.autonomy_mode,
             profile.execution_mode,
             profile.bot_paused,
-            profile.max_coin_alloc_pct,
-            profile.reserve_cash_pct,
-            profile.daily_loss_stop_pct,
-            profile.max_drawdown_pct,
+            eff_coin,
+            eff_res,
+            eff_daily,
+            eff_dd,
             profile.display_currency
         );
         match self.harness.chat_complete(sys, &user_prompt, 110, false).await {
@@ -792,17 +1075,56 @@ impl BrainEngine {
 
         let now_local = Local::now();
         let cmm_trained_now = self.cmm_status(ledger).trained;
+        let auto_cal = resolve_current_calibration(ledger, vault);
+        let has_key = has_matching_binance_key(vault, &profile.account_environment);
         let clock_context = format!(
-            "Local Clock: {} ({}) | Autonomy: {} | CMM Side-Brain: {}",
+            "Local Clock: {} ({}) | Environment: {} | Connection: {} | AI Mode: {} | Regime: {} | CMM Side-Brain: {}",
             now_local.format("%A, %Y-%m-%d %H:%M"),
             now_local.format("%Z"),
-            profile.autonomy_mode,
+            if profile.account_environment == "live" {
+                "Official Binance (Live)"
+            } else {
+                "Binance Testnet (Practice)"
+            },
+            if has_key {
+                "Verified Binance API Key Connected"
+            } else {
+                "Explore Mode (No Binance API Key Connected)"
+            },
+            profile.ai_mode,
+            auto_cal.regime,
             if cmm_trained_now {
                 "trained_active"
             } else {
                 "standby"
             }
         );
+
+        let authority_line = if profile.ai_mode == "advisory" {
+            "Active Risk Authority: MONITORING ONLY (Advisory mode: analyzes live holdings, candles, RSI, Shariah screening, and news to advise with zero order execution)".to_string()
+        } else if profile.ai_mode == "autonomous" {
+            format!(
+                "Active Risk Authority: FULL AUTONOMOUS ARAS AI (Status: {}, Regime: {}, MaxCoin {:.1}%, CashReserve {:.1}%, DailyStop {:.1}%, MaxDD {:.1}%, AvgRSI14 {:.1}, Vol {:.2}%, Breadth {:.0}%, News: {})",
+                auto_cal.status,
+                auto_cal.regime,
+                auto_cal.dynamic_max_coin_pct,
+                auto_cal.dynamic_cash_reserve_pct,
+                auto_cal.dynamic_daily_loss_stop_pct,
+                auto_cal.dynamic_max_drawdown_pct,
+                auto_cal.signals.avg_rsi_14,
+                auto_cal.signals.avg_volatility_pct,
+                auto_cal.signals.trend_breadth_pct,
+                auto_cal.signals.news_sentiment
+            )
+        } else {
+            format!(
+                "Active Risk Authority: MANUAL LIMITS (Aras AI makes decisions from live candles/RSI/Shariah/news while strictly obeying user caps: MaxCoin {:.1}%, DailyStop {:.1}%, MaxDD {:.1}%, CashReserve {:.1}%)",
+                profile.max_coin_alloc_pct,
+                profile.daily_loss_stop_pct,
+                profile.max_drawdown_pct,
+                profile.reserve_cash_pct
+            )
+        };
 
         let portfolio_context = if let Some(st) = &stmt {
             let mut sorted_pos = positions.clone();
@@ -827,7 +1149,7 @@ impl BrainEngine {
                 "{clock_context}\n\
                  User: {user_label} | Currency: {} | Mode: {} ({})\n\
                  Equity: {} | Cash: {} | Spot P&L: {} | Card Outflows (isolated): {}\n\
-                 Manual Guardrail Caps: MaxCoin {}%, DailyStop {}%, MaxDD {}%, Reserve {}%\n\
+                 {authority_line}\n\
                  Positions: {}\n\
                  Zakat: {}, Hawl {}/354, Due {}, Purification {}",
                 profile.display_currency,
@@ -841,10 +1163,6 @@ impl BrainEngine {
                 ),
                 fmt_disp(st.reconciliation.trading_pnl_subfils),
                 fmt_disp(st.reconciliation.card_personal_outflows_subfils),
-                profile.max_coin_alloc_pct,
-                profile.daily_loss_stop_pct,
-                profile.max_drawdown_pct,
-                profile.reserve_cash_pct,
                 if pos_list.is_empty() {
                     "None synced yet".to_string()
                 } else {
@@ -856,7 +1174,10 @@ impl BrainEngine {
                 fmt_disp(st.zakat.purification_owed_subfils),
             )
         } else {
-            format!("{clock_context}\nUser: {user_label} | Currency: {}", profile.display_currency)
+            format!(
+                "{clock_context}\nUser: {user_label} | Currency: {}\n{authority_line}",
+                profile.display_currency
+            )
         };
 
         // Keep `shariah_context` static across turns so llama-server's KV cache is NEVER invalidated
@@ -970,7 +1291,7 @@ impl BrainEngine {
             }
         }
 
-        let mem_items = ledger.list_user_memories(6).unwrap_or_default();
+        let mem_items = ledger.list_user_memories(14).unwrap_or_default();
         let personalization_ctx = if mem_items.is_empty() {
             "No custom user habits recorded yet (adapts naturally over time).".to_string()
         } else {
@@ -1658,25 +1979,8 @@ fn try_apply_declarative_harness_request(msg: &str, ledger: &LedgerDb) -> Option
             let cl = c.to_ascii_lowercase();
             if low.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|w| w == cl) {
                 let _ = ledger.update_profile(&UpdateProfileRequest {
-                    onboarding_completed: None,
-                    user_name: None,
                     display_currency: Some(c.to_string()),
-                    theme_mode: None,
-                    execution_mode: None,
-                    autonomy_mode: None,
-                    keep_awake_enabled: None,
-                    auto_net_refresh_enabled: None,
-                    practice_budget_usd: None,
-                    bot_paused: None,
-                    max_coin_alloc_pct: None,
-                    daily_loss_stop_pct: None,
-                    max_drawdown_pct: None,
-                    reserve_cash_pct: None,
-                    shariah_strictness: None,
-                    nisab_standard: None,
-                    hawl_day: None,
-                    cycle_coins: None,
-                    watchlist_coins: None,
+                    ..Default::default()
                 });
                 return Some(layout_reply(
                     &format!("Switched your display currency to {c}. All balances and positions now convert using live FX rates."),
