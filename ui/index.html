@@ -5546,18 +5546,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
               </div>
             </div>
-            <div class="row-between">
-              <label class="m3-switch-row" for="exVerifyLive">
-                <span class="m3-switch">
-                  <input type="checkbox" id="exVerifyLive" checked>
-                  <span class="m3-switch-track">
-                    <span class="m3-switch-thumb">
-                      <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg>
-                    </span>
-                  </span>
-                </span>
-                <span>Verify Spot-only permissions live before saving</span>
-              </label>
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <span class="card-meta">Verifies 1x Spot-only and Withdrawals-Off live with Binance before saving. Live keys start paused safely.</span>
               <button type="button" class="btn btn-primary" id="saveExchangeKeyBtn">Verify &amp; Save Key</button>
             </div>
             <div class="verify-checks-grid" id="exVerifyChecks" hidden></div>
@@ -5913,13 +5903,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </button>
           </div>
         </div>
-        <label class="m3-switch-row" for="apiReqVerifyLive">
-          <span class="m3-switch">
-            <input type="checkbox" id="apiReqVerifyLive" checked>
-            <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
-          </span>
-          <span>Verify Spot-only permissions live before activating</span>
-        </label>
+        <div class="card-meta">Verifies 1x Spot-only and Withdrawals-Off live with Binance before connecting. Live accounts always start paused until confirmed.</div>
         <div class="verify-checks-grid" id="apiReqVerifyChecks" hidden></div>
       </div>
       <div class="modal-footer-2" style="margin-top:16px;">
@@ -6105,22 +6089,66 @@ html[data-theme="light"] .mismatch-prompt-banner {
     };
   }
 
-  function sanitizeCredInput(raw) {
-    let s = String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  function stripCredLabel(line) {
+    let s = String(line || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
     const low = s.toLowerCase();
     for (const p of [
-      'api secret key:', 'binance api key:', 'binance api secret:',
-      'api key:', 'api secret:', 'secret key:', 'api_key:', 'api_secret:',
-      'key:', 'secret:', 'api key=', 'api secret=', 'api_key=', 'api_secret='
+      'binance api secret key:', 'binance api secret:', 'binance api key:',
+      'api secret key:', 'api secret:', 'api key:', 'secret key:',
+      'api_secret:', 'api_key:', 'secret:', 'key:',
+      'api secret=', 'api key=', 'api_secret=', 'api_key=', 'secret=', 'key='
     ]) {
       if (low.startsWith(p)) {
         s = s.slice(p.length).trim();
         break;
       }
     }
-    s = s.replace(/^["'`]+|["'`]+$/g, '');
-    return s.replace(/\s+/g, '');
+    return s.replace(/^["'`]+|["'`]+$/g, '').replace(/\s+/g, '');
   }
+
+  function splitPastedKeyAndSecret(raw) {
+    const cleanedRaw = String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+    const lines = cleanedRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (lines.length >= 2) {
+      let keyTok = '';
+      let secTok = '';
+      const unlabeled = [];
+      for (const l of lines) {
+        const low = l.toLowerCase();
+        const val = stripCredLabel(l);
+        if (val.length < 12) continue;
+        if (low.startsWith('secret') || low.includes('api secret') || low.includes('api_secret')) {
+          if (!secTok) secTok = val;
+        } else if (low.startsWith('api key') || low.startsWith('binance api key') || low.startsWith('api_key') || low.startsWith('key:') || low.startsWith('key=')) {
+          if (!keyTok) keyTok = val;
+        } else {
+          unlabeled.push(val);
+        }
+      }
+      if (keyTok && secTok) return { key: keyTok, secret: secTok };
+      if (unlabeled.length >= 2 && unlabeled[0].length >= 16 && unlabeled[1].length >= 16) {
+        return { key: unlabeled[0], secret: unlabeled[1] };
+      }
+      if (keyTok && unlabeled.length) return { key: keyTok, secret: unlabeled[0] };
+      if (secTok && unlabeled.length) return { key: unlabeled[0], secret: secTok };
+    }
+    return { key: sanitizeCredInput(raw), secret: '' };
+  }
+
+  function sanitizeCredInput(raw) {
+    const cleanedRaw = String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+    const lines = cleanedRaw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    if (lines.length >= 2 && (lines[1].includes(':') || lines[1].includes('='))) {
+      return stripCredLabel(lines[0]);
+    }
+    return stripCredLabel(cleanedRaw);
+  }
+
+  const CRED_PAIR_MAP = {
+    exApiKey: 'exApiSecret',
+    apiReqKey: 'apiReqSecret',
+    onbKey: 'onbSec'
+  };
 
   const EYE_OPEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
   const EYE_OFF_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 4.2A10.4 10.4 0 0 1 12 4c6.4 0 10 8 10 8a17.6 17.6 0 0 1-3.2 4.4M6.6 6.6A17.7 17.7 0 0 0 2 12s3.6 8 10 8a10 10 0 0 0 5.4-1.6M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20"/></svg>';
@@ -6144,6 +6172,22 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if (!inp || !inp.hasAttribute || !inp.hasAttribute('data-cred-input')) return;
     const txt = e.clipboardData && e.clipboardData.getData('text');
     if (typeof txt !== 'string') return;
+    const pairSecretId = CRED_PAIR_MAP[inp.id];
+    if (pairSecretId) {
+      const split = splitPastedKeyAndSecret(txt);
+      if (split.key && split.secret) {
+        const secEl = document.getElementById(pairSecretId);
+        if (secEl) {
+          e.preventDefault();
+          inp.value = split.key;
+          secEl.value = split.secret;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          secEl.dispatchEvent(new Event('input', { bubbles: true }));
+          showToast('Pasted API Key and API Secret into both fields', 'pos');
+          return;
+        }
+      }
+    }
     const cleaned = sanitizeCredInput(txt);
     if (cleaned !== txt) {
       e.preventDefault();
@@ -6423,6 +6467,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       err.required_provider = data.required_provider || '';
       err.execution_mode = data.execution_mode || '';
       err.checks = data.checks || null;
+      err.suggested_provider = data.suggested_provider || (data.checks && data.checks.suggested_provider) || '';
       err.data = data;
       throw err;
     }
@@ -7655,7 +7700,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
     const handles = (app.state.vault && app.state.vault.handles) || [];
     return handles.some(h => {
-      if (h.status !== 'ACTIVE_AIRGAPPED') return false;
+      if (h.status !== 'ACTIVE_AIRGAPPED' || !h.spot_only || !h.withdrawals_disabled) return false;
+      const vm = String(h.verified_mode || '');
+      if (vm !== 'binance_sapi_live' && vm !== 'binance_spot_readonly_verified' && vm !== 'live_binance_testnet_verified') {
+        return false;
+      }
       const isTn = h.provider === 'binance_testnet' || String(h.label || '').toLowerCase().includes('testnet');
       return mode === 'testnet' ? isTn : (h.provider === 'binance' && !isTn);
     });
@@ -7722,7 +7771,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const prov = $('#apiReqProvider').value;
     const key = sanitizeCredInput($('#apiReqKey').value);
     const sec = sanitizeCredInput($('#apiReqSecret').value);
-    const verifyLive = Boolean($('#apiReqVerifyLive')?.checked);
     if (key.length < 12 || sec.length < 12) {
       const failChecks = makePendingChecks();
       failChecks.connection_read = {
@@ -7735,8 +7783,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
     const btn = $('#apiReqSaveBtn');
     btn.disabled = true;
-    btn.textContent = verifyLive ? 'Verifying with Binance...' : 'Saving...';
-    paintApiReqChecks(makePendingChecks(), verifyLive);
+    btn.textContent = 'Verifying with Binance...';
+    paintApiReqChecks(makePendingChecks(), true);
     try {
       const storeRes = await apiJson('/api/vault/store', {
         method: 'POST',
@@ -7745,18 +7793,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
           label: prov === 'binance_testnet' ? 'Testnet Spot Key' : 'Official Spot Key',
           api_key: key,
           api_secret: sec,
-          verify_live: verifyLive
+          verify_live: true
         })
       });
       if (storeRes.checks) paintApiReqChecks(storeRes.checks, false);
       const targetEnv = prov === 'binance_testnet' ? 'testnet' : 'live';
-      if (isExploreMode(app.state) || getAccountEnvironment(app.state) !== targetEnv) {
+      const isReadOnlyLive = storeRes.handle && storeRes.handle.verified_mode === 'binance_spot_readonly_verified';
+      if (isExploreMode(app.state) || getAccountEnvironment(app.state) !== targetEnv || targetEnv === 'live') {
         const alignBody = {
           account_environment: targetEnv,
           execution_mode: targetEnv === 'testnet'
             ? 'testnet'
-            : (getAiMode(app.state) === 'advisory' ? 'advisory' : 'auto_guarded')
+            : ((isReadOnlyLive || getAiMode(app.state) === 'advisory') ? 'advisory' : 'auto_guarded')
         };
+        if (isReadOnlyLive) alignBody.ai_mode = 'advisory';
         if (targetEnv === 'live') alignBody.bot_paused = true;
         await apiJson('/api/profile', {
           method: 'POST',
@@ -7765,11 +7815,18 @@ html[data-theme="light"] .mismatch-prompt-banner {
       }
       await loadState();
       closeModal('apiKeyRequiredModal');
-      showToast(storeRes.verification_note || 'API credentials encrypted and verified locally', 'pos');
-      if (typeof apiKeyReqState.onReady === 'function') {
+      showToast(
+        isReadOnlyLive
+          ? 'Verified read-only Spot key connected in Monitoring Only mode'
+          : (storeRes.verification_note || 'API credentials verified and encrypted locally'),
+        'pos'
+      );
+      if (typeof apiKeyReqState.onReady === 'function' && !isReadOnlyLive) {
         const nextFn = apiKeyReqState.onReady;
         apiKeyReqState.onReady = null;
         await nextFn(targetEnv === 'testnet' ? 'testnet' : (apiKeyReqState.mode === 'testnet' ? 'auto_guarded' : apiKeyReqState.mode));
+      } else {
+        apiKeyReqState.onReady = null;
       }
     } catch (e) {
       if (e.checks) {
@@ -7777,12 +7834,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
       } else {
         const failChecks = makePendingChecks();
         failChecks.connection_read = { status: 'fail', detail: cleanText(e.message || 'Verification failed') };
+        if (e.suggested_provider) failChecks.suggested_provider = e.suggested_provider;
         paintApiReqChecks(failChecks, false);
       }
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Verify & Activate';
+      btn.textContent = 'Verify & Connect';
     }
   });
 
@@ -9626,6 +9684,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
       if (panel) panel.hidden = t !== tab;
     });
     requestAnimationFrame(() => syncSegSlider($('#accountTabs')));
+    if (tab === 'exchange') {
+      if (app.state && !($('#exApiKey')?.value || '').trim()) {
+        const envProv = getAccountEnvironment(app.state) === 'live' ? 'binance' : 'binance_testnet';
+        if ($('#exProvider')) $('#exProvider').value = envProv;
+      }
+      renderVaultHandles();
+    }
     if (tab === 'layout') renderLayoutEditor();
     if (tab === 'updates') loadUpdatesStatus();
   }
@@ -10550,24 +10615,27 @@ html[data-theme="light"] .mismatch-prompt-banner {
       return;
     }
     list.innerHTML = handles.map(h => {
-      const isQuarantined = h.status && h.status !== 'ACTIVE_AIRGAPPED';
+      const isPendingVerify = h.status === 'PENDING_VERIFICATION';
+      const isQuarantined = h.status && h.status !== 'ACTIVE_AIRGAPPED' && !isPendingVerify;
       const vMode = String(h.verified_mode || '');
       const isReadOnlyVerified = vMode === 'binance_spot_readonly_verified';
       const isVerified = Boolean(
         !isQuarantined &&
+        !isPendingVerify &&
         h.spot_only &&
         h.withdrawals_disabled &&
-        (vMode === 'binance_sapi_live' || isReadOnlyVerified || vMode.includes('verified')) &&
-        !vMode.includes('failed')
+        (vMode === 'binance_sapi_live' || isReadOnlyVerified || vMode === 'live_binance_testnet_verified')
       );
       const pillCls = isQuarantined ? 'pill-neg' : isVerified ? 'pill-pos' : 'pill-warn';
       const pillLbl = isQuarantined
         ? 'Quarantined'
-        : isReadOnlyVerified
-          ? 'Verified Read-Only'
-          : isVerified
-            ? 'Verified Spot-Only'
-            : 'Encrypted Locally';
+        : isPendingVerify
+          ? 'Unverified · Re-Verify'
+          : isReadOnlyVerified
+            ? 'Verified Read-Only'
+            : isVerified
+              ? 'Verified Spot-Only'
+              : 'Encrypted Locally';
       const stampText = h.verified_at_iso
         ? `${isVerified ? 'Verified' : 'Saved'} ${fmtLocalTime(h.verified_at_iso)}`
         : 'Encrypted locally';
@@ -10621,7 +10689,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const prov = $('#exProvider').value;
     const apiKey = sanitizeCredInput($('#exApiKey').value);
     const apiSecret = sanitizeCredInput($('#exApiSecret').value);
-    const verifyLive = Boolean($('#exVerifyLive')?.checked);
     if (apiKey.length < 12) {
       const failChecks = makePendingChecks();
       failChecks.connection_read = { status: 'fail', detail: 'Enter a valid API key (at least 12 characters).' };
@@ -10639,8 +10706,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const btn = $('#saveExchangeKeyBtn');
     const prevLbl = btn.textContent;
     btn.disabled = true;
-    btn.textContent = verifyLive ? 'Verifying with Binance...' : 'Saving...';
-    paintExVerifyChecks(makePendingChecks(), verifyLive);
+    btn.textContent = 'Verifying with Binance...';
+    paintExVerifyChecks(makePendingChecks(), true);
     try {
       const res = await apiJson('/api/vault/store', {
         method: 'POST',
@@ -10649,7 +10716,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           label: $('#exLabel').value.trim() || undefined,
           api_key: apiKey,
           api_secret: apiSecret || undefined,
-          verify_live: verifyLive
+          verify_live: true
         })
       });
       if (res.checks) paintExVerifyChecks(res.checks, false);
@@ -10657,13 +10724,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
       $('#exApiSecret').value = '';
       await loadState();
       renderVaultHandles();
-      showToast(res.verification_note || 'API key encrypted and stored locally', 'pos');
+      showToast(res.verification_note || 'API key verified and encrypted locally', 'pos');
     } catch (e) {
       if (e.checks) {
         paintExVerifyChecks(e.checks, false);
       } else {
         const failChecks = makePendingChecks();
         failChecks.connection_read = { status: 'fail', detail: cleanText(e.message || 'Verification failed') };
+        if (e.suggested_provider) failChecks.suggested_provider = e.suggested_provider;
         paintExVerifyChecks(failChecks, false);
       }
       showToast(e.message, 'neg');
@@ -11343,7 +11411,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   function renderVerifyChecksMarkup(checks, verifying = false) {
     const map = checks || makePendingChecks();
-    return VERIFY_CHECK_META.map(({ key, label }) => {
+    const cardsHtml = VERIFY_CHECK_META.map(({ key, label }) => {
       const entry = map[key] || { status: 'pending', detail: 'Pending verification' };
       const st = verifying ? 'checking' : (entry.status || 'pending');
       const cls = st === 'pass' ? 'is-pass' : st === 'fail' ? 'is-fail' : 'is-pending';
@@ -11371,7 +11439,43 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
         </div>`;
     }).join('');
+    const sug = !verifying && map.suggested_provider ? String(map.suggested_provider) : '';
+    const sugBtn = (sug === 'binance' || sug === 'binance_testnet')
+      ? `<div style="grid-column:1/-1;display:flex;justify-content:flex-end;padding-top:4px;">
+          <button type="button" class="btn btn-sm btn-primary" data-switch-suggested-provider="${esc(sug)}">
+            ${sug === 'binance' ? 'Switch to Official Binance Spot & Verify Now' : 'Switch to Binance Testnet & Verify Now'}
+          </button>
+        </div>`
+      : '';
+    return cardsHtml + sugBtn;
   }
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-switch-suggested-provider]') : null;
+    if (!btn) return;
+    const targetProv = btn.dataset.switchSuggestedProvider;
+    if (targetProv !== 'binance' && targetProv !== 'binance_testnet') return;
+    const box = btn.closest('.verify-checks-grid');
+    if (!box) return;
+    if (box.id === 'exVerifyChecks') {
+      if ($('#exProvider')) $('#exProvider').value = targetProv;
+      $('#saveExchangeKeyBtn')?.click();
+    } else if (box.id === 'apiReqVerifyChecks') {
+      if ($('#apiReqProvider')) {
+        $('#apiReqProvider').value = targetProv;
+        syncApiReqProviderCopy(targetProv);
+      }
+      $('#apiReqSaveBtn')?.click();
+    } else if (box.id === 'onbVerifyChecks') {
+      if ($('#onbProv')) $('#onbProv').value = targetProv;
+      app.onbDraft.ex_provider = targetProv;
+      app.onbDraft.execution_mode = targetProv === 'binance_testnet'
+        ? 'testnet'
+        : (app.onbDraft.execution_mode === 'advisory' ? 'advisory' : 'auto_guarded');
+      renderOnboardingProgress(app.onbStep);
+      verifyOnboardingApiKey();
+    }
+  });
 
   function renderOnboardingProgress(stepIdx) {
     const steps = getOnboardingSteps();

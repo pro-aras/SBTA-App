@@ -22,8 +22,8 @@ use crate::updater::{
     sync_installed_binary_version, ApplyUpdateRequest, APP_VERSION,
 };
 use crate::vault::{
-    format_binance_user_error, sanitize_api_credential, verify_binance_credentials_detailed,
-    ApiCheckItem, ApiVerificationChecks, VaultManager,
+    format_binance_user_error, sanitize_api_credential, split_pasted_key_and_secret,
+    verify_binance_credentials_detailed, ApiCheckItem, ApiVerificationChecks, VaultManager,
 };
 use axum::{
     extract::{
@@ -2696,12 +2696,16 @@ async fn api_vault_store(
     Json(req): Json<StoreSecretReq>,
 ) -> Response {
     let prov_norm = req.provider.trim().to_ascii_lowercase();
-    if matches!(prov_norm.as_str(), "binance" | "binance_testnet") {
-        let sec_ok = req
-            .api_secret
-            .as_deref()
-            .map(|s| sanitize_api_credential(s).len() >= 12)
-            .unwrap_or(false);
+    let is_binance_prov = matches!(prov_norm.as_str(), "binance" | "binance_testnet");
+    let (clean_key_in, split_sec_opt) = split_pasted_key_and_secret(&req.api_key);
+    let resolved_sec = req
+        .api_secret
+        .as_deref()
+        .map(sanitize_api_credential)
+        .filter(|s| !s.is_empty())
+        .or(split_sec_opt);
+    if is_binance_prov {
+        let sec_ok = resolved_sec.as_deref().map(|s| s.len() >= 12).unwrap_or(false);
         if !sec_ok {
             let mut checks = ApiVerificationChecks::all_pending(
                 "Enter both Binance API Key and API Secret before verifying.",
@@ -2730,37 +2734,60 @@ async fn api_vault_store(
         .unwrap_or_else(|_| "testnet".to_string());
     let had_matching_before = has_matching_binance_key(&st.vault, &cur_env_before);
 
+    // Hard security gate: Binance exchange keys ALWAYS require live Binance verification.
+    // Never allow `verify_live: false` to bypass Spot-only / Withdrawals-Off checks or activate trading.
+    let effective_verify_live = if is_binance_prov { true } else { req.verify_live };
+
     match st
         .vault
         .store_secret_checked(
             &req.provider,
             req.label.as_deref(),
-            &req.api_key,
-            req.api_secret.as_deref(),
-            req.verify_live,
+            &clean_key_in,
+            resolved_sec.as_deref(),
+            effective_verify_live,
         )
         .await
     {
         Ok(res) => {
-            let is_binance_active = matches!(prov_norm.as_str(), "binance" | "binance_testnet")
-                && res.handle.status == "ACTIVE_AIRGAPPED";
+            let is_binance_active = is_binance_prov && res.handle.is_verified_active_binance();
             let is_testnet_prov = prov_norm == "binance_testnet";
             let stored_env = if is_testnet_prov { "testnet" } else { "live" };
+            let is_readonly_live = res.handle.verified_mode == "binance_spot_readonly_verified";
 
-            // If the user had no key for their current environment (Explore Mode) and just connected
-            // a valid Binance key, automatically align account_environment so Explore Mode exits cleanly
-            // while keeping live trading strictly paused until explicit double-confirmation.
-            if is_binance_active && !had_matching_before && cur_env_before != stored_env {
-                let align_req = UpdateProfileRequest {
-                    account_environment: Some(stored_env.to_string()),
-                    bot_paused: if stored_env == "live" {
-                        Some(true)
-                    } else {
-                        None
-                    },
-                    ..Default::default()
-                };
-                let _ = st.ledger.update_profile(&align_req);
+            // 1. If the user had no key for their current environment (Explore Mode) and just connected
+            //    a verified Binance key, automatically align account_environment.
+            // 2. Hard safety rule: connecting or updating an Official Live Binance key MUST ALWAYS
+            //    keep or force `bot_paused = true` so saving a key NEVER auto-starts live trading!
+            if is_binance_active {
+                let should_align_env = !had_matching_before && cur_env_before != stored_env;
+                let force_live_pause = stored_env == "live";
+                if should_align_env || force_live_pause {
+                    let align_req = UpdateProfileRequest {
+                        account_environment: if should_align_env {
+                            Some(stored_env.to_string())
+                        } else {
+                            None
+                        },
+                        ai_mode: if is_readonly_live && (should_align_env || cur_env_before == "live") {
+                            Some("advisory".to_string())
+                        } else {
+                            None
+                        },
+                        execution_mode: if is_readonly_live && (should_align_env || cur_env_before == "live") {
+                            Some("advisory".to_string())
+                        } else {
+                            None
+                        },
+                        bot_paused: if force_live_pause {
+                            Some(true)
+                        } else {
+                            None
+                        },
+                        ..Default::default()
+                    };
+                    let _ = st.ledger.update_profile(&align_req);
+                }
             }
 
             // Immediately sync verified live balances into the ledger so Step 4 shows real holdings & budgets!
@@ -2805,7 +2832,7 @@ async fn api_vault_store(
                 }
             }
 
-            let autonomous_state = if is_binance_active && req.verify_live {
+            let autonomous_state = if is_binance_active && effective_verify_live {
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(8),
                     recalibrate_live(&st.ledger, &st.vault, &st.brain),
@@ -2870,6 +2897,7 @@ async fn api_vault_store(
                 "ok": false,
                 "code": "VERIFICATION_FAILED",
                 "error": e,
+                "suggested_provider": checks.suggested_provider,
                 "checks": checks,
                 "account_snapshot": null
             })),
@@ -4220,15 +4248,219 @@ mod tests {
         assert_eq!(recal_no_key["ok"], true);
         assert_eq!(recal_no_key["autonomous_state"]["status"], "awaiting_api_key");
 
-        // Storing valid Testnet Key + Secret (verify_live=false -> checks MUST be "pending", never fake "pass")
+        // Spin up local loopback mock Binance Testnet + Live Official Mainnet servers so we test
+        // real HMAC-signed live verification end-to-end (including Binance's account-level
+        // `canWithdraw: true` + `permissions: ["SPOT","MARGIN"]` alongside SAPI `enableWithdrawals: false`).
+        let mock_tn_app = Router::new()
+            .route(
+                "/api/v3/time",
+                get(|| async { Json(json!({"serverTime": Utc::now().timestamp_millis()})) }),
+            )
+            .route(
+                "/api/v3/order/test",
+                post(|| async { (StatusCode::OK, Json(json!({}))) }),
+            )
+            .route(
+                "/api/v3/account",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let k = headers
+                        .get("X-MBX-APIKEY")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if k.starts_with("TN_VALID_KEY_") {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "accountType": "SPOT",
+                                "canTrade": true,
+                                "canWithdraw": false,
+                                "permissions": ["SPOT"],
+                                "balances": [
+                                    {"asset": "USDT", "free": "10000.0", "locked": "0.0"},
+                                    {"asset": "BTC", "free": "0.15", "locked": "0.0"}
+                                ]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."})),
+                        )
+                    }
+                }),
+            );
+        let tn_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let tn_addr = tn_listener.local_addr().map_err(|e| e.to_string())?;
+        let mock_tn_srv = tokio::spawn(async move {
+            let _ = axum::serve(tn_listener, mock_tn_app).await;
+        });
+
+        let mock_live_app = Router::new()
+            .route(
+                "/api/v3/time",
+                get(|| async { Json(json!({"serverTime": Utc::now().timestamp_millis()})) }),
+            )
+            .route(
+                "/api/v3/order/test",
+                post(|| async { (StatusCode::OK, Json(json!({}))) }),
+            )
+            .route(
+                "/api/v3/account",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let k = headers
+                        .get("X-MBX-APIKEY")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if k.starts_with("LIVE_VALID_KEY_") || k.starts_with("LIVE_WD_ON_KEY_") {
+                        // Realistic real-world Official Binance `/api/v3/account`:
+                        // `canWithdraw: true` (account-level KYC!) & `permissions: ["SPOT","MARGIN"]`!
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "accountType": "SPOT",
+                                "canTrade": true,
+                                "canWithdraw": true,
+                                "permissions": ["SPOT", "MARGIN"],
+                                "balances": [
+                                    {"asset": "USDT", "free": "2500.0", "locked": "0.0"},
+                                    {"asset": "ETH", "free": "0.5", "locked": "0.0"}
+                                ]
+                            })),
+                        )
+                    } else if k.starts_with("LIVE_READONLY_KEY_") {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "accountType": "SPOT",
+                                "canTrade": false,
+                                "canWithdraw": true,
+                                "permissions": ["SPOT"],
+                                "balances": [
+                                    {"asset": "USDT", "free": "1200.0", "locked": "0.0"}
+                                ]
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/sapi/v1/account/apiRestrictions",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let k = headers
+                        .get("X-MBX-APIKEY")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if k.starts_with("LIVE_VALID_KEY_") {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "enableReading": true,
+                                "enableSpotAndMarginTrading": true,
+                                "enableWithdrawals": false,
+                                "enableMargin": false,
+                                "enableFutures": false,
+                                "enableVanillaOptions": false,
+                                "enablePortfolioMarginTrading": false
+                            })),
+                        )
+                    } else if k.starts_with("LIVE_WD_ON_KEY_") {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "enableReading": true,
+                                "enableSpotAndMarginTrading": true,
+                                "enableWithdrawals": true,
+                                "enableMargin": false,
+                                "enableFutures": false,
+                                "enableVanillaOptions": false,
+                                "enablePortfolioMarginTrading": false
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."})),
+                        )
+                    }
+                }),
+            );
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let live_addr = live_listener.local_addr().map_err(|e| e.to_string())?;
+        let mock_live_srv = tokio::spawn(async move {
+            let _ = axum::serve(live_listener, mock_live_app).await;
+        });
+
+        std::env::set_var("SBTA_BINANCE_TESTNET_BASE", format!("http://{tn_addr}"));
+        std::env::set_var("SBTA_BINANCE_MAINNET_BASE", format!("http://{live_addr}"));
+
+        // 1. Attempting `verify_live: false` with unverified credentials MUST STILL run live verification
+        //    and fail closed (`400 VERIFICATION_FAILED`) — never storing an unverified key as active!
+        let bypass_attempt = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance_testnet",
+                "label": "Bypass Attempt",
+                "api_key": "UNVERIFIED_BOGUS_KEY_1234567890ABCDEF",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": false
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(bypass_attempt.status().as_u16(), 400);
+
+        // 2. Pasting a Live Official Binance key while `binance_testnet` is selected MUST suggest `binance`
+        let wrong_net_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance_testnet",
+                "label": "Wrong Network Key",
+                "api_key": "LIVE_VALID_KEY_AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(wrong_net_resp.status().as_u16(), 400);
+        let wrong_net_json: Value = wrong_net_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(wrong_net_json["suggested_provider"], "binance");
+
+        // 3. Live Binance key with `enableWithdrawals: true` MUST be rejected on `withdrawals_disabled`
+        let live_wd_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance",
+                "label": "Live WD Enabled",
+                "api_key": "LIVE_WD_ON_KEY_AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(live_wd_resp.status().as_u16(), 400);
+        let live_wd_json: Value = live_wd_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(live_wd_json["checks"]["withdrawals_disabled"]["status"], "fail");
+
+        // 4. Storing valid Testnet Key + Secret passes live 4/4 verification cleanly
         let ok_store: Value = client
             .post(format!("{base}/api/vault/store"))
             .json(&json!({
                 "provider": "binance_testnet",
                 "label": "Testnet Pair",
-                "api_key": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz",
-                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210ZxYwVuTsRqPoNmLkJiHgFeDcBa",
-                "verify_live": false
+                "api_key": "TN_VALID_KEY_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210ZxYwVuTsRqPoNmLk",
+                "verify_live": true
             }))
             .send()
             .await
@@ -4237,7 +4469,8 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(ok_store["ok"], true);
-        assert_eq!(ok_store["checks"]["connection_read"]["status"], "pending");
+        assert_eq!(ok_store["checks"]["connection_read"]["status"], "pass");
+        assert_eq!(ok_store["handle"]["verified_mode"], "live_binance_testnet_verified");
         assert_eq!(ok_store["autonomous_state"]["status"], "active");
         let tn_handle_id = ok_store["handle"]["id"]
             .as_str()
@@ -4257,7 +4490,7 @@ mod tests {
         assert_eq!(state_with_key["setup_wizard_visible"], false);
         assert_eq!(state_with_key["autonomous_state"]["status"], "active");
         assert_eq!(state_with_key["auto_sync_status"]["enabled"], true);
-        assert_eq!(state_with_key["auto_sync_status"]["last_result"], "pending");
+        assert_eq!(state_with_key["auto_sync_status"]["last_result"], "synced");
         assert!(state_with_key["autonomous_state"]["signals"]["shariah_compliant_count"].as_u64().unwrap_or(0) > 0);
 
         // Spot buy decision headline uses plain English ("Spot Buy"), never raw snake_case ("spot_buy")
@@ -4343,6 +4576,59 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(unpause_ok.status().as_u16(), 200);
 
+        // 5. While Testnet has `bot_paused == false`, connecting a realistic Live Official Binance Spot key
+        //    (with account-level `canWithdraw: true`, `permissions: ["SPOT","MARGIN"]`, and SAPI `enableWithdrawals: false`)
+        //    MUST pass 4/4 checks (`binance_sapi_live`) AND force `bot_paused == true` so saving a Live key NEVER auto-trades!
+        let live_ok_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance",
+                "label": "Real Live Spot Key",
+                "api_key": "API Key: LIVE_VALID_KEY_AbCdEfGhIjKlMnOpQrStUvWxYz\nSecret Key: ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(live_ok_resp.status().as_u16(), 200);
+        let live_ok: Value = live_ok_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(live_ok["ok"], true);
+        assert_eq!(live_ok["handle"]["verified_mode"], "binance_sapi_live");
+        assert_eq!(live_ok["checks"]["connection_read"]["status"], "pass");
+        assert_eq!(live_ok["checks"]["spot_permission"]["status"], "pass");
+        assert_eq!(live_ok["checks"]["withdrawals_disabled"]["status"], "pass");
+        assert_eq!(live_ok["checks"]["margin_disabled"]["status"], "pass");
+        assert_eq!(live_ok["state"]["profile"]["bot_paused"], true);
+        let live_handle_id = live_ok["handle"]["id"].as_str().unwrap_or("").to_string();
+
+        // 6. Read-only Live Spot key (`canTrade: false`, SAPI 401) passes cleanly as `binance_spot_readonly_verified`
+        let ro_resp = client
+            .post(format!("{base}/api/vault/store"))
+            .json(&json!({
+                "provider": "binance",
+                "label": "Read-Only Advisory Spot Key",
+                "api_key": "LIVE_READONLY_KEY_AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "api_secret": "ZxYwVuTsRqPoNmLkJiHgFeDcBa9876543210",
+                "verify_live": true
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(ro_resp.status().as_u16(), 200);
+        let ro_json: Value = ro_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(ro_json["handle"]["verified_mode"], "binance_spot_readonly_verified");
+        assert_eq!(ro_json["state"]["profile"]["bot_paused"], true);
+        let ro_handle_id = ro_json["handle"]["id"].as_str().unwrap_or("").to_string();
+
+        // Clean up live handles & re-arm testnet briefly before testing testnet handle deletion auto-pause
+        let _ = client.delete(format!("{base}/api/vault/handle/{live_handle_id}")).send().await;
+        let _ = client.delete(format!("{base}/api/vault/handle/{ro_handle_id}")).send().await;
+        let _ = client
+            .post(format!("{base}/api/profile"))
+            .json(&json!({ "account_environment": "testnet", "ai_mode": "manual", "bot_paused": false }))
+            .send()
+            .await;
+
         let del_resp: Value = client
             .delete(format!("{base}/api/vault/handle/{tn_handle_id}"))
             .send()
@@ -4385,6 +4671,10 @@ mod tests {
             .map(|a| a.iter().any(|m| m["key"] == "horizon_preference"))
             .unwrap_or(false));
 
+        std::env::remove_var("SBTA_BINANCE_TESTNET_BASE");
+        std::env::remove_var("SBTA_BINANCE_MAINNET_BASE");
+        mock_tn_srv.abort();
+        mock_live_srv.abort();
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
         Ok(())

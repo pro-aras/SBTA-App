@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.3"
+  #define MyAppVersion "3.2.4"
 #endif
 
 [Setup]

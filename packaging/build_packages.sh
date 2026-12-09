@@ -300,11 +300,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Upgraded self-evolving Aras AI trading engine with continuous multi-horizon market forecasting from seconds up to weeks and strict out-of-sample verification",
-    "Rebuilt Binance Spot and Testnet API key connection pipeline with live 4-check verification cards, show/hide toggles, automatic copy-paste cleanup, and direct connectivity",
-    "Read-only Binance Spot keys verify cleanly for Advisory monitoring while withdrawals, margin, futures, and options remain strictly blocked",
-    "Automatic environment alignment when connecting a key from Explore Mode or Guided Setup, plus live connection testing for custom chat models",
-    "Streamlined desktop workspace focused directly on live Spot and Testnet portfolios with daily 4-source Halal screening and Lunar Zakat tracking"
+    "Fixed Live Binance Spot API key verification so valid Spot-only keys with withdrawals turned off verify cleanly on the first try",
+    "Removed the validation-bypass toggle and locked trading execution strictly to live-verified 1x Spot keys with withdrawals disabled",
+    "Connecting a Live Official Binance key always keeps trading safely paused until you explicitly confirm activation",
+    "Added automatic two-line API Key and Secret paste splitting and instant wrong-network detection between Live Spot and Testnet",
+    "Includes verified self-evolving Aras AI Gen 3 continuous multi-horizon forecasting (seconds to weeks) and daily 4-source Halal screening"
   ],
   "artifacts": [
     {

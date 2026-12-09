@@ -22,6 +22,41 @@ pub const MAINNET_MIRRORS: &[&str] = &[
     "https://api2.binance.com",
     "https://api3.binance.com",
 ];
+/// Official Binance `/sapi/*` hosts (`api.binance.com` and `api-gcp.binance.com` serve Wallet SAPI;
+/// `api1` kept only as last-resort fallback).
+pub const MAINNET_SAPI_MIRRORS: &[&str] = &[
+    "https://api.binance.com",
+    "https://api-gcp.binance.com",
+    "https://api1.binance.com",
+];
+
+fn loopback_override(var: &str) -> Option<String> {
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn resolve_testnet_base() -> String {
+    loopback_override("SBTA_BINANCE_TESTNET_BASE").unwrap_or_else(|| TESTNET_BASE.to_string())
+}
+
+pub fn resolve_mainnet_mirrors() -> Vec<String> {
+    if let Some(ov) = loopback_override("SBTA_BINANCE_MAINNET_BASE") {
+        return vec![ov];
+    }
+    MAINNET_MIRRORS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn resolve_mainnet_sapi_mirrors() -> Vec<String> {
+    if let Some(ov) = loopback_override("SBTA_BINANCE_MAINNET_BASE") {
+        return vec![ov];
+    }
+    MAINNET_SAPI_MIRRORS.iter().map(|s| (*s).to_string()).collect()
+}
 
 /// Returns true only when the user explicitly opts into OS/env proxy routing.
 /// Default is direct connections (`.no_proxy()`) so stale desktop HTTP_PROXY env
@@ -47,6 +82,7 @@ pub struct BinanceAccountSnapshot {
     pub base_url: String,
     pub can_trade: bool,
     pub account_type: String,
+    pub is_spot_account: bool,
     pub spot_only: bool,
     pub withdrawals_disabled: bool,
     pub test_order_verified: bool,
@@ -139,49 +175,59 @@ pub async fn verify_binance_account(
     } else {
         "binance_mainnet"
     };
-    let bases: &[&str] = if use_testnet {
-        &[TESTNET_BASE]
+    let bases: Vec<String> = if use_testnet {
+        vec![resolve_testnet_base()]
     } else {
-        MAINNET_MIRRORS
+        resolve_mainnet_mirrors()
     };
     let http = build_http();
 
-    let mut chosen_base = bases[0];
+    let mut chosen_base = bases[0].clone();
     let mut ts_ms = 0_i64;
     let mut ok_resp: Option<reqwest::Response> = None;
     let mut last_err = String::new();
 
-    for &candidate_base in bases {
-        let server_ts = fetch_server_time_ms(&http, candidate_base).await;
-        let qs = format!("recvWindow=10000&timestamp={server_ts}");
-        let sig = sign_query(api_secret, &qs)?;
-        let url = format!("{candidate_base}/api/v3/account?{qs}&signature={sig}");
+    for candidate_base in &bases {
+        let mut retried_clock = false;
+        loop {
+            let server_ts = fetch_server_time_ms(&http, candidate_base).await;
+            let qs = format!("recvWindow=20000&timestamp={server_ts}");
+            let sig = sign_query(api_secret, &qs)?;
+            let url = format!("{candidate_base}/api/v3/account?{qs}&signature={sig}");
 
-        match http.get(&url).header("X-MBX-APIKEY", api_key).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status.is_success() {
-                    chosen_base = candidate_base;
-                    ts_ms = server_ts;
-                    ok_resp = Some(resp);
+            match http.get(&url).header("X-MBX-APIKEY", api_key).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        chosen_base = candidate_base.clone();
+                        ts_ms = server_ts;
+                        ok_resp = Some(resp);
+                        break;
+                    }
+                    let code_u16 = status.as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let body_preview: String = body.chars().take(200).collect();
+                    if !retried_clock && body_preview.contains("-1021") {
+                        retried_clock = true;
+                        continue;
+                    }
+                    last_err = format!(
+                        "Binance {network} rejected credentials (HTTP {status}): {body_preview}"
+                    );
+                    // Retry next official mirror only on edge/server/geo errors (451, 5xx, 429)
+                    if !use_testnet && (code_u16 == 451 || code_u16 == 429 || code_u16 >= 500) {
+                        break;
+                    }
+                    return Err(last_err);
+                }
+                Err(e) => {
+                    last_err = format!("Binance {network} connection error: {e}");
                     break;
                 }
-                let code_u16 = status.as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                let body_preview: String = body.chars().take(200).collect();
-                last_err = format!(
-                    "Binance {network} rejected credentials (HTTP {status}): {body_preview}"
-                );
-                // Retry next official mirror only on edge/server/geo errors (451, 5xx, 429)
-                if !use_testnet && (code_u16 == 451 || code_u16 == 429 || code_u16 >= 500) {
-                    continue;
-                }
-                return Err(last_err);
             }
-            Err(e) => {
-                last_err = format!("Binance {network} connection error: {e}");
-                continue;
-            }
+        }
+        if ok_resp.is_some() {
+            break;
         }
     }
 
@@ -195,7 +241,7 @@ pub async fn verify_binance_account(
             });
         }
     };
-    let base_url = chosen_base;
+    let base_url = chosen_base.as_str();
 
     let acc: serde_json::Value = resp
         .json()
@@ -273,7 +319,11 @@ pub async fn verify_binance_account(
         }
     }
 
-    let spot_only = account_type.eq_ignore_ascii_case("SPOT") && !has_non_spot_permission;
+    let is_spot_account = account_type.eq_ignore_ascii_case("SPOT");
+    let spot_only = is_spot_account && !has_non_spot_permission;
+    // NOTE: On Official Binance `/api/v3/account`, `canWithdraw` is the global account-level
+    // non-frozen status (true on 100% of normal accounts regardless of API key settings).
+    // Authoritative per-key withdrawal status on Mainnet comes from `/sapi/v1/account/apiRestrictions`.
     let withdrawals_disabled = !can_withdraw || use_testnet;
 
     let note = format!(
@@ -287,6 +337,7 @@ pub async fn verify_binance_account(
         base_url: base_url.to_string(),
         can_trade,
         account_type,
+        is_spot_account,
         spot_only,
         withdrawals_disabled,
         test_order_verified,

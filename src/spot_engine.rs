@@ -1035,10 +1035,10 @@ impl SpotEngine {
         let profile = ledger.get_profile().unwrap_or_default();
         let is_testnet = profile.account_environment != "live";
         let Some((ak, sk)) = vault
-            .get_binance_credentials_for_mode(is_testnet)
+            .get_trade_capable_binance_credentials_for_mode(is_testnet)
             .map_err(|e| format!("vault read error: {e}"))?
         else {
-            return Err("Connect a verified Binance API key before unwinding holdings.".to_string());
+            return Err("Connect a verified trade-capable 1x Spot Binance API key before unwinding holdings.".to_string());
         };
         let fx = brain.cached_fx_or_default();
         let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
@@ -1401,8 +1401,14 @@ impl SpotEngine {
             }
         }
 
-        // Strict fail-closed execution gate: advisory or paused NEVER places exchange orders
-        let execution_armed = profile.onboarding_completed && !profile.bot_paused && !is_advisory;
+        // Strict fail-closed execution gate: advisory, paused, or read-only/unverified keys NEVER place orders
+        let has_trade_capable_key = vault
+            .get_trade_capable_binance_credentials_for_mode(is_testnet)
+            .ok()
+            .flatten()
+            .is_some();
+        let execution_armed =
+            profile.onboarding_completed && !profile.bot_paused && !is_advisory && has_trade_capable_key;
         let mut any_order_placed = false;
 
         if execution_armed {

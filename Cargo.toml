@@ -1,6 +1,6 @@
 [package]
 name = "sbta-app"
-version = "3.2.3"
+version = "3.2.4"
 edition = "2021"
 description = "SBTA standalone native desktop Halal Finance, Shariah Screening & Aras AI engine"
 
