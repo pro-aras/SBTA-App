@@ -318,6 +318,7 @@ impl Drop for QwenHarness {
 impl QwenHarness {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(90))
             .user_agent("SBTAHarness/3.0")
             .build()
@@ -572,9 +573,13 @@ impl QwenHarness {
                     )
                 })?;
                 let mut existing = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                let client = reqwest::Client::builder()
+                let mut dl_builder = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(20))
-                    .user_agent("SBTA-Model-Setup/3.2")
+                    .user_agent("SBTA-Model-Setup/3.2");
+                if !crate::binance::use_env_proxy_opt_in() {
+                    dl_builder = dl_builder.no_proxy();
+                }
+                let client = dl_builder
                     .build()
                     .map_err(|e| format!("HTTP client error: {e}"))?;
 

@@ -18,7 +18,7 @@ use crate::brain::{BrainEngine, NewsItem};
 use crate::cmm::{CmmEngine, CmmStepSignal};
 use crate::fact_math_guard::classify_headline_deterministic;
 use crate::ledger::LedgerDb;
-use crate::testnet_lab::{build_cmm_obs_seq, compute_atr_bps, compute_return_bps, compute_rsi_14};
+use crate::algo_evo::{build_cmm_obs_seq, compute_atr_bps, compute_return_bps, compute_rsi_14};
 use crate::vault::VaultManager;
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
@@ -955,7 +955,7 @@ pub fn compute_calibration(inputs: &CalibrationInputs) -> AutonomousCalibration 
 }
 
 /// Builds a fresh `AutonomousCalibration` directly from already-scanned cycle data
-/// inside `TestnetLab::run_cycle` (zero redundant HTTP calls) and persists it cleanly.
+/// inside `SpotEngine::run_cycle` (zero redundant HTTP calls) and persists it cleanly.
 pub fn calibrate_from_cycle_data(
     ledger: &LedgerDb,
     vault: &VaultManager,

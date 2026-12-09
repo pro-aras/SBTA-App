@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
-use sbta_app::brain::BrainEngine;
 use sbta_app::ledger::LedgerDb;
 use sbta_app::server::{build_router, AppState};
-use sbta_app::testnet_lab::TestnetLab;
 use sbta_app::updater::{
     apply_verified_update, cli_sign_manifest, ApplyUpdateRequest, APP_VERSION,
 };
@@ -21,8 +19,6 @@ const DEFAULT_PORT: u16 = 8795;
 struct CliArgs {
     show_version: bool,
     headless: bool,
-    testnet_daemon: bool,
-    testnet_once: bool,
     port: Option<u16>,
     apply_update_sim: bool,
     sign_manifest: Option<(PathBuf, PathBuf)>,
@@ -33,8 +29,6 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut out = CliArgs {
         show_version: false,
         headless: false,
-        testnet_daemon: false,
-        testnet_once: false,
         port: None,
         apply_update_sim: false,
         sign_manifest: None,
@@ -44,8 +38,6 @@ fn parse_args() -> Result<CliArgs, String> {
         match arg.as_str() {
             "--version" | "-V" => out.show_version = true,
             "--headless" => out.headless = true,
-            "--testnet-daemon" => out.testnet_daemon = true,
-            "--testnet-once" => out.testnet_once = true,
             "--apply-update-sim" => out.apply_update_sim = true,
             "--port" => {
                 let raw = args
@@ -68,7 +60,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--help" | "-h" => {
                 println!(
                     "sbta-live {APP_VERSION}\n\
-                     Usage: sbta-live [--version] [--headless] [--port <port>] [--testnet-daemon] [--testnet-once] [--apply-update-sim]"
+                     Usage: sbta-live [--version] [--headless] [--port <port>] [--apply-update-sim]"
                 );
                 std::process::exit(0);
             }
@@ -151,76 +143,11 @@ fn main() -> ExitCode {
         };
     }
 
-    if cli.testnet_once || cli.testnet_daemon {
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("failed starting tokio runtime: {e}");
-                return ExitCode::from(1);
-            }
-        };
-        return rt.block_on(async move {
-            let lab = match TestnetLab::open(vault.vault_dir()) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("testnet lab init failed: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let brain = BrainEngine::new();
-            let interval_secs: u64 = std::env::var("SBTA_TESTNET_CYCLE_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(900)
-                .clamp(60, 3600);
-            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-            tokio::spawn(async move {
-                shutdown_signal().await;
-                let _ = stop_tx.send(());
-            });
-            loop {
-                match lab.run_cycle(&ledger, &vault, &brain).await {
-                    Ok(st) => {
-                        println!(
-                            "[sbta-testnet] cycle={} gen={} model={} backend={} evolving=${:.2} ({:+.2}%, pos={}, trades={}) | frozen=${:.2} ({:+.2}%) | btc={:+.2}%",
-                            st.cycles_completed,
-                            st.evolution_generation,
-                            st.model_loaded,
-                            st.execution_backend,
-                            st.evolving.equity_usd,
-                            st.evolving.return_pct,
-                            st.evolving.open_positions,
-                            st.evolving.total_trades,
-                            st.frozen_twin.equity_usd,
-                            st.frozen_twin.return_pct,
-                            st.btc_buy_hold_return_pct
-                        );
-                    }
-                    Err(e) => eprintln!("[sbta-testnet] cycle error: {e}"),
-                }
-                if cli.testnet_once {
-                    break;
-                }
-                tokio::select! {
-                    _ = &mut stop_rx => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {}
-                }
-            }
-            ExitCode::SUCCESS
-        });
-    }
-
     let requested_port = cli.port.unwrap_or(DEFAULT_PORT);
     let pin_port = cli.port.is_some();
 
     if cli.headless {
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let rt = match build_sbta_runtime() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("failed starting tokio runtime: {e}");
@@ -260,10 +187,7 @@ fn main() -> ExitCode {
     // native GTK/WebKitGTK (tao + wry) EventLoop owns the main OS thread.
     let (tx_ready, rx_ready) = mpsc::channel::<Result<String, String>>();
     std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
+        let rt = match build_sbta_runtime() {
             Ok(r) => r,
             Err(e) => {
                 let _ = tx_ready.send(Err(format!("tokio runtime failed: {e}")));
@@ -316,6 +240,15 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn build_sbta_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .max_blocking_threads(2)
+        .thread_keep_alive(std::time::Duration::from_secs(3_600))
+        .enable_all()
+        .build()
 }
 
 async fn bind_loopback(requested_port: u16, pin_port: bool) -> Result<TcpListener, String> {

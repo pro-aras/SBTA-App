@@ -1,6 +1,6 @@
 [package]
 name = "sbta-app"
-version = "3.2.2"
+version = "3.2.3"
 edition = "2021"
 description = "SBTA standalone native desktop Halal Finance, Shariah Screening & Aras AI engine"
 
@@ -11,6 +11,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "sbta-live"
 path = "src/main.rs"
+
+[[bin]]
+name = "sbta-train-jepa"
+path = "src/bin/train_jepa.rs"
 
 [dependencies]
 aes-gcm = "0.10"

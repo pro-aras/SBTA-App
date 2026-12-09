@@ -136,12 +136,14 @@ impl Drop for GuardInner {
 }
 
 fn build_probe_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .pool_idle_timeout(Duration::from_secs(15))
-        .user_agent("SBTA-Reliability-Guard/3.1")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .user_agent("SBTA-Reliability-Guard/3.2");
+    if !crate::binance::use_env_proxy_opt_in() {
+        b = b.no_proxy();
+    }
+    b.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 impl SystemGuard {

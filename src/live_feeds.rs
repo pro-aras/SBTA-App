@@ -57,12 +57,22 @@ pub struct FxRatesSnapshot {
     pub rates: BTreeMap<String, f64>,
 }
 
+static FEEDS_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
 fn build_http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (X11; Linux x86_64) SBTADesktop/3.0")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    FEEDS_HTTP
+        .get_or_init(|| {
+            let mut b = reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .user_agent("Mozilla/5.0 (X11; Linux x86_64) SBTADesktop/3.2");
+            if !crate::binance::use_env_proxy_opt_in() {
+                b = b.no_proxy();
+            }
+            b.build().unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 pub fn default_fx_rates() -> FxRatesSnapshot {

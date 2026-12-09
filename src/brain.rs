@@ -14,8 +14,7 @@ use crate::autonomous::{
     has_matching_binance_key, resolve_current_calibration, AutonomousCalibration,
 };
 use crate::binance::{
-    fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_scaled, verify_binance_account,
-    CandlePoint,
+    fetch_live_tickers, fetch_spot_klines_scaled, verify_binance_account, CandlePoint,
 };
 use crate::cmm::{CmmEngine, CmmStatus, CmmStepSignal};
 use crate::fact_math_guard::audit_reply_grounding;
@@ -23,10 +22,15 @@ use crate::harness::{
     AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessStatus, ModelSetupStatus,
     NewsClassificationJson, PositionDecisionJson, QwenHarness, TradePlanJson,
 };
-use crate::testnet_lab::TestnetLab;
+use crate::jepa_core::{
+    build_jepa_observation_multiscale, encoder_step_inplace, CausalHypothesis,
+    CounterfactualDecision, JepaEngine, JepaWeights, MarkovRegimeView, MultiScaleBars,
+    PositionObsContext, JEPA_LATENT_DIM, JEPA_OBS_DIM,
+};
+use crate::spot_engine::SpotEngine;
 use crate::ledger::{
-    ChatMessageRow, Citation, HarnessLayoutConfig, LedgerDb, SleepStatusView, UpdateProfileRequest,
-    UserProfile,
+    ChatMessageRow, ChatProviderConfig, Citation, HarnessLayoutConfig, LedgerDb, SleepStatusView,
+    UpdateProfileRequest, UserProfile,
 };
 use crate::live_feeds::{
     default_fx_rates, fetch_live_fx_rates, fetch_live_news_feeds, FxRatesSnapshot,
@@ -132,6 +136,8 @@ pub struct BrainEngine {
     http: reqwest::Client,
     cmm: Mutex<CmmEngine>,
     cmm_hydrated: AtomicBool,
+    jepa: Mutex<JepaEngine>,
+    jepa_hydrated: AtomicBool,
     cached_news: Mutex<Option<CachedNews>>,
     cached_fx: Mutex<Option<CachedFx>>,
     cached_briefing: Mutex<Option<CachedBriefing>>,
@@ -139,16 +145,20 @@ pub struct BrainEngine {
 
 impl BrainEngine {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
+        let mut b = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent("SBTADesktop/3.2")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .user_agent("SBTADesktop/3.2");
+        if !crate::binance::use_env_proxy_opt_in() {
+            b = b.no_proxy();
+        }
+        let http = b.build().unwrap_or_else(|_| reqwest::Client::new());
         Self {
             harness: QwenHarness::new(),
             http,
             cmm: Mutex::new(CmmEngine::load_default()),
             cmm_hydrated: AtomicBool::new(false),
+            jepa: Mutex::new(JepaEngine::load_default()),
+            jepa_hydrated: AtomicBool::new(false),
             cached_news: Mutex::new(None),
             cached_fx: Mutex::new(None),
             cached_briefing: Mutex::new(None),
@@ -230,6 +240,192 @@ impl BrainEngine {
         };
         let _ = ledger.save_cmm_states(&states_snapshot);
         sig
+    }
+
+    fn ensure_jepa_hydrated(&self, ledger: &LedgerDb) {
+        if self.jepa_hydrated.load(Ordering::Acquire) {
+            return;
+        }
+        let saved_states = ledger.load_jepa_states().ok();
+        let resolved_eps = ledger.list_recent_jepa_episodes(48, true).unwrap_or_default();
+        let hydrated_rmse = compute_hydrated_jepa_rmse(&resolved_eps);
+        if let Ok(mut guard) = self.jepa.lock() {
+            if let Some(saved) = saved_states {
+                if !saved.is_empty() {
+                    guard.states = saved;
+                }
+            }
+            if let Some(rmse) = hydrated_rmse {
+                guard.weights.live_pred_rmse_bps = rmse;
+            }
+            self.jepa_hydrated.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn jepa_weights_snapshot(&self) -> JepaWeights {
+        self.jepa
+            .lock()
+            .map(|g| g.weights.clone())
+            .unwrap_or_else(|_| JepaEngine::load_default().weights)
+    }
+
+    pub fn reload_jepa_weights(&self, weights: JepaWeights, path: std::path::PathBuf) {
+        if let Ok(mut guard) = self.jepa.lock() {
+            guard.weights = weights;
+            guard.weights_path = path;
+        }
+    }
+
+    pub fn step_jepa_market_regime(&self, m_obs: &[f32; 4], bar_ts_ms: i64) -> MarkovRegimeView {
+        self.jepa
+            .lock()
+            .map(|mut g| {
+                if bar_ts_ms > g.last_hmm_bar_ts_ms {
+                    g.last_hmm_bar_ts_ms = bar_ts_ms;
+                    g.weights.hmm.step_and_adapt(m_obs, 0.012)
+                } else {
+                    // Intra-hour cycle on the same 1h bar: filter read-only without compounding L^N
+                    let mut tmp = g.weights.hmm.clone();
+                    tmp.step_and_adapt(m_obs, 0.0)
+                }
+            })
+            .unwrap_or_else(|_| JepaEngine::load_default().weights.hmm.view())
+    }
+
+    pub fn jepa_regime_view(&self) -> MarkovRegimeView {
+        self.jepa
+            .lock()
+            .map(|g| g.weights.hmm.view())
+            .unwrap_or_else(|_| JepaEngine::load_default().weights.hmm.view())
+    }
+
+    pub fn update_jepa_live_rmse(&self, realized_err_bps: f64) {
+        if !realized_err_bps.is_finite() {
+            return;
+        }
+        // Huber-winsorize single-tick thin-orderbook wicks (e.g. Testnet liquidity vacuums)
+        // so one extreme outlier cannot poison the global Fractional Kelly denominator.
+        let capped_err = realized_err_bps.abs().min(450.0);
+        if let Ok(mut g) = self.jepa.lock() {
+            let prev = g.weights.live_pred_rmse_bps.clamp(50.0, 600.0);
+            let next = (0.88 * prev * prev + 0.12 * capped_err.powi(2))
+                .sqrt()
+                .clamp(50.0, 600.0);
+            g.weights.live_pred_rmse_bps = next;
+        }
+    }
+
+    pub fn jepa_weights_meta(
+        &self,
+        ledger: &LedgerDb,
+    ) -> (u64, bool, usize, i64, i64, f64, f64, f64, String, String, usize) {
+        self.ensure_jepa_hydrated(ledger);
+        self.jepa
+            .lock()
+            .map(|g| {
+                (
+                    g.weights.generation,
+                    g.weights.trained,
+                    g.weights.param_count(),
+                    g.weights.oos_net_bps,
+                    g.weights.oos_skill_alpha_bps,
+                    g.weights.oos_p_holm,
+                    g.weights.latent_mse,
+                    g.weights.live_pred_rmse_bps,
+                    g.weights.updated_iso.clone(),
+                    g.weights_path.display().to_string(),
+                    g.states.len(),
+                )
+            })
+            .unwrap_or((0, false, 0, 0, 0, 1.0, 0.0, 180.0, String::new(), String::new(), 0))
+    }
+
+    /// Steps the online recurrent CMM-JEPA encoder for `symbol` (warming up 24 bars on cold start
+    /// or updating the newest bar when already warm) and persists recurrent state to SQLite.
+    pub fn step_jepa_symbol_bars(
+        &self,
+        ledger: &LedgerDb,
+        symbol: &str,
+        bars: &[CandlePoint],
+        btc_bars: &[CandlePoint],
+        news: Option<&crate::fact_math_guard::NewsSignal>,
+        pos: Option<&PositionObsContext>,
+    ) -> Option<([f32; JEPA_OBS_DIM], [f32; JEPA_LATENT_DIM])> {
+        self.step_jepa_symbol_multiscale(ledger, symbol, bars, btc_bars, None, news, pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_jepa_symbol_multiscale(
+        &self,
+        ledger: &LedgerDb,
+        symbol: &str,
+        bars: &[CandlePoint],
+        btc_bars: &[CandlePoint],
+        multi: Option<&MultiScaleBars<'_>>,
+        news: Option<&crate::fact_math_guard::NewsSignal>,
+        pos: Option<&PositionObsContext>,
+    ) -> Option<([f32; JEPA_OBS_DIM], [f32; JEPA_LATENT_DIM])> {
+        if bars.len() < 16 {
+            return None;
+        }
+        self.ensure_jepa_hydrated(ledger);
+        let sym_u = symbol.to_ascii_uppercase();
+        let last_idx = bars.len() - 1;
+        let last_bar_ts = bars[last_idx].ts_ms;
+        let obs_now = build_jepa_observation_multiscale(bars, btc_bars, last_idx, multi, news, pos);
+        let (z_now, states_snapshot_opt) = {
+            let mut guard = self.jepa.lock().ok()?;
+            let already_steps = guard.states.get(&sym_u).map(|s| s.step_count).unwrap_or(0);
+            if already_steps == 0 {
+                let warm_start = last_idx.saturating_sub(24);
+                for idx in warm_start..last_idx {
+                    let o = build_jepa_observation_multiscale(bars, btc_bars, idx, None, None, None);
+                    let _ = guard.step_symbol(&sym_u, &o);
+                }
+            }
+            let prev_ts = guard.last_bar_ts.get(&sym_u).copied().unwrap_or(0);
+            if last_bar_ts > prev_ts || already_steps == 0 {
+                // New 1h bar (or initial warm commit): advance persistent STM/LTM state once per bar
+                let z = guard.step_symbol(&sym_u, &obs_now);
+                guard.last_bar_ts.insert(sym_u.clone(), last_bar_ts);
+                (z, Some(guard.states.clone()))
+            } else {
+                // Intra-hour cycle on the same 1h candle: evaluate live obs (including 1s/1m micro bars)
+                // on scratch state without shifting 1h STM/LTM memory slots repeatedly.
+                let mut tmp_st = guard.states.get(&sym_u).cloned().unwrap_or_default();
+                let z = encoder_step_inplace(&guard.weights.online_enc, &mut tmp_st, &obs_now);
+                (z, None)
+            }
+        };
+        if let Some(states_snapshot) = states_snapshot_opt {
+            let _ = ledger.save_jepa_states(&states_snapshot);
+        }
+        Some((obs_now, z_now))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_jepa_counterfactual(
+        &self,
+        symbol: &str,
+        obs: &[f32; JEPA_OBS_DIM],
+        z_t: &[f32; JEPA_LATENT_DIM],
+        is_holding: bool,
+        current_alloc_bps: i64,
+        max_coin_alloc_bps: i64,
+        atr_14_bps: i64,
+        active_hyps: &[CausalHypothesis],
+    ) -> Option<CounterfactualDecision> {
+        let guard = self.jepa.lock().ok()?;
+        Some(guard.plan_counterfactual(
+            symbol,
+            obs,
+            z_t,
+            is_holding,
+            current_alloc_bps,
+            max_coin_alloc_bps,
+            atr_14_bps,
+            active_hyps,
+        ))
     }
 
     /// Extracts durable personalization traits from natural chat turns into SQLite `user_memories`.
@@ -359,7 +555,7 @@ impl BrainEngine {
         let env_label = if profile.account_environment == "live" {
             "Official Binance (Live)"
         } else {
-            "Binance Testnet (Practice)"
+            "Binance Testnet"
         };
 
         let operating_mode = if !has_key {
@@ -391,9 +587,9 @@ impl BrainEngine {
                     "Autonomous Aras AI"
                 },
                 if profile.bot_paused {
-                    "paused, zero real money"
+                    "paused on Binance Testnet"
                 } else {
-                    "active practice funds, zero real money"
+                    "armed for 1x Halal Spot execution on Binance Testnet"
                 }
             )
         };
@@ -545,10 +741,20 @@ impl BrainEngine {
         } else {
             "BTCUSDT, ETHUSDT, SOLUSDT, ADAUSDT".to_string()
         };
-        let capital_scope = format!(
-            "Budget ${:.0} ({}), focus Halal coins: {}.",
-            profile.practice_budget_usd, profile.display_currency, coins_str
-        );
+        let capital_scope = if cal.account_snapshot.connected {
+            format!(
+                "Synced account equity ${:.2} (free cash ${:.2}, {}), focus Halal coins: {}.",
+                cal.account_snapshot.total_usd,
+                cal.account_snapshot.free_cash_usd,
+                profile.display_currency,
+                coins_str
+            )
+        } else {
+            format!(
+                "Explore Mode (no API key connected, {}), focus Halal coins: {}.",
+                profile.display_currency, coins_str
+            )
+        };
         let _ = ledger.upsert_user_memory(
             "aras_capital_scope",
             "account",
@@ -611,23 +817,23 @@ impl BrainEngine {
         let now_iso = Utc::now().to_rfc3339();
         let profile = ledger.get_profile().unwrap_or_default();
         let stmt = ledger.compute_statement().ok();
-        let lab = TestnetLab::open(vault.vault_dir())
-            .ok()
-            .and_then(|l| l.status(vault).ok());
+        let fx_now = self.cached_fx_or_default();
+        let usd_to_aed = *fx_now.rates.get("AED").unwrap_or(&3.6725);
+        let engine = SpotEngine::status(ledger, vault, usd_to_aed).ok();
 
         let auto_cal = resolve_current_calibration(ledger, vault);
-        let has_key = has_matching_binance_key(vault, &profile.execution_mode);
-        let lab_cycles = lab.as_ref().map(|s| s.cycles_completed).unwrap_or(0);
+        let has_key = has_matching_binance_key(vault, &profile.account_environment);
+        let engine_cycles = engine.as_ref().map(|s| s.cycles_completed).unwrap_or(0);
         let cache_key = format!(
             "{}|{}|{}|{}|{}|{}|{}|{}",
             now_local.format("%Y-%m-%d-%H"),
             profile.user_name,
-            profile.execution_mode,
-            profile.autonomy_mode,
+            profile.account_environment,
+            profile.ai_mode,
             profile.bot_paused,
             profile.display_currency,
             auto_cal.regime,
-            lab_cycles / 4
+            engine_cycles / 4
         );
         if !force {
             if let Ok(g) = self.cached_briefing.lock() {
@@ -653,21 +859,22 @@ impl BrainEngine {
             format!(", {}", profile.user_name.trim())
         };
 
-        let lab_line = lab
+        let engine_line = engine
             .as_ref()
             .map(|s| {
                 format!(
-                    "Practice Lab: {} cycles, Gen {}, Evolving {:+.2}% ({} open positions right now, {} total closed/filled trades) vs Frozen {:+.2}% and BTC {:+.2}%.",
+                    "Spot Engine ({}, {}): {} cycles, {} orders executed, {} open positions, {} Shariah RED holdings, Strategy Gen {} ({} promoted).",
+                    s.account_environment,
+                    s.execution_state,
                     s.cycles_completed,
-                    s.evolution_generation,
-                    s.evolving.return_pct,
-                    s.evolving.open_positions,
-                    s.evolving.total_trades,
-                    s.frozen_twin.return_pct,
-                    s.btc_buy_hold_return_pct
+                    s.orders_executed,
+                    s.active_positions_count,
+                    s.held_red_count,
+                    s.evolution.generation,
+                    s.evolution.total_promotions
                 )
             })
-            .unwrap_or_else(|| "Practice Lab standing by.".to_string());
+            .unwrap_or_else(|| "Spot Engine standing by.".to_string());
         let hawl_line = stmt
             .as_ref()
             .map(|st| {
@@ -688,36 +895,35 @@ impl BrainEngine {
         let fallback_summary = if !has_key {
             format!(
                 "Explore Mode (no API key connected) · {} · {}",
-                if profile.autonomy_mode == "manual" {
+                if profile.ai_mode == "manual" {
                     "Manual Limits"
                 } else {
                     "Autonomous Aras AI"
                 },
                 hawl_line
             )
-        } else if profile.execution_mode == "advisory" {
+        } else if profile.ai_mode == "advisory" {
             format!(
-                "Live Binance Advisory Only · {} ({}) · {}",
-                if profile.autonomy_mode == "manual" {
-                    "Manual Limits"
+                "Monitoring Only · {} ({}) · {}",
+                if profile.account_environment == "live" {
+                    "Official Binance"
                 } else {
-                    "Autonomous Aras AI"
+                    "Binance Testnet"
                 },
                 auto_cal.regime,
                 hawl_line
             )
-        } else if let Some(ref s) = lab {
+        } else if let Some(ref s) = engine {
             format!(
-                "{} ({}) · {} · Lab Gen {} at {:+.2}% across {} cycles · {}",
-                if profile.autonomy_mode == "manual" {
+                "{} ({}) · {} · Gen {} · {} cycles · {}",
+                if profile.ai_mode == "manual" {
                     "Manual Limits"
                 } else {
                     "Autonomous Aras AI"
                 },
                 if profile.bot_paused { "Paused" } else { "Active" },
                 auto_cal.regime,
-                s.evolution_generation,
-                s.evolving.return_pct,
+                s.evolution.generation,
                 s.cycles_completed,
                 hawl_line
             )
@@ -725,7 +931,7 @@ impl BrainEngine {
             format!(
                 "{} · {} ({}) · {}",
                 weekday,
-                if profile.autonomy_mode == "manual" {
+                if profile.ai_mode == "manual" {
                     "Manual Limits"
                 } else {
                     "Autonomous Aras AI"
@@ -747,12 +953,12 @@ impl BrainEngine {
         if self.harness_connected().await {
             let sys = "You are Aras AI, the living on-device finance companion inside SBTA. Output EXACTLY two short lines with zero em-dashes and zero quotes:\nLINE1: A natural, warm, time-and-weekday-aware greeting (3 to 7 words max, include user's name if provided).\nLINE2: One crisp sentence (max 22 words) updating the user on what you are monitoring or how the account stands using ONLY verified facts.";
             let user_prompt = format!(
-                "Local time: {weekday}, {date_str} ({day_part}) | User: {} | Key Connected: {} | Mode: {} ({}) | Authority: {} | Regime: {} | Dynamic Reserve: {:.1}% | Max Coin: {:.1}% | {lab_line} {hawl_line}",
+                "Local time: {weekday}, {date_str} ({day_part}) | User: {} | Key Connected: {} | Environment: {} ({}) | AI Mode: {} | Regime: {} | Dynamic Reserve: {:.1}% | Max Coin: {:.1}% | {engine_line} {hawl_line}",
                 if profile.user_name.is_empty() { "Investor" } else { &profile.user_name },
                 if has_key { "YES" } else { "NO (Explore Mode)" },
-                profile.execution_mode,
+                profile.account_environment,
                 if profile.bot_paused { "Paused" } else { "Active" },
-                profile.autonomy_mode,
+                profile.ai_mode,
                 auto_cal.regime,
                 auto_cal.dynamic_cash_reserve_pct,
                 auto_cal.dynamic_max_coin_pct
@@ -895,6 +1101,7 @@ impl BrainEngine {
     }
 
     /// Routes redacted user input through Aras AI (non-streaming, used by `POST /api/chat`).
+    /// Supports both the built-in on-device engine and optional user-configured OpenAI-compatible/Ollama endpoints.
     pub async fn answer_query(
         &self,
         redacted_message: &str,
@@ -903,6 +1110,7 @@ impl BrainEngine {
         ledger: &LedgerDb,
         vault: &VaultManager,
     ) -> BrainReply {
+        let chat_cfg = ledger.get_chat_provider_config(vault.has_custom_chat_api_key());
         match self
             .prepare_chat_turn(
                 redacted_message,
@@ -915,17 +1123,32 @@ impl BrainEngine {
         {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
-                if let Ok(comp) = self
-                    .harness
-                    .chat_complete_history(
+                let comp_res = if chat_cfg.mode == "custom"
+                    && !chat_cfg.endpoint_url.trim().is_empty()
+                    && !chat_cfg.model_name.trim().is_empty()
+                {
+                    let api_key = vault.get_custom_chat_api_key().ok().flatten();
+                    self.call_custom_chat_provider(
+                        &chat_cfg,
+                        api_key.as_deref(),
                         &req.system_prompt,
                         &req.history_turns,
-                        240,
-                        false,
+                        280,
                         req.temperature,
                     )
                     .await
-                {
+                } else {
+                    self.harness
+                        .chat_complete_history(
+                            &req.system_prompt,
+                            &req.history_turns,
+                            240,
+                            false,
+                            req.temperature,
+                        )
+                        .await
+                };
+                if let Ok(comp) = comp_res {
                     if let Some(reply) = finalize_llm_reply(comp, &req) {
                         return reply;
                     }
@@ -946,6 +1169,7 @@ impl BrainEngine {
         vault: &VaultManager,
         delta_tx: mpsc::Sender<String>,
     ) -> BrainReply {
+        let chat_cfg = ledger.get_chat_provider_config(vault.has_custom_chat_api_key());
         match self
             .prepare_chat_turn(
                 redacted_message,
@@ -958,18 +1182,34 @@ impl BrainEngine {
         {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
-                if let Ok(comp) = self
-                    .harness
-                    .chat_complete_stream(
+                let comp_res = if chat_cfg.mode == "custom"
+                    && !chat_cfg.endpoint_url.trim().is_empty()
+                    && !chat_cfg.model_name.trim().is_empty()
+                {
+                    let api_key = vault.get_custom_chat_api_key().ok().flatten();
+                    self.call_custom_chat_provider_stream(
+                        &chat_cfg,
+                        api_key.as_deref(),
                         &req.system_prompt,
                         &req.history_turns,
-                        240,
-                        false,
+                        280,
                         req.temperature,
                         delta_tx.clone(),
                     )
                     .await
-                {
+                } else {
+                    self.harness
+                        .chat_complete_stream(
+                            &req.system_prompt,
+                            &req.history_turns,
+                            240,
+                            false,
+                            req.temperature,
+                            delta_tx.clone(),
+                        )
+                        .await
+                };
+                if let Ok(comp) = comp_res {
                     if let Some(reply) = finalize_llm_reply(comp, &req) {
                         return reply;
                     }
@@ -979,6 +1219,280 @@ impl BrainEngine {
                 fb
             }
         }
+    }
+
+    fn build_custom_chat_http(endpoint_url: &str) -> reqwest::Client {
+        let low = endpoint_url.to_ascii_lowercase();
+        let is_local = low.contains("127.0.0.1")
+            || low.contains("localhost")
+            || low.contains("[::1]");
+        let mut b = reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .user_agent("SBTADesktop/3.2");
+        if is_local || !crate::binance::use_env_proxy_opt_in() {
+            b = b.no_proxy();
+        }
+        b.build().unwrap_or_else(|_| reqwest::Client::new())
+    }
+
+    /// Probes a custom OpenAI-compatible chat endpoint + model + optional Bearer API key live
+    /// using a lightweight 8-token completion check (never leaks the API key into logs or prompts).
+    pub async fn test_custom_chat_connection(
+        &self,
+        endpoint_url: &str,
+        model_name: &str,
+        api_key: Option<&str>,
+    ) -> Result<(String, u64), String> {
+        let t0 = Instant::now();
+        let url = Self::resolve_custom_chat_completions_url(endpoint_url);
+        let client = Self::build_custom_chat_http(&url);
+        let body = serde_json::json!({
+            "model": model_name.trim(),
+            "messages": [
+                {"role": "system", "content": "Reply with OK."},
+                {"role": "user", "content": "ping"}
+            ],
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "stream": false
+        });
+        let mut req = client
+            .post(&url)
+            .timeout(Duration::from_secs(12))
+            .json(&body);
+        if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Could not connect to custom chat endpoint: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            let snippet: String = txt.chars().take(160).collect();
+            let hint = if status.as_u16() == 401 || status.as_u16() == 403 {
+                "Authentication rejected (check your API key)".to_string()
+            } else if status.as_u16() == 404 {
+                "Model or endpoint path not found (check endpoint URL and model name)".to_string()
+            } else if snippet.trim().is_empty() {
+                format!("Endpoint returned HTTP {}", status.as_u16())
+            } else {
+                format!("HTTP {}: {}", status.as_u16(), snippet.trim())
+            };
+            return Err(hint);
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Endpoint responded, but JSON was not OpenAI-compatible: {e}"))?;
+        let reply = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if reply.is_empty() {
+            return Err("Endpoint responded HTTP 200 but returned no choices[0].message.content.".to_string());
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        Ok((reply.chars().take(48).collect(), elapsed_ms))
+    }
+
+    fn resolve_custom_chat_completions_url(base: &str) -> String {
+        let trimmed = base.trim().trim_end_matches('/');
+        if trimmed.ends_with("/chat/completions") {
+            trimmed.to_string()
+        } else if trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            format!("{trimmed}/v1/chat/completions")
+        }
+    }
+
+    async fn call_custom_chat_provider(
+        &self,
+        cfg: &ChatProviderConfig,
+        api_key: Option<&str>,
+        system_prompt: &str,
+        history_turns: &[(String, String)],
+        max_tokens: u32,
+        temperature: f64,
+    ) -> Result<HarnessCompletion, String> {
+        let t0 = Instant::now();
+        let url = Self::resolve_custom_chat_completions_url(&cfg.endpoint_url);
+        let client = Self::build_custom_chat_http(&url);
+        let mut msgs = Vec::with_capacity(history_turns.len() + 1);
+        msgs.push(serde_json::json!({"role": "system", "content": system_prompt}));
+        for (role, content) in history_turns {
+            let r = if role == "assistant" { "assistant" } else { "user" };
+            msgs.push(serde_json::json!({"role": r, "content": content}));
+        }
+        let body = serde_json::json!({
+            "model": cfg.model_name.trim(),
+            "messages": msgs,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": false
+        });
+        let mut req = client.post(&url).json(&body);
+        if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("custom chat request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("custom chat HTTP {}", resp.status().as_u16()));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("custom chat JSON parse failed: {e}"))?;
+        let text = val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return Err("custom chat returned empty response".to_string());
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prompt_toks = val
+            .pointer("/usage/prompt_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let comp_toks = val
+            .pointer("/usage/completion_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or((text.len() / 4).max(1) as u64);
+        Ok(HarnessCompletion {
+            text,
+            model_used: format!("custom:{}", cfg.model_name.trim()),
+            prefill_tok_s: 0.0,
+            decode_tok_s: if elapsed_ms > 1.0 {
+                (comp_toks as f64) / (elapsed_ms / 1000.0)
+            } else {
+                0.0
+            },
+            ttft_ms: elapsed_ms,
+            total_ms: elapsed_ms,
+            prompt_tokens: prompt_toks,
+            completion_tokens: comp_toks,
+            rss_mb: 0.0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_custom_chat_provider_stream(
+        &self,
+        cfg: &ChatProviderConfig,
+        api_key: Option<&str>,
+        system_prompt: &str,
+        history_turns: &[(String, String)],
+        max_tokens: u32,
+        temperature: f64,
+        delta_tx: mpsc::Sender<String>,
+    ) -> Result<HarnessCompletion, String> {
+        let t0 = Instant::now();
+        let url = Self::resolve_custom_chat_completions_url(&cfg.endpoint_url);
+        let client = Self::build_custom_chat_http(&url);
+        let mut msgs = Vec::with_capacity(history_turns.len() + 1);
+        msgs.push(serde_json::json!({"role": "system", "content": system_prompt}));
+        for (role, content) in history_turns {
+            let r = if role == "assistant" { "assistant" } else { "user" };
+            msgs.push(serde_json::json!({"role": r, "content": content}));
+        }
+        let body = serde_json::json!({
+            "model": cfg.model_name.trim(),
+            "messages": msgs,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": true
+        });
+        let mut req = client.post(&url).json(&body);
+        if let Some(k) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(k);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|e| format!("custom chat stream request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("custom chat stream HTTP {}", resp.status().as_u16()));
+        }
+        let mut full_text = String::new();
+        let mut buf = String::new();
+        let mut ttft_ms = 0.0_f64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("custom chat stream chunk error: {e}"))?
+        {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim().to_string();
+                buf.drain(..=nl);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let payload = data.trim();
+                    if payload == "[DONE]" || payload.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                        if let Some(tok) = v
+                            .pointer("/choices/0/delta/content")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            if !tok.is_empty() {
+                                if ttft_ms == 0.0 {
+                                    ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                }
+                                full_text.push_str(tok);
+                                let _ = delta_tx.send(tok.to_string()).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let trimmed = full_text.trim().to_string();
+        if trimmed.is_empty() {
+            return self
+                .call_custom_chat_provider(
+                    cfg,
+                    api_key,
+                    system_prompt,
+                    history_turns,
+                    max_tokens,
+                    temperature,
+                )
+                .await;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let comp_toks = (trimmed.len() / 4).max(1) as u64;
+        Ok(HarnessCompletion {
+            text: trimmed,
+            model_used: format!("custom:{}", cfg.model_name.trim()),
+            prefill_tok_s: 0.0,
+            decode_tok_s: if elapsed_ms > 1.0 {
+                (comp_toks as f64) / (elapsed_ms / 1000.0)
+            } else {
+                0.0
+            },
+            ttft_ms: if ttft_ms > 0.0 { ttft_ms } else { elapsed_ms },
+            total_ms: elapsed_ms,
+            prompt_tokens: 0,
+            completion_tokens: comp_toks,
+            rss_mb: 0.0,
+        })
     }
 
     async fn prepare_chat_turn(
@@ -1084,7 +1598,7 @@ impl BrainEngine {
             if profile.account_environment == "live" {
                 "Official Binance (Live)"
             } else {
-                "Binance Testnet (Practice)"
+                "Binance Testnet"
             },
             if has_key {
                 "Verified Binance API Key Connected"
@@ -1223,29 +1737,51 @@ impl BrainEngine {
             let val = usd * disp_rate;
             format!("{:.2} {}", val, profile.display_currency)
         };
-        let testnet_context = TestnetLab::open(vault.vault_dir())
-            .ok()
-            .and_then(|lab| lab.status(vault).ok())
-            .map(|st| {
-                format!(
-                    "Testnet Lab (practice, zero real money, budget {}): cycles={}, gen={}, \
-                     Evolving={} ({:+.2}%, {} trades, open={}, alpha={:+.1}bps), \
-                     Frozen={} ({:+.2}%), BTC_BH={:+.2}%, backend={}.",
-                    fmt_usd_disp(st.start_equity_usd),
-                    st.cycles_completed,
-                    st.evolution_generation,
-                    fmt_usd_disp(st.evolving.equity_usd),
-                    st.evolving.return_pct,
-                    st.evolving.total_trades,
-                    st.evolving.open_positions,
-                    st.evolving.mean_skill_alpha_bps,
-                    fmt_usd_disp(st.frozen_twin.equity_usd),
-                    st.frozen_twin.return_pct,
-                    st.btc_buy_hold_return_pct,
-                    st.execution_backend
-                )
-            })
-            .unwrap_or_else(|| "Testnet Lab not initialized yet.".to_string());
+        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+        let engine_context = {
+            let spot_str = SpotEngine::status(ledger, vault, usd_to_aed)
+                .ok()
+                .map(|st| {
+                    format!(
+                        "Spot Engine ({}, {}): equity={}, free_cash={}, cycles={}, orders={}, \
+                         open_positions={}, shariah_red_holdings={}, evo_gen={}, promoted={}, active_cooldowns=[{}].",
+                        st.account_environment,
+                        st.execution_state,
+                        fmt_usd_disp(st.account_equity_usd),
+                        fmt_usd_disp(st.free_cash_usd),
+                        st.cycles_completed,
+                        st.orders_executed,
+                        st.active_positions_count,
+                        st.held_red_count,
+                        st.evolution.generation,
+                        st.evolution.total_promotions,
+                        st.cooldown_symbols.join(", ")
+                    )
+                })
+                .unwrap_or_else(|| "Spot Engine standing by.".to_string());
+            let reg = self.jepa_regime_view();
+            let (j_gen, j_tr, _, j_oos, j_alpha, _, _, _, _, _, _) = self.jepa_weights_meta(ledger);
+            let latest_pm = ledger
+                .list_recent_jepa_episodes(1, true)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+                .map(|ep| format!(" Latest causal post-mortem ({}): {}", ep.symbol, ep.plain_lesson))
+                .unwrap_or_default();
+            format!(
+                "{} | Aras JEPA-Core Gen {} ({}): Markov Regime={} (Trend {:.0}%, Range {:.0}%, Stress {:.0}%, ShiftRisk {:.0}%, OOS {:+}bps, Alpha {:+}bps).{}",
+                spot_str,
+                j_gen,
+                if j_tr { "verified" } else { "calibrating" },
+                reg.dominant_label,
+                reg.probabilities[0] * 100.0,
+                reg.probabilities[1] * 100.0,
+                reg.probabilities[2] * 100.0,
+                reg.transition_risk * 100.0,
+                j_oos,
+                j_alpha,
+                latest_pm
+            )
+        };
 
         // Fetch verified real-time Binance Spot quotes ONLY when the user asks about coin prices.
         // Attached to the final user turn (NOT system_prompt) so prior-turn KV cache stays 100% hot!
@@ -1313,7 +1849,7 @@ impl BrainEngine {
              - SHARIAH: Strictly 1x Spot ownership on Halal GREEN coins only. Refuse leverage, margin, shorting, futures, riba, and RED-listed coins clearly (citing both leverage and RED status when both apply) and suggest a compliant 1x Spot GREEN alternative.\n\n\
              [LIVE_CONTEXT]\n\
              {portfolio_context}\n\
-             {testnet_context}\n\
+             {engine_context}\n\
              Personalization: {personalization_ctx}\n\
              Shariah: {shariah_context}\n\
              [/LIVE_CONTEXT]"
@@ -1344,7 +1880,7 @@ impl BrainEngine {
         let is_greeting = is_casual_greeting(redacted_message);
         let is_conversational = is_greeting || is_short_conversational_followup(redacted_message);
         let temperature = if is_conversational { 0.55 } else { 0.25 };
-        let audit_context = format!("{portfolio_context} {testnet_context} {live_quotes_context}");
+        let audit_context = format!("{portfolio_context} {engine_context} {live_quotes_context}");
 
         PreparedChatTurn::Llm(PreparedLlmTurn {
             system_prompt,
@@ -1366,11 +1902,13 @@ impl BrainEngine {
         let encoded_raw = urlencoding::encode(raw_trimmed);
         let encoded_clean = urlencoding::encode(&clean_kw);
 
-        let web_client = reqwest::Client::builder()
+        let mut web_b = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
-            .user_agent("SBTASearch/3.0 (ephemeral zero-key lookup)")
-            .build()
-            .unwrap_or_else(|_| self.http.clone());
+            .user_agent("SBTASearch/3.2 (ephemeral zero-key lookup)");
+        if !crate::binance::use_env_proxy_opt_in() {
+            web_b = web_b.no_proxy();
+        }
+        let web_client = web_b.build().unwrap_or_else(|_| self.http.clone());
 
         let ddg_url = format!(
             "https://api.duckduckgo.com/?q={encoded_clean}&format=json&no_html=1&skip_disambig=1"
@@ -1672,19 +2210,7 @@ impl BrainEngine {
         let _ = ledger.set_meta("algo_cycle_step", &cycle_step.to_string());
         ledger.upsert_algo_genomes(&outcome.promoted_genomes, &outcome.active_news_regime)?;
 
-        if let Ok(lab) = TestnetLab::open(vault.vault_dir()) {
-            let mut ohlcv_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
-            for sym in &green_fallback {
-                let pts = fetch_spot_candles_ohlcv(sym, "1W", false).await;
-                if pts.len() >= 72 {
-                    ohlcv_map.insert(sym.clone(), pts);
-                }
-            }
-            if !ohlcv_map.is_empty() {
-                let now_evo = Utc::now().to_rfc3339();
-                let _ = lab.evolve_strategies_oos(&ohlcv_map, &now_evo);
-            }
-        }
+        let _ = SpotEngine::run_evolution_pass(ledger, vault, self).await;
 
         let slot = ledger.append_memo_slot(
             &outcome.best_promotion_summary,
@@ -2297,4 +2823,104 @@ mod tests {
         assert_eq!(canned_count, 1, "consecutive identical assistant replies must be deduped");
         assert_eq!(hist.last().map(|(r, c)| (r.as_str(), c.as_str())), Some(("user", "why?")));
     }
+
+    #[test]
+    fn jepa_live_rmse_winsorizes_single_tick_outlier_wicks() {
+        let brain = BrainEngine::new();
+        {
+            let mut g = brain.jepa.lock().expect("lock jepa");
+            g.weights.live_pred_rmse_bps = 150.0;
+        }
+        brain.update_jepa_live_rmse(3033.0);
+        let after = brain.jepa_weights_snapshot().live_pred_rmse_bps;
+        assert!(
+            after < 260.0 && after > 150.0,
+            "single-tick outlier wick must be winsorized (< 260 bps), got {after}"
+        );
+    }
+
+    #[test]
+    fn jepa_rmse_boot_hydration_converges_winsorizes_and_skips_frozen_stocks() {
+        let mk_ep = |id: i64, sym: &str, pred: i64, real: i64| crate::ledger::JepaEfferenceEpisodeRow {
+            id,
+            committed_iso: String::new(),
+            due_iso: String::new(),
+            symbol: sym.to_string(),
+            horizon_sec: 900,
+            horizon_hours: 0,
+            chosen_action: "HOLD".to_string(),
+            entry_px_usd: 1.0,
+            btc_entry_px_usd: 50_000.0,
+            obs_json: "[]".to_string(),
+            regime_idx: 0,
+            regime_label: "Trend Expansion".to_string(),
+            pred_ret_bps: pred,
+            pred_dd_bps: 0,
+            pred_sigma_bps: 25,
+            branches_json: "[]".to_string(),
+            resolved: true,
+            resolved_iso: String::new(),
+            exit_px_usd: 1.0,
+            btc_exit_px_usd: 50_000.0,
+            realized_net_bps: real,
+            realized_dd_bps: 0,
+            primary_mistake_factor: "aligned_prediction".to_string(),
+            counterfactual_best_action: "HOLD".to_string(),
+            counterfactual_gain_bps: 0,
+            plain_lesson: String::new(),
+        };
+        // Only frozen 0-bps *BUSDT stocks -> returns None (< 4 valid active episodes)
+        let frozen_only = vec![
+            mk_ep(4, "LLYBUSDT", 8, 0),
+            mk_ep(3, "IBMBUSDT", 10, 0),
+            mk_ep(2, "GSBUSDT", 5, 0),
+            mk_ep(1, "SPYBUSDT", 6, 0),
+        ];
+        assert!(compute_hydrated_jepa_rmse(&frozen_only).is_none());
+
+        // Real moving crypto episodes with one extreme -3023 bps wick -> winsorized & bounded
+        let mut mixed = vec![
+            mk_ep(10, "BTCUSDT", 12, 18),
+            mk_ep(9, "ETHUSDT", 10, 22),
+            mk_ep(8, "SOLUSDT", 15, -5),
+            mk_ep(7, "ADAUSDT", 8, 14),
+            mk_ep(6, "ACHUSDT", 10, -3023),
+            mk_ep(5, "DOTUSDT", 5, 19),
+            mk_ep(4, "LLYBUSDT", 8, 0), // frozen stock skipped
+        ];
+        // Newest-first order matches ledger.list_recent_jepa_episodes
+        let rmse = compute_hydrated_jepa_rmse(&mixed).expect("must hydrate RMSE");
+        assert!(
+            (50.0..=180.0).contains(&rmse),
+            "hydrated RMSE must be winsorized and bounded, got {rmse}"
+        );
+        // Pure well-calibrated crypto episodes converge cleanly near floor 50..60 bps
+        mixed.retain(|e| e.symbol != "ACHUSDT");
+        let clean_rmse = compute_hydrated_jepa_rmse(&mixed).expect("clean RMSE");
+        assert!(
+            (50.0..=62.0).contains(&clean_rmse),
+            "aligned crypto episodes should hydrate near 50..62 bps, got {clean_rmse}"
+        );
+    }
+}
+
+fn compute_hydrated_jepa_rmse(episodes: &[crate::ledger::JepaEfferenceEpisodeRow]) -> Option<f64> {
+    let valid: Vec<&crate::ledger::JepaEfferenceEpisodeRow> = episodes
+        .iter()
+        .rev()
+        .filter(|ep| ep.resolved && !(ep.realized_net_bps == 0 && ep.symbol.ends_with("BUSDT")))
+        .collect();
+    if valid.len() < 4 {
+        return None;
+    }
+    let mut rmse = 65.0_f64;
+    for ep in valid {
+        let err = ((ep.realized_net_bps - ep.pred_ret_bps) as f64)
+            .abs()
+            .min(450.0);
+        rmse = (0.88 * rmse * rmse + 0.12 * err * err)
+            .sqrt()
+            .clamp(50.0, 600.0);
+    }
+    Some(rmse)
 }

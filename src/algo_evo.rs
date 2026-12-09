@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const HORIZONS: [&str; 4] = ["15m", "1h", "4h", "1d"];
+pub const HORIZONS: [&str; 7] = ["1s", "1m", "15m", "1h", "4h", "1d", "1w"];
 pub const NEWS_REGIMES: [&str; 4] = [
     "bullish_macro",
     "neutral_range",
@@ -2307,7 +2307,7 @@ pub fn evaluate_in_sample_fitness(
 }
 
 /// Full 3-fold Purged Walk-Forward Out-of-Sample evaluation with Frozen Baseline Twin,
-/// Buy-and-Hold benchmark, and 24-permutation Shuffled-Signal Null Control.
+/// Buy-and-Hold benchmark, and 99-permutation Circular Time-Shift Null Control.
 pub fn evaluate_oos_rigorous(
     genome: &StrategyGenome,
     prepared: &[(&CoinMarketBundle, Vec<CausalFeatureBar>, Vec<WalkForwardFold>)],
@@ -2315,6 +2315,7 @@ pub fn evaluate_oos_rigorous(
     null_seed: u64,
 ) -> Option<WalkForwardMetrics> {
     let mut fold_net_returns: Vec<i64> = Vec::new();
+    let mut fold_bh_returns: Vec<i64> = Vec::new();
     let mut fold_null_means: Vec<i64> = Vec::new();
     let mut all_trade_returns: Vec<i64> = Vec::new();
     let mut total_trades = 0u64;
@@ -2340,7 +2341,9 @@ pub fn evaluate_oos_rigorous(
     for (bundle, feats, folds) in prepared {
         for fold in folds {
             total_fold_evals += 1;
-            bh_sum += simulate_buy_and_hold_bps(&bundle.bars_1h, fold.oos_start, fold.oos_end);
+            let fold_bh = simulate_buy_and_hold_bps(&bundle.bars_1h, fold.oos_start, fold.oos_end);
+            bh_sum += fold_bh;
+            fold_bh_returns.push(fold_bh);
 
             // Candidate OOS evaluation
             let (en, ex, sz) =
@@ -2384,12 +2387,14 @@ pub fn evaluate_oos_rigorous(
             frozen_trade_rets.extend(fst.trade_returns_bps);
 
             // 99-permutation Circular Time-Shift Null Control on the exact same fold
-            // (preserves signal autocorrelation and trade frequency; severs causal timing)
+            // Enforces min_shift >= 16h on 30-day folds so 3h indicator autocorrelation
+            // does not create artificial ties while preserving trade frequency & streaks.
             let mut fold_null_ret_sum = 0i64;
             let fold_len = en.len();
-            let shift_span = fold_len.saturating_sub(6).max(1);
+            let min_shift = (fold_len / 6).clamp(3, 16);
+            let shift_span = fold_len.saturating_sub(2 * min_shift).max(1);
             for p in 0..NULL_PERMUTATIONS {
-                let shift = 3 + ((p + null_rng.gen_range_usize(shift_span)) % shift_span);
+                let shift = min_shift + ((p + null_rng.gen_range_usize(shift_span)) % shift_span);
                 let (shuf_en, shuf_ex, shuf_sz) = circular_shift_signals(&en, &ex, &sz, shift);
                 let nst = simulate_spot_signals(
                     &bundle.bars_1h,
@@ -2441,7 +2446,7 @@ pub fn evaluate_oos_rigorous(
         frozen_template.total_nodes(),
     );
 
-    // Aggregate permutation null distribution
+    // Aggregate permutation null distribution strictly on risk-adjusted fitness
     let mut perm_fitness_sum = 0.0_f64;
     let mut perm_ret_sum = 0i64;
     let mut null_ge_count = 0usize;
@@ -2455,7 +2460,7 @@ pub fn evaluate_oos_rigorous(
             genome.total_nodes(),
         );
         perm_fitness_sum += p_fit;
-        if p_fit >= fitness || p_avg_ret >= avg_oos_ret_bps {
+        if p_fit >= fitness {
             null_ge_count += 1;
         }
     }
@@ -2469,29 +2474,44 @@ pub fn evaluate_oos_rigorous(
     let n_coins = prepared.len().max(1);
     for f_idx in 0..WALK_FORWARD_FOLDS {
         let mut f_ret_sum = 0i64;
+        let mut f_bh_sum = 0i64;
         let mut f_null_sum = 0i64;
         let mut cnt = 0i64;
         for c_idx in 0..n_coins {
             let flat_idx = c_idx * WALK_FORWARD_FOLDS + f_idx;
-            if let (Some(&r), Some(&nr)) =
-                (fold_net_returns.get(flat_idx), fold_null_means.get(flat_idx))
-            {
+            if let (Some(&r), Some(&nr), Some(&bh)) = (
+                fold_net_returns.get(flat_idx),
+                fold_null_means.get(flat_idx),
+                fold_bh_returns.get(flat_idx),
+            ) {
                 f_ret_sum += r;
                 f_null_sum += nr;
+                f_bh_sum += bh;
                 cnt += 1;
             }
         }
         if cnt > 0 {
             let mean_r = f_ret_sum / cnt;
             let mean_n = f_null_sum / cnt;
-            if mean_r > 0 && mean_r > mean_n {
+            let mean_bh = f_bh_sum / cnt;
+            let fold_ok = if mean_bh <= -150 {
+                mean_r > mean_n && (mean_r > 0 || mean_r >= mean_bh + 120)
+            } else {
+                mean_r > 0 && mean_r > mean_n
+            };
+            if fold_ok {
                 folds_passed += 1;
             }
         }
     }
 
+    let min_ret_floor = if avg_bh_bps <= -150 {
+        -40
+    } else {
+        MIN_OOS_NET_RETURN_BPS
+    };
     let null_control_passed = total_trades > 0
-        && avg_oos_ret_bps >= MIN_OOS_NET_RETURN_BPS
+        && avg_oos_ret_bps >= min_ret_floor
         && null_margin_bps >= MIN_NULL_MARGIN_BPS
         && fitness > null_mean_fitness + 25.0
         && null_p_value < MAX_NULL_P_VALUE;
@@ -3219,11 +3239,23 @@ pub fn evolve_archive_on_bundles(
             .map(|c| c.metrics.fitness_score)
             .unwrap_or(f64::NEG_INFINITY);
 
-        let passes_gate = m.oos_trades >= cfg.min_oos_trades
+        let is_bear_niche =
+            active_niche.trend == TrendRegime::Downtrend && m.buy_and_hold_bps <= -150;
+        let eff_min_trades = if is_bear_niche { 4 } else { cfg.min_oos_trades };
+        let economic_hurdle = if is_bear_niche {
+            (m.oos_net_return_bps >= MIN_OOS_NET_RETURN_BPS && m.oos_sharpe >= 0.65)
+                || (m.oos_net_return_bps >= -40
+                    && m.max_drawdown_bps <= 400
+                    && m.oos_net_return_bps >= m.frozen_twin_bps + 60
+                    && m.oos_net_return_bps >= m.buy_and_hold_bps + 200)
+        } else {
+            m.oos_net_return_bps >= MIN_OOS_NET_RETURN_BPS && m.oos_sharpe >= 0.65
+        };
+
+        let passes_gate = m.oos_trades >= eff_min_trades
             && m.max_drawdown_bps <= cfg.max_drawdown_bps
             && m.oos_folds_passed >= cfg.min_folds_passed
-            && m.oos_net_return_bps >= MIN_OOS_NET_RETURN_BPS
-            && m.oos_sharpe >= 0.75
+            && economic_hurdle
             && m.null_control_passed
             && m.fitness_score > m.frozen_twin_fitness
             && m.oos_net_return_bps >= m.frozen_twin_bps
@@ -3900,6 +3932,144 @@ pub fn run_evolution_cycle(
         promoted_genomes,
         audit_trail,
     }
+}
+
+// ============================================================================
+// 9b. Pure OHLCV Indicators & CMM Observation Vector Helpers
+// ============================================================================
+
+pub fn compute_return_bps(bars: &[CandlePoint], lookback: usize) -> i64 {
+    if bars.len() <= lookback {
+        return 0;
+    }
+    let prev = bars[bars.len() - 1 - lookback].close;
+    let cur = bars[bars.len() - 1].close;
+    if prev <= 0.0 {
+        return 0;
+    }
+    (((cur - prev) / prev) * 10_000.0).round() as i64
+}
+
+pub fn compute_rsi_14(bars: &[CandlePoint]) -> f64 {
+    if bars.len() < 16 {
+        return 50.0;
+    }
+    let slice = &bars[bars.len() - 15..];
+    let mut gains = 0.0;
+    let mut losses = 0.0;
+    for w in slice.windows(2) {
+        let d = w[1].close - w[0].close;
+        if d > 0.0 {
+            gains += d;
+        } else {
+            losses += -d;
+        }
+    }
+    if losses <= 1e-12 {
+        return 80.0;
+    }
+    let rs = (gains / 14.0) / (losses / 14.0);
+    100.0 - (100.0 / (1.0 + rs))
+}
+
+pub fn compute_atr_bps(bars: &[CandlePoint]) -> i64 {
+    if bars.len() < 15 {
+        return 120;
+    }
+    let slice = &bars[bars.len() - 14..];
+    let mut sum_bps = 0.0;
+    for b in slice {
+        if b.close > 0.0 {
+            sum_bps += ((b.high - b.low).max(0.0) / b.close) * 10_000.0;
+        }
+    }
+    (sum_bps / slice.len() as f64).round() as i64
+}
+
+/// Builds exact 12-dim normalized observation vectors matching `training/train_cmm.py`.
+pub fn build_cmm_obs_seq(bars: &[CandlePoint], btc_bars: &[CandlePoint]) -> Vec<[f32; 12]> {
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let start_idx = bars.len().saturating_sub(96);
+    let btc_offset = btc_bars.len().saturating_sub(bars.len());
+    let mut seq = Vec::with_capacity(bars.len() - start_idx);
+    for i in start_idx..bars.len() {
+        let c = bars[i].close.max(1e-9);
+        let c1 = bars[i.saturating_sub(1)].close.max(1e-9);
+        let c4 = bars[i.saturating_sub(4)].close.max(1e-9);
+        let c16 = bars[i.saturating_sub(16)].close.max(1e-9);
+        let c48 = bars[i.saturating_sub(48)].close.max(1e-9);
+
+        let r1 = (c / c1).ln() * 100.0;
+        let r4 = (c / c4).ln() * 100.0;
+        let r16 = (c / c16).ln() * 100.0;
+        let r48 = (c / c48).ln() * 100.0;
+
+        let btc_i = i + btc_offset;
+        let btc_r4 = if btc_i < btc_bars.len() {
+            let bc = btc_bars[btc_i].close.max(1e-9);
+            let bc4 = btc_bars[btc_i.saturating_sub(4)].close.max(1e-9);
+            (bc / bc4).ln() * 100.0
+        } else {
+            r4
+        };
+        let rel_btc = r4 - btc_r4;
+
+        let w_atr = &bars[i.saturating_sub(14)..=i];
+        let atr = (w_atr
+            .iter()
+            .map(|b| (b.high - b.low).max(0.0) / b.close.max(1e-9))
+            .sum::<f64>()
+            / w_atr.len() as f64)
+            * 100.0;
+
+        let w_vol = &bars[i.saturating_sub(24)..=i];
+        let v_mean = w_vol.iter().map(|b| b.volume).sum::<f64>() / w_vol.len() as f64;
+        let v_var = w_vol
+            .iter()
+            .map(|b| (b.volume - v_mean) * (b.volume - v_mean))
+            .sum::<f64>()
+            / w_vol.len() as f64;
+        let vol_z = (bars[i].volume - v_mean) / (v_var.sqrt() + 1e-6);
+
+        let rsi = compute_rsi_14(&bars[..=i]);
+        let rsi_norm = (rsi - 50.0) / 25.0;
+
+        let hi24 = w_vol
+            .iter()
+            .map(|b| b.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let lo24 = w_vol.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+        let pos24 = if (hi24 - lo24).abs() < 1e-9 {
+            0.0
+        } else {
+            2.0 * (c - lo24) / (hi24 - lo24) - 1.0
+        };
+
+        let w_dd = &bars[i.saturating_sub(48)..=i];
+        let max48 = w_dd.iter().map(|b| b.close).fold(c, f64::max).max(1e-9);
+        let dd48 = (c / max48 - 1.0) * 100.0;
+        let bar_body = ((bars[i].close - bars[i].open) / c) * 100.0;
+        let hour = ((bars[i].ts_ms / 3_600_000).rem_euclid(24)) as f64;
+        let sin_h = (2.0 * std::f64::consts::PI * hour / 24.0).sin();
+
+        seq.push([
+            r1.clamp(-8.0, 8.0) as f32,
+            r4.clamp(-10.0, 10.0) as f32,
+            r16.clamp(-15.0, 15.0) as f32,
+            r48.clamp(-20.0, 20.0) as f32,
+            rel_btc.clamp(-10.0, 10.0) as f32,
+            atr.clamp(0.0, 10.0) as f32,
+            vol_z.clamp(-5.0, 5.0) as f32,
+            rsi_norm as f32,
+            pos24 as f32,
+            (dd48.clamp(-20.0, 0.0) / 5.0) as f32,
+            bar_body.clamp(-8.0, 8.0) as f32,
+            sin_h as f32,
+        ]);
+    }
+    seq
 }
 
 // ============================================================================

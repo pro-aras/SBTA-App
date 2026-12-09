@@ -288,7 +288,7 @@ pub fn classify_headline_deterministic(symbol: &str, item: &NewsItem) -> NewsSig
         || text.contains("insolvent")
         || text.contains("halts withdrawal")
     {
-        let inten = if mentions_coin || text.contains("binance") { 9 } else { 7 };
+        let inten = if mentions_coin || text.contains("binance") { 9 } else { 5 };
         return NewsSignal {
             symbol: symbol.to_string(),
             news_type: "exchange_hack".to_string(),
@@ -504,5 +504,36 @@ mod tests {
         assert_eq!(sig.news_type, "shariah_riba_shift");
         assert!(sig.shariah_alert);
         assert_eq!(sig.action_bias, "block_coin_shariah");
+    }
+
+    #[test]
+    fn unrelated_hack_spillover_stays_below_entry_block_while_binance_or_coin_hack_blocks() {
+        let item = NewsItem {
+            id: "2".into(),
+            ts_iso: "2026-12-08T02:45:00Z".into(),
+            source: "CoinTelegraph".into(),
+            category: "market".into(),
+            title: "Corporate breach leads hackers to demand Bitcoin or Monero".into(),
+            summary: "Unrelated ransomware attack.".into(),
+            url: String::new(),
+            sentiment: "negative".into(),
+            sanitized: true,
+        };
+        let eth_sig = classify_headline_deterministic("ETHUSDT", &item);
+        assert_eq!(eth_sig.news_type, "exchange_hack");
+        assert_eq!(eth_sig.intensity, 5, "unrelated breach must not freeze unmentioned ETHUSDT");
+        assert_eq!(eth_sig.action_bias, "widen_stop_reduce_size");
+
+        let btc_sig = classify_headline_deterministic("BTCUSDT", &item);
+        assert_eq!(btc_sig.intensity, 9, "coin-mentioned breach stays high intensity");
+        assert_eq!(btc_sig.action_bias, "stay_in_cash");
+
+        let binance_item = NewsItem {
+            title: "Binance halts withdrawal after bridge exploit".into(),
+            ..item
+        };
+        let binance_eth = classify_headline_deterministic("ETHUSDT", &binance_item);
+        assert_eq!(binance_eth.intensity, 9, "Binance exchange hack must block all entries");
+        assert_eq!(binance_eth.action_bias, "stay_in_cash");
     }
 }

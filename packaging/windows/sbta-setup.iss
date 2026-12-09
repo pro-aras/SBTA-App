@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.2"
+  #define MyAppVersion "3.2.3"
 #endif
 
 [Setup]
@@ -37,6 +37,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\..\target\release\sbta-live.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "..\..\assets\aras-jepa-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{tmp}\aras-ai-4b-q4_k_m.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\sbta-logo.ico"; DestDir: "{app}"; Flags: ignoreversion

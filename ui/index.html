@@ -864,8 +864,9 @@ html.is-native .win-controls { display: inline-flex; }
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
 }
 
 /* Cards & Intrinsic Grids (Linear / Stripe specular hairline borders) */
@@ -921,7 +922,7 @@ html.is-native .win-controls { display: inline-flex; }
   gap: var(--gap-grid);
   align-items: stretch;
 }
-#testnetLabCard {
+#strategyDiscoveryCard {
   container-type: inline-size;
 }
 @container (max-width: 780px) {
@@ -1337,6 +1338,39 @@ body.privacy-blur .blur-sensitive {
 .input:focus, .textarea:focus { border-color: var(--c-ink); outline: none; }
 .input::placeholder, .textarea::placeholder { color: var(--c-ink-3); }
 .textarea { min-height: 76px; resize: vertical; }
+.input-secret-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+.input-secret-wrap .input {
+  padding-right: 40px;
+}
+.secret-eye-btn {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--c-ink-3);
+  background: transparent;
+  transition: color 140ms var(--e-std), background-color 140ms var(--e-std);
+}
+.secret-eye-btn:hover {
+  color: var(--c-ink);
+  background: var(--bg-hover);
+}
+.secret-eye-btn svg {
+  width: 15px;
+  height: 15px;
+}
 
 /* Globally kill ugly native number input spin arrows */
 input[type="number"]::-webkit-inner-spin-button,
@@ -3323,10 +3357,9 @@ html[data-theme="light"] .verify-check-card.is-fail {
 .verify-check-detail {
   font-size: 11px;
   color: var(--c-ink-2);
-  line-height: 1.35;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.38;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* Step 4 Real Synced Account Summary & Analyzed Halal Coins */
@@ -3877,21 +3910,21 @@ html[data-theme="light"] .verify-check-card.is-fail {
   flex-shrink: 0;
 }
 
-/* Toast Notifications */
+/* Toast Notifications (top-right, non-blocking so modal & onboarding buttons stay clickable) */
 .toast-stack {
   position: absolute;
-  bottom: 18px;
-  left: 50%;
-  transform: translateX(-50%);
+  top: 64px;
+  right: 16px;
   z-index: 240;
   display: flex;
   flex-direction: column;
+  align-items: flex-end;
   gap: 8px;
   pointer-events: none;
-  max-width: min(92%, 460px);
+  max-width: min(calc(100% - 32px), 440px);
 }
 .toast {
-  pointer-events: auto;
+  pointer-events: none;
   padding: 10px 15px;
   border-radius: var(--r-md);
   background: var(--bg-popover);
@@ -4360,7 +4393,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   opacity: 0.45;
 }
 
-/* Practice Lab Key Gate & Plain-English Strategy Discovery */
+/* Execution Key Gate & Plain-English Strategy Discovery */
 .lab-key-gate {
   padding: 16px 18px;
   border-radius: var(--r-md);
@@ -4463,6 +4496,134 @@ html[data-theme="light"] .mismatch-prompt-banner {
 .evo-metric-sub {
   font-size: 11px;
   color: var(--c-ink-2);
+}
+
+.jepa-box {
+  container-type: inline-size;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.jepa-regime-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@container (max-width: 720px) {
+  .jepa-regime-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 360px) {
+  .jepa-regime-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.jepa-regime-cell {
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.jepa-regime-cell.dominant {
+  border-color: var(--c-ink-3);
+}
+.jepa-regime-bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--border);
+  overflow: hidden;
+}
+.jepa-regime-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--c-ink-2);
+}
+.jepa-regime-cell.dominant .jepa-regime-fill {
+  background: var(--c-ink);
+}
+.jepa-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@container (max-width: 720px) {
+  .jepa-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+.jepa-subcard {
+  padding: 11px 13px;
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.chat-prov-card {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.seg-group {
+  display: inline-flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  width: fit-content;
+  max-width: 100%;
+}
+.seg-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-ink-2);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 8px 13px;
+  min-height: 36px;
+  border-radius: calc(var(--r-sm) - 3px);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 180ms cubic-bezier(.2, 0, 0, 1), color 180ms cubic-bezier(.2, 0, 0, 1), border-color 180ms cubic-bezier(.2, 0, 0, 1), transform 110ms cubic-bezier(.2, .9, .3, 1.2);
+}
+.seg-btn:hover:not(.active) {
+  color: var(--c-ink);
+  background: var(--bg-elev);
+}
+.seg-btn:active {
+  transform: scale(0.985);
+}
+.seg-btn:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+.seg-btn.active {
+  background: var(--c-ink);
+  color: var(--bg-card);
+  border-color: var(--c-ink);
+  font-weight: 600;
 }
 
 .field-hint-row {
@@ -4702,6 +4863,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
           </div>
 
+          <div id="screeningRedBannerSlot"></div>
+
           <!-- Animated 4-Source Consensus Verification Bar -->
           <div class="consensus-strip" id="consensusStrip" aria-label="Shariah scholarly sources">
             <div class="consensus-node" data-pillar="sc">
@@ -4908,77 +5071,55 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <p id="perfWeeklySummary" class="body-copy"></p>
           </div>
 
-          <div class="card" id="testnetLabCard">
+          <div class="card" id="strategyDiscoveryCard">
             <div class="card-head">
               <div>
-                <h2 class="card-title">Autonomous Testnet Practice Lab</h2>
-                <span class="card-meta" id="testnetLabMeta">Strictly practice mode · Zero real money</span>
+                <h2 class="card-title">Strategy Discovery &amp; Live Execution</h2>
+                <span class="card-meta" id="strategyEngineMeta">Unified 1x Halal Spot engine on your connected Binance account</span>
               </div>
               <div class="head-actions">
-                <button type="button" class="btn btn-sm" id="editPracticeBudgetBtn">Set Budget</button>
-                <button type="button" class="btn btn-sm" id="runTestnetCycleBtn">Run Cycle</button>
-                <button type="button" class="btn btn-sm btn-primary" id="runTestnetEvolveBtn">Evolve Rules</button>
+                <button type="button" class="btn btn-sm" id="runEngineCycleBtn">Run AI Cycle</button>
+                <button type="button" class="btn btn-sm btn-primary" id="runStrategyEvolveBtn">Evolve Rules</button>
               </div>
             </div>
-            <div id="tnKeyGateSlot" hidden></div>
-            <div id="tnBudgetStripSlot" hidden></div>
-            <div class="grid-4" id="tnKpiGrid">
+            <div id="engineKeyGateSlot" hidden></div>
+            <div class="grid-4" id="engineKpiGrid">
               <div class="stat-tile">
                 <div class="tile-head">
-                  <span class="stat-label">Aras AI Evolving</span>
+                  <span class="stat-label">Connected Equity</span>
                   <span class="tile-ico violet"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2l2.1 5.2L17.5 9l-5.4 1.8L10 16l-2.1-5.2L2.5 9l5.4-1.8L10 2z"/></svg></span>
                 </div>
-                <span class="stat-value" id="tnEvolvingEq">Awaiting Key</span>
-                <span class="stat-sub" id="tnEvolvingSub">Connect Testnet key to begin</span>
+                <span class="stat-value blur-sensitive" id="engEquityVal">Awaiting Key</span>
+                <span class="stat-sub" id="engEquitySub">Connect API key to begin</span>
               </div>
               <div class="stat-tile">
                 <div class="tile-head">
-                  <span class="stat-label">Frozen Baseline Twin</span>
-                  <span class="tile-ico info"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2.5a.9.9 0 0 1 .9.9v13.2a.9.9 0 1 1-1.8 0V3.4a.9.9 0 0 1 .9-.9zM3.4 10a.9.9 0 0 1 .9-.9h11.4a.9.9 0 1 1 0 1.8H4.3a.9.9 0 0 1-.9-.9zm1.7-4.9a.9.9 0 0 1 1.27 0l8.53 8.53a.9.9 0 1 1-1.27 1.27L5.1 6.37a.9.9 0 0 1 0-1.27zm9.8 0a.9.9 0 0 1 0 1.27L6.37 14.9a.9.9 0 1 1-1.27-1.27l8.53-8.53a.9.9 0 0 1 1.27 0z"/></svg></span>
+                  <span class="stat-label">Engine Status</span>
+                  <span class="tile-ico info"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
                 </div>
-                <span class="stat-value" id="tnFrozenEq">Awaiting Key</span>
-                <span class="stat-sub" id="tnFrozenSub">Static control benchmark</span>
+                <span class="stat-value" id="engStateVal">Standby</span>
+                <span class="stat-sub" id="engStateSub">0 cycles · 0 orders</span>
               </div>
               <div class="stat-tile">
                 <div class="tile-head">
-                  <span class="stat-label">BTC Buy &amp; Hold</span>
-                  <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><circle cx="10" cy="10" r="8" fill="#F7931A"/><path d="M11.6 9.5c.8-.3 1.2-.9 1.1-1.8-.1-1-.9-1.5-2.1-1.7V4.6H9.5V6h-.8V4.6H7.6V6H6.2v1.2h.9c.3 0 .4.1.4.4v4.7c0 .3-.1.4-.4.4h-.9V14h1.4v1.4h1.1V14h.8v1.4h1.1V14c1.6-.1 2.6-.9 2.7-2.2.1-1.1-.4-1.9-1.7-2.3zM8.9 7.2h1c.7 0 1.2.3 1.2.9s-.5.9-1.2.9h-1V7.2zm1.2 5.5H8.9v-2h1.2c.8 0 1.4.3 1.4 1s-.6 1-1.4 1z" fill="#FFFFFF"/></svg></span>
-                </div>
-                <span class="stat-value" id="tnBtcVal">0.00%</span>
-                <span class="stat-sub" id="tnAlphaSub">Vs frozen twin: 0.00%</span>
-              </div>
-              <div class="stat-tile">
-                <div class="tile-head">
-                  <span class="stat-label">Strategy Discovery</span>
+                  <span class="stat-label">Strategy Generation</span>
                   <span class="tile-ico pos"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 3a7 7 0 1 0 6.7 9h-2a5 5 0 1 1-1.4-5.4L11.2 8.7H17V3l-2.2 2.2A6.97 6.97 0 0 0 10 3z"/></svg></span>
                 </div>
-                <span class="stat-value" id="tnGenVal">Gen 1</span>
-                <span class="stat-sub" id="tnCyclesSub">0 cycles · 0 open</span>
+                <span class="stat-value" id="engGenVal">Gen 1</span>
+                <span class="stat-sub" id="engGenSub">0 promoted rules</span>
+              </div>
+              <div class="stat-tile">
+                <div class="tile-head">
+                  <span class="stat-label">Shariah Protection</span>
+                  <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2.5l6.5 2.8v4.6c0 4.1-2.7 7.5-6.5 8.8-3.8-1.3-6.5-4.7-6.5-8.8V5.3L10 2.5zm3 6.2a.8.8 0 0 0-1.1-1.1L9.2 10.3 8 9.1a.8.8 0 1 0-1.1 1.1l1.8 1.8a.8.8 0 0 0 1.1 0L13 8.7z"/></svg></span>
+                </div>
+                <span class="stat-value" id="engShariahVal">Clean</span>
+                <span class="stat-sub" id="engShariahSub">0 non-compliant holdings</span>
               </div>
             </div>
-            <div id="tnEvoDiscoverySlot"></div>
-            <p id="tnLessonNote" class="card-meta body-copy-sm">Connect a Binance Testnet key to start live practice discovery.</p>
-            <div class="divider-top" style="margin-top:12px;">
-              <div class="card-head" style="margin-bottom:8px;">
-                <h3 class="card-title" style="font-size:14px;">Discovered Multi-Factor Strategy Champions</h3>
-                <span class="card-meta" id="tnStratMeta">Candles · Relative Strength · Volume · News</span>
-              </div>
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Coin</th>
-                      <th>Horizon</th>
-                      <th>Strategy</th>
-                      <th>Filters</th>
-                      <th class="text-right">OOS Return</th>
-                      <th class="text-right">Win Rate</th>
-                    </tr>
-                  </thead>
-                  <tbody id="practiceStratTableBody"></tbody>
-                </table>
-              </div>
-            </div>
+            <div id="evoDiscoverySlot"></div>
+            <div id="jepaInsightsSlot"></div>
+            <p id="engineLessonNote" class="card-meta body-copy-sm">Connect a verified Binance API key to sync balances, protect open holdings, and run live strategy discovery.</p>
           </div>
 
           <div class="card">
@@ -5168,7 +5309,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <label for="profAccountEnv">Account Environment</label>
                 <div class="cselect" id="profAccountEnv" data-aria-label="Account Environment"></div>
                 <div class="field-hint-row">
-                  <span class="card-meta" id="accountEnvHint" style="font-size:12px;">Switch between Binance Testnet (Practice) and Official Binance (Live).</span>
+                  <span class="card-meta" id="accountEnvHint" style="font-size:12px;">Switch between Binance Testnet and Official Binance.</span>
                   <button type="button" class="btn btn-sm" id="connectEnvKeyBtn" hidden>Connect Key</button>
                 </div>
               </div>
@@ -5176,21 +5317,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <label for="profAiMode">AI Mode</label>
                 <div class="cselect" id="profAiMode" data-aria-label="AI Mode"></div>
                 <div class="card-meta" id="aiModeHint" style="margin-top:4px;font-size:12px;">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
-              </div>
-              <div class="field" id="profPracticeBudgetField" style="grid-column: 1 / -1;">
-                <label for="profPracticeBudget" id="profPracticeBudgetLabel">Practice Lab Capital Budget</label>
-                <input class="input" id="profPracticeBudget" type="number" min="1" max="1000000000" step="any" value="2000" placeholder="2000">
-                <div class="head-actions" id="profBudgetPresetsBar" style="margin-top:8px;flex-wrap:wrap;gap:6px;">
-                  <button type="button" class="btn btn-sm" data-budget-preset="500" id="budgetPresetLow">$500</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="2000" id="budgetPresetMid">$2,000</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="10000" id="budgetPresetHigh">$10,000</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="full_cash" id="budgetFullCashBtn">Full Cash</button>
-                  <button type="button" class="btn btn-sm" data-budget-preset="full_wallet" id="budgetFullWalletBtn">Full Wallet</button>
-                </div>
-                <div class="field-hint-row">
-                  <span class="card-meta" id="practiceBudgetHint" style="font-size:12px;">Shown in your selected display currency. Connect a Binance Testnet key first to size from your real practice balance.</span>
-                  <button type="button" class="btn btn-sm btn-primary" id="budgetConnectTestnetBtn" hidden>Connect Testnet Key</button>
-                </div>
               </div>
             </div>
 
@@ -5333,6 +5459,44 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <span class="pill pill-neutral" id="accCmmStatusPill">Market Memory</span>
               </div>
               <div class="ai-setup-card" id="accAiBrainCard"></div>
+              <div class="chat-prov-card" id="chatProviderCard">
+                <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                  <div>
+                    <div class="stat-label">Chat Model Source</div>
+                    <div class="card-meta">Keep the built-in private Aras AI chat or connect your own local or API chat model. Portfolio risk protection always runs privately on your device.</div>
+                  </div>
+                  <span class="pill pill-neutral" id="chatProvStatusPill">Built-in On-Device</span>
+                </div>
+                <div class="seg-group" id="chatProvModeSeg" role="radiogroup" aria-label="Chat model source">
+                  <button type="button" class="seg-btn active" data-chat-prov-mode="builtin">Built-in On-Device Aras AI</button>
+                  <button type="button" class="seg-btn" data-chat-prov-mode="custom">Custom Local / API Model</button>
+                </div>
+                <div id="chatProvCustomFields" class="grid-2" hidden>
+                  <div class="field">
+                    <label for="chatProvEndpoint">Endpoint URL</label>
+                    <input class="input mono" id="chatProvEndpoint" placeholder="http://127.0.0.1:11434/v1">
+                  </div>
+                  <div class="field">
+                    <label for="chatProvModel">Model Name</label>
+                    <input class="input mono" id="chatProvModel" placeholder="llama3.1:8b">
+                  </div>
+                  <div class="field" style="grid-column:1/-1;">
+                    <label for="chatProvApiKey">API Key (Optional, encrypted locally)</label>
+                    <div class="input-secret-wrap">
+                      <input class="input mono" id="chatProvApiKey" data-cred-input type="password" autocomplete="off" placeholder="Optional for local endpoints">
+                      <button type="button" class="secret-eye-btn" data-toggle-secret="chatProvApiKey" aria-label="Show API key" aria-pressed="false" title="Show or hide key">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="head-actions" style="gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-sm btn-primary" id="chatProvSaveBtn">Save Chat Model</button>
+                  <button type="button" class="btn btn-sm" id="chatProvTestBtn" hidden>Test Connection</button>
+                  <button type="button" class="btn btn-sm" id="chatProvClearKeyBtn" hidden>Clear Saved Key</button>
+                </div>
+                <div class="card-meta" id="chatProvTestFeedback" hidden></div>
+              </div>
               <div class="stack-col-sm" style="margin-top:12px;">
                 <div class="row-between">
                   <span class="stat-label">Learned Preferences &amp; Trading Habits</span>
@@ -5365,11 +5529,21 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="field">
                 <label for="exApiKey">API Key</label>
-                <input class="input mono" id="exApiKey" type="password" autocomplete="off" placeholder="Paste API key">
+                <div class="input-secret-wrap">
+                  <input class="input mono" id="exApiKey" data-cred-input type="password" autocomplete="off" placeholder="Paste API key">
+                  <button type="button" class="secret-eye-btn" data-toggle-secret="exApiKey" aria-label="Show API key" aria-pressed="false" title="Show or hide key">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
               </div>
               <div class="field">
                 <label for="exApiSecret">API Secret</label>
-                <input class="input mono" id="exApiSecret" type="password" autocomplete="off" placeholder="Paste API secret">
+                <div class="input-secret-wrap">
+                  <input class="input mono" id="exApiSecret" data-cred-input type="password" autocomplete="off" placeholder="Paste API secret">
+                  <button type="button" class="secret-eye-btn" data-toggle-secret="exApiSecret" aria-label="Show API secret" aria-pressed="false" title="Show or hide secret">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                  </button>
+                </div>
               </div>
             </div>
             <div class="row-between">
@@ -5384,8 +5558,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </span>
                 <span>Verify Spot-only permissions live before saving</span>
               </label>
-              <button type="button" class="btn btn-primary" id="saveExchangeKeyBtn">Save Encrypted Key</button>
+              <button type="button" class="btn btn-primary" id="saveExchangeKeyBtn">Verify &amp; Save Key</button>
             </div>
+            <div class="verify-checks-grid" id="exVerifyChecks" hidden></div>
 
             <div class="divider-top">
               <div class="card-head">
@@ -5584,6 +5759,26 @@ html[data-theme="light"] .mismatch-prompt-banner {
     </div>
   </div>
 
+  <!-- Shariah Non-Compliant Holdings Unwind Confirmation Modal -->
+  <div class="modal-backdrop" id="unwindRedModal" role="dialog" aria-modal="true" aria-labelledby="unwindRedModalTitle">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h2 class="modal-title" id="unwindRedModalTitle">Unwind Non-Compliant Holdings</h2>
+        <button type="button" class="modal-close" data-close-modal="unwindRedModal" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
+        </button>
+      </div>
+      <div class="stack-col-sm">
+        <p class="body-copy-sm" id="unwindRedModalDesc">SBTA will place market Spot sell orders to convert every tradable non-compliant holding into USDT on your connected Binance account, and record any positive gain above cost basis for charity purification.</p>
+        <div class="card card-compact" id="unwindRedSymbolsBox"></div>
+        <div class="row-between" style="margin-top:8px;">
+          <button type="button" class="btn btn-sm" data-close-modal="unwindRedModal">Cancel</button>
+          <button type="button" class="btn btn-sm btn-primary" id="confirmUnwindRedBtn">Confirm Spot Unwind</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Manual Ledger Entry Modal -->
   <div class="modal-backdrop" id="manualEntryModal" role="dialog" aria-modal="true" aria-labelledby="manualTitle">
     <div class="modal-panel">
@@ -5678,7 +5873,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   <!-- Required Exchange API Key Activation Gate Modal -->
   <div class="modal-backdrop" id="apiKeyRequiredModal" role="dialog" aria-modal="true" aria-labelledby="apiReqTitle">
-    <div class="modal-panel" style="max-width:520px;">
+    <div class="modal-panel" style="max-width:580px;">
       <div class="modal-head">
         <div>
           <h2 class="modal-title" id="apiReqTitle">Connect Binance API Key First</h2>
@@ -5692,7 +5887,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="safety-summary-box">
           <div class="chip-bar" style="margin-bottom:6px;">
             <span class="pill pill-warn" id="apiReqNetworkPill">Binance Testnet</span>
-            <span class="pill pill-neutral">AES-256 Encrypted Locally</span>
+            <span class="pill pill-neutral">Encrypted Locally</span>
           </div>
           <p class="body-copy-sm" id="apiReqExplain">Enter your API Key and API Secret with Spot trading enabled and withdrawals disabled.</p>
         </div>
@@ -5702,11 +5897,21 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </div>
         <div class="field">
           <label for="apiReqKey">API Key</label>
-          <input class="input mono" id="apiReqKey" type="password" autocomplete="off" placeholder="Paste API key">
+          <div class="input-secret-wrap">
+            <input class="input mono" id="apiReqKey" data-cred-input type="password" autocomplete="off" placeholder="Paste API key">
+            <button type="button" class="secret-eye-btn" data-toggle-secret="apiReqKey" aria-label="Show API key" aria-pressed="false" title="Show or hide key">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
         <div class="field">
           <label for="apiReqSecret">API Secret</label>
-          <input class="input mono" id="apiReqSecret" type="password" autocomplete="off" placeholder="Paste API secret">
+          <div class="input-secret-wrap">
+            <input class="input mono" id="apiReqSecret" data-cred-input type="password" autocomplete="off" placeholder="Paste API secret">
+            <button type="button" class="secret-eye-btn" data-toggle-secret="apiReqSecret" aria-label="Show API secret" aria-pressed="false" title="Show or hide secret">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </div>
         <label class="m3-switch-row" for="apiReqVerifyLive">
           <span class="m3-switch">
@@ -5715,6 +5920,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </span>
           <span>Verify Spot-only permissions live before activating</span>
         </label>
+        <div class="verify-checks-grid" id="apiReqVerifyChecks" hidden></div>
       </div>
       <div class="modal-footer-2" style="margin-top:16px;">
         <button type="button" class="btn" id="apiReqOpenPortalBtn">Get Key on Binance</button>
@@ -5830,8 +6036,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   const THEME_OPTIONS = [
     { value: 'dark', label: 'Dark' },
-    { value: 'light', label: 'Light (Crisp)' },
-    { value: 'auto', label: 'Auto (Match System)' }
+    { value: 'light', label: 'Light' },
+    { value: 'auto', label: 'Auto' }
   ];
 
   const STRICTNESS_OPTIONS = [
@@ -5856,7 +6062,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       id: 'welcome',
       short: 'Welcome',
       title: 'Welcome to SBTA',
-      subtitle: 'Private 1x Halal Spot screening, exact Zakat & Hawl tracking, Practice Lab, and on-device Aras AI.',
+      subtitle: 'Private 1x Halal Spot screening, exact Zakat & Hawl tracking, self-evolving Spot strategy, and on-device Aras AI.',
       milestone: 'Personalize your workspace',
       skippable: false
     },
@@ -5864,7 +6070,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       id: 'autonomy',
       short: 'Mode',
       title: 'Choose your account environment & AI authority',
-      subtitle: 'Pick Practice Testnet or Live Binance, then choose whether Aras AI manages limits automatically or obeys fixed manual caps.',
+      subtitle: 'Pick Binance Testnet or Official Binance, then choose whether Aras AI manages limits automatically or obeys fixed manual caps.',
       milestone: 'Environment & AI authority',
       skippable: false
     },
@@ -5872,15 +6078,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
       id: 'connect',
       short: 'Connect',
       title: 'Connect & verify your Binance API key',
-      subtitle: 'Verify Spot-only permissions (withdrawals OFF) so SBTA can inspect your real account before configuring budget, coins, and guardrails.',
+      subtitle: 'Verify Spot-only permissions (withdrawals OFF) so SBTA can inspect your real account before configuring coins and guardrails.',
       milestone: 'Verify exchange access',
       skippable: true
     },
     analyze: {
       id: 'analyze',
       short: 'Analyze',
-      title: 'Live account analysis, budget & Halal coins',
-      subtitle: 'Review your synced balance, capital budget, analyzed Shariah coins with live RSI and trend signals, and active guardrails.',
+      title: 'Live account analysis & Halal coins',
+      subtitle: 'Review your synced balance, analyzed Shariah coins with live RSI and trend signals, and active guardrails.',
       milestone: 'Account analysis & launch',
       skippable: false
     }
@@ -5898,6 +6104,57 @@ html[data-theme="light"] .mismatch-prompt-banner {
       margin_disabled: { status: 'pending', detail: 'Waiting to confirm Margin and Futures are disabled' }
     };
   }
+
+  function sanitizeCredInput(raw) {
+    let s = String(raw || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    const low = s.toLowerCase();
+    for (const p of [
+      'api secret key:', 'binance api key:', 'binance api secret:',
+      'api key:', 'api secret:', 'secret key:', 'api_key:', 'api_secret:',
+      'key:', 'secret:', 'api key=', 'api secret=', 'api_key=', 'api_secret='
+    ]) {
+      if (low.startsWith(p)) {
+        s = s.slice(p.length).trim();
+        break;
+      }
+    }
+    s = s.replace(/^["'`]+|["'`]+$/g, '');
+    return s.replace(/\s+/g, '');
+  }
+
+  const EYE_OPEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.9 4.2A10.4 10.4 0 0 1 12 4c6.4 0 10 8 10 8a17.6 17.6 0 0 1-3.2 4.4M6.6 6.6A17.7 17.7 0 0 0 2 12s3.6 8 10 8a10 10 0 0 0 5.4-1.6M14.1 14.1a3 3 0 1 1-4.2-4.2M2 2l20 20"/></svg>';
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('[data-toggle-secret]') : null;
+    if (!btn) return;
+    const targetId = btn.dataset.toggleSecret;
+    const inp = targetId ? document.getElementById(targetId) : null;
+    if (!inp) return;
+    const reveal = inp.type === 'password';
+    inp.type = reveal ? 'text' : 'password';
+    btn.setAttribute('aria-pressed', String(reveal));
+    btn.setAttribute('aria-label', reveal ? 'Hide value' : 'Show value');
+    btn.innerHTML = reveal ? EYE_OFF_SVG : EYE_OPEN_SVG;
+    inp.focus();
+  });
+
+  document.addEventListener('paste', (e) => {
+    const inp = e.target;
+    if (!inp || !inp.hasAttribute || !inp.hasAttribute('data-cred-input')) return;
+    const txt = e.clipboardData && e.clipboardData.getData('text');
+    if (typeof txt !== 'string') return;
+    const cleaned = sanitizeCredInput(txt);
+    if (cleaned !== txt) {
+      e.preventDefault();
+      const start = inp.selectionStart ?? inp.value.length;
+      const end = inp.selectionEnd ?? inp.value.length;
+      inp.value = inp.value.slice(0, start) + cleaned + inp.value.slice(end);
+      const pos = start + cleaned.length;
+      try { inp.setSelectionRange(pos, pos); } catch {}
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
 
   const app = {
     state: null,
@@ -5927,7 +6184,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       theme_mode: 'dark',
       autonomy_mode: 'autonomous',
       execution_mode: 'testnet',
-      practice_budget_usd: 2000,
       max_coin_alloc_pct: 15,
       daily_loss_stop_pct: 2.5,
       max_drawdown_pct: 8,
@@ -5989,7 +6245,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
   }
 
   function cleanText(str) {
-    return String(str == null ? '' : str).replace(/\u2014/g, ', ');
+    return String(str == null ? '' : str)
+      .replace(/\u2014/g, ', ')
+      .replace(/\bneutral_range\b/g, 'Neutral Range')
+      .replace(/\bbullish_macro\b/g, 'Bullish Macro')
+      .replace(/\bvolatility_shock\b/g, 'Volatility Shock')
+      .replace(/\bshariah_caution\b/g, 'Shariah Caution')
+      .replace(/\badopted_holding\b/g, 'Adopted Holding');
   }
 
   function humanizeLabel(raw) {
@@ -6135,6 +6397,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   function showToast(msg, tone = 'neutral') {
     const stack = $('#toastStack');
+    while (stack.children.length >= 2) {
+      stack.firstElementChild.remove();
+    }
     const el = document.createElement('div');
     el.className = 'toast';
     const dotClass = tone === 'pos' ? 'pos' : tone === 'neg' ? 'neg' : tone === 'warn' ? 'warn' : '';
@@ -7399,23 +7664,52 @@ html[data-theme="light"] .mismatch-prompt-banner {
   let apiKeyReqState = { mode: 'testnet', onReady: null };
   initCustomSelect($('#apiReqProvider'), PROVIDER_OPTIONS, 'binance_testnet');
 
-  function openApiKeyRequiredModal(modeOverride, onReadyCommit) {
-    const mode = String(modeOverride || app.state?.profile?.execution_mode || 'testnet').toLowerCase();
-    const prov = mode === 'testnet' ? 'binance_testnet' : 'binance';
-    const isTn = mode === 'testnet';
-    apiKeyReqState = { mode, onReady: onReadyCommit || null };
-    $('#apiReqProvider').value = prov;
+  function syncApiReqProviderCopy(prov) {
+    const isTn = prov === 'binance_testnet';
     $('#apiReqNetworkPill').textContent = isTn ? 'Binance Testnet' : 'Official Binance Spot';
+    $('#apiReqNetworkPill').className = isTn ? 'pill pill-info' : 'pill pill-warn';
     $('#apiReqSub').textContent = isTn
       ? 'Automation in Testnet Practice requires a Binance Testnet API Key and Secret.'
       : 'Official Binance Spot activation requires a Binance Spot-only API Key and Secret.';
     $('#apiReqExplain').textContent = isTn
-      ? 'Create free Binance Testnet Spot keys at testnet.binance.vision, or enter existing Testnet keys below. Your secret stays encrypted locally.'
-      : 'Create a Spot-only Binance API key with withdrawals disabled. Keys are encrypted locally and never sent to AI or external servers.';
+      ? 'Create free Binance Testnet Spot keys at testnet.binance.vision, or paste existing Testnet keys below. Your secret stays encrypted locally.'
+      : 'Create a Spot-only Binance API key with Withdrawals and Margin unchecked. Keys stay encrypted locally and never leave your computer.';
+    $('#apiReqOpenPortalBtn').textContent = isTn ? 'Get Testnet Key' : 'Open Binance API';
+  }
+
+  function paintApiReqChecks(checks, verifying = false) {
+    const box = $('#apiReqVerifyChecks');
+    if (!box) return;
+    if (!checks && !verifying) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = renderVerifyChecksMarkup(checks || makePendingChecks(), verifying);
+  }
+
+  function openApiKeyRequiredModal(modeOverride, onReadyCommit) {
+    const mode = String(modeOverride || app.state?.profile?.execution_mode || 'testnet').toLowerCase();
+    const prov = mode === 'testnet' ? 'binance_testnet' : 'binance';
+    apiKeyReqState = { mode, onReady: onReadyCommit || null };
+    $('#apiReqProvider').value = prov;
+    syncApiReqProviderCopy(prov);
     $('#apiReqKey').value = '';
     $('#apiReqSecret').value = '';
+    if ($('#apiReqKey')) $('#apiReqKey').type = 'password';
+    if ($('#apiReqSecret')) $('#apiReqSecret').type = 'password';
+    paintApiReqChecks(null, false);
     openModal('apiKeyRequiredModal');
   }
+
+  $('#apiReqProvider')?.addEventListener('change', () => {
+    const prov = $('#apiReqProvider').value;
+    syncApiReqProviderCopy(prov);
+    paintApiReqChecks(null, false);
+  });
+  $('#apiReqKey')?.addEventListener('input', () => paintApiReqChecks(null, false));
+  $('#apiReqSecret')?.addEventListener('input', () => paintApiReqChecks(null, false));
 
   $('#apiReqOpenPortalBtn')?.addEventListener('click', () => {
     const prov = $('#apiReqProvider').value;
@@ -7426,15 +7720,23 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   $('#apiReqSaveBtn')?.addEventListener('click', async () => {
     const prov = $('#apiReqProvider').value;
-    const key = ($('#apiReqKey').value || '').trim();
-    const sec = ($('#apiReqSecret').value || '').trim();
-    if (!key || sec.length < 12) {
+    const key = sanitizeCredInput($('#apiReqKey').value);
+    const sec = sanitizeCredInput($('#apiReqSecret').value);
+    const verifyLive = Boolean($('#apiReqVerifyLive')?.checked);
+    if (key.length < 12 || sec.length < 12) {
+      const failChecks = makePendingChecks();
+      failChecks.connection_read = {
+        status: 'fail',
+        detail: 'Both Binance API Key and API Secret (at least 12 characters) are required.'
+      };
+      paintApiReqChecks(failChecks, false);
       showToast('Enter both Binance API Key and API Secret before activating', 'warn');
       return;
     }
     const btn = $('#apiReqSaveBtn');
     btn.disabled = true;
-    btn.textContent = 'Verifying...';
+    btn.textContent = verifyLive ? 'Verifying with Binance...' : 'Saving...';
+    paintApiReqChecks(makePendingChecks(), verifyLive);
     try {
       const storeRes = await apiJson('/api/vault/store', {
         method: 'POST',
@@ -7443,18 +7745,40 @@ html[data-theme="light"] .mismatch-prompt-banner {
           label: prov === 'binance_testnet' ? 'Testnet Spot Key' : 'Official Spot Key',
           api_key: key,
           api_secret: sec,
-          verify_live: $('#apiReqVerifyLive').checked
+          verify_live: verifyLive
         })
       });
+      if (storeRes.checks) paintApiReqChecks(storeRes.checks, false);
+      const targetEnv = prov === 'binance_testnet' ? 'testnet' : 'live';
+      if (isExploreMode(app.state) || getAccountEnvironment(app.state) !== targetEnv) {
+        const alignBody = {
+          account_environment: targetEnv,
+          execution_mode: targetEnv === 'testnet'
+            ? 'testnet'
+            : (getAiMode(app.state) === 'advisory' ? 'advisory' : 'auto_guarded')
+        };
+        if (targetEnv === 'live') alignBody.bot_paused = true;
+        await apiJson('/api/profile', {
+          method: 'POST',
+          body: JSON.stringify(alignBody)
+        }).catch(() => {});
+      }
       await loadState();
       closeModal('apiKeyRequiredModal');
       showToast(storeRes.verification_note || 'API credentials encrypted and verified locally', 'pos');
       if (typeof apiKeyReqState.onReady === 'function') {
         const nextFn = apiKeyReqState.onReady;
         apiKeyReqState.onReady = null;
-        await nextFn(prov === 'binance_testnet' ? 'testnet' : apiKeyReqState.mode);
+        await nextFn(targetEnv === 'testnet' ? 'testnet' : (apiKeyReqState.mode === 'testnet' ? 'auto_guarded' : apiKeyReqState.mode));
       }
     } catch (e) {
+      if (e.checks) {
+        paintApiReqChecks(e.checks, false);
+      } else {
+        const failChecks = makePendingChecks();
+        failChecks.connection_read = { status: 'fail', detail: cleanText(e.message || 'Verification failed') };
+        paintApiReqChecks(failChecks, false);
+      }
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
@@ -7654,7 +7978,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if (app.posFilter == null) {
       app.posFilter = (isTestnetNetwork && activePositions.length > 25 && compliantPositions.length > 0) ? 'compliant' : 'all';
     }
-    const tn = st.testnet_lab;
+    const redHoldingsBannerHtml = buildRedHoldingsBannerHtml(st);
 
     // Gentle Balance-Mismatch Prompt Banner (shown non-intrusively above cards when unclassified outflow/inflow exists)
     const pendingOutflowUsd = Number(st.pending_unclassified_outflow_usd || 0);
@@ -7704,13 +8028,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
         const needsSetup = exploreNow && !st.initialized && totalEq === 0;
         const pausedNow = prof.bot_paused !== false;
         const hasActiveKey = hasKeyForEnv(env);
-        const tnHasKey = Boolean(st.has_testnet_key || (tn && tn.testnet_key_connected && !tn.awaiting_testnet_key));
-        const tnStartUsd = Number(tn?.start_equity_usd || 2000);
-        const tnEvoEq = tn && tn.evolving ? fmtMoney(usdToDisplayNum(tn.evolving.equity_usd || tnStartUsd)) : fmtMoney(usdToDisplayNum(tnStartUsd));
-        const tnEvoRet = tn && tn.evolving ? fmtPct(tn.evolving.return_pct || 0) : '+0.00%';
-        const tnFrzRet = tn && tn.frozen_twin ? fmtPct(tn.frozen_twin.return_pct || 0) : '+0.00%';
-        const tnTrades = tn && tn.evolving ? Number(tn.evolving.total_trades || 0) : 0;
-        const tnCycles = tn ? Number(tn.cycles_completed || 0) : 0;
         const exploreBanner = exploreNow ? `
           <div class="explore-mode-banner" id="exploreModeBanner">
             <div class="explore-mode-left">
@@ -7718,14 +8035,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <span>Read-only public Shariah screening, News Radar, and Aras AI preview. Connect a Binance Testnet or Spot-only key (withdrawals OFF) to analyze your real balances and activate calibration.</span>
             </div>
             <button type="button" class="btn btn-primary btn-sm" data-action="go-exchange">Connect API Key</button>
-          </div>` : '';
-        const testnetNote = isTestnetNetwork && !exploreNow && tnHasKey ? `
-          <div class="testnet-context-note" id="testnetFaucetNote">
-            <div class="testnet-context-left">
-              <span class="tile-ico info"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-              <span><strong>Live Testnet Practice Sleeve:</strong> Aras AI ${esc(tnEvoEq)} (${esc(tnEvoRet)}, ${tnTrades} trades, ${tnCycles} cycles) vs Frozen ${esc(tnFrzRet)}.</span>
-            </div>
-            <button type="button" class="btn btn-sm" data-action="go-performance">Open Practice Lab</button>
           </div>` : '';
         const actionBtnHtml = aiMode === 'advisory' && !exploreNow
           ? '<button type="button" class="btn btn-sm" data-action="go-profile">Monitoring Only · Change Mode</button>'
@@ -7749,7 +8058,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
             </div>
             ${exploreBanner}
-            ${testnetNote}
           </div>`;
       },
       capital_split: () => {
@@ -7950,10 +8258,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
     };
 
     const stack = $('#overviewDynamicStack');
-    stack.innerHTML = mismatchBannerHtml + order
+    stack.innerHTML = redHoldingsBannerHtml + mismatchBannerHtml + order
       .filter(k => !hidden.has(k) && blocks[k])
       .map(k => blocks[k]())
       .join('');
+
+    $$('[data-action="open-unwind-red"]', stack).forEach(btn => {
+      btn.addEventListener('click', openUnwindRedModal);
+    });
 
     $$('[data-notif-resolve]', stack).forEach(btn => {
       btn.addEventListener('click', async (e) => {
@@ -8003,13 +8315,95 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#privacyToggleLabel').textContent = on ? 'Show Balances' : 'Hide Balances';
   });
 
+  function getHeldRedPositions(st) {
+    const s = st || app.state;
+    if (!s || isExploreMode(s)) return [];
+    const list = Array.isArray(s.active_positions) ? s.active_positions : [];
+    return list.filter(p => (String(p.halal_status || '').toUpperCase() === 'RED' || p.shariah_ok === false) && Number(p.value_usd || 0) >= 5.0);
+  }
+
+  function buildRedHoldingsBannerHtml(st) {
+    const reds = getHeldRedPositions(st);
+    if (!reds.length) return '';
+    const totalUsd = reds.reduce((acc, p) => acc + Number(p.value_usd || 0), 0);
+    const symsPreview = reds.slice(0, 6).map(p => p.asset || String(p.symbol || '').replace(/USDT$/, '')).join(', ');
+    const moreTxt = reds.length > 6 ? ` +${reds.length - 6} more` : '';
+    return `
+      <div class="mismatch-prompt-banner" role="alert">
+        <div class="mismatch-prompt-top">
+          <div class="mismatch-prompt-copy">
+            <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
+            <div style="min-width:0;">
+              <div class="mismatch-prompt-title">${reds.length} Non-Compliant Shariah ${reds.length === 1 ? 'Holding' : 'Holdings'} Detected (${esc(fmtMoney(usdToDisplayNum(totalUsd)))})</div>
+              <div class="mismatch-prompt-body">Held on connected account: ${esc(symsPreview + moreTxt)}. Unwind converts every tradable non-compliant balance to USDT and tracks any charity purification automatically.</div>
+            </div>
+          </div>
+          <span class="pill pill-neg">Action Needed</span>
+        </div>
+        <div class="mismatch-prompt-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-action="open-unwind-red">Unwind Non-Compliant Holdings</button>
+        </div>
+      </div>`;
+  }
+
+  function openUnwindRedModal() {
+    const reds = getHeldRedPositions(app.state);
+    if (!reds.length) {
+      showToast('All synced holdings are currently Shariah compliant', 'pos');
+      return;
+    }
+    const box = $('#unwindRedSymbolsBox');
+    if (box) {
+      box.innerHTML = `
+        <div class="stat-label" style="margin-bottom:6px;">Holdings Scheduled for Spot Sell (${reds.length})</div>
+        <div class="chip-bar">
+          ${reds.map(p => `<span class="pill pill-neg">${esc(p.asset || p.symbol)} · ${esc(fmtMoney(usdToDisplayNum(Number(p.value_usd || 0))))}</span>`).join('')}
+        </div>`;
+    }
+    openModal('unwindRedModal');
+  }
+
+  $('#confirmUnwindRedBtn')?.addEventListener('click', async () => {
+    const btn = $('#confirmUnwindRedBtn');
+    btn.disabled = true;
+    btn.textContent = 'Unwinding...';
+    try {
+      const res = await apiJson('/api/shariah/unwind-red', { method: 'POST' });
+      closeModal('unwindRedModal');
+      if (res.state) app.state = res.state;
+      await loadStatement();
+      renderAll();
+      const unwound = Number(res.unwound_count || 0);
+      const skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
+      const msg = skipped > 0
+        ? `Unwound ${unwound} non-compliant ${unwound === 1 ? 'holding' : 'holdings'} (${skipped} non-tradable on exchange)`
+        : `Unwound ${unwound} non-compliant ${unwound === 1 ? 'holding' : 'holdings'} cleanly`;
+      showToast(msg, unwound > 0 ? 'pos' : 'warn');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Confirm Spot Unwind';
+    }
+  });
+
   $('#pulseBtn').addEventListener('click', async () => {
     const btn = $('#pulseBtn');
     btn.disabled = true;
     try {
-      const res = await apiJson('/api/pulse', { method: 'POST' });
-      await loadState();
-      showToast(res.checks_passed ? 'AI Check passed cleanly with zero discrepancy' : 'AI Check flagged an alert', res.checks_passed ? 'pos' : 'warn');
+      const env = getAccountEnvironment(app.state);
+      if (hasKeyForEnv(env)) {
+        const res = await apiJson('/api/engine/cycle', { method: 'POST' });
+        if (res.state) app.state = res.state;
+        await loadStatement();
+        renderAll();
+        const st = res.status || {};
+        showToast(`AI Spot cycle #${st.cycles_completed || 1} finished cleanly`, 'pos');
+      } else {
+        const res = await apiJson('/api/pulse', { method: 'POST' });
+        await loadState();
+        showToast(res.checks_passed ? 'AI Check passed cleanly with zero discrepancy' : 'AI Check flagged an alert', res.checks_passed ? 'pos' : 'warn');
+      }
     } catch (e) {
       showToast(e.message, 'neg');
     } finally {
@@ -8184,6 +8578,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const lastStr = app.audit.last_audit_iso ? `Verified ${fmtLocalTime(app.audit.last_audit_iso)}` : 'Ready';
     const modeNote = aiMode === 'autonomous' ? 'Autonomous Aras AI selects automatically (pin or exclude anytime)' : humanizeLabel(aiMode);
     $('#screeningSub').textContent = `${lastStr} · ${compliantCount} compliant of ${allTokens.length} screened · ${modeNote}`;
+
+    const redSlot = $('#screeningRedBannerSlot');
+    if (redSlot) {
+      redSlot.innerHTML = buildRedHoldingsBannerHtml(app.state);
+      $$('[data-action="open-unwind-red"]', redSlot).forEach(btn => {
+        btn.addEventListener('click', openUnwindRedModal);
+      });
+    }
 
     if ($('#cycleCardTitle')) {
       $('#cycleCardTitle').textContent = aiMode === 'autonomous' ? 'Pinned Coins & Active Cycle' : 'In Your Cycle';
@@ -8403,7 +8805,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
 
     const entries = (app.statement && app.statement.entries) || [];
-    const labTrades = (app.state.testnet_lab && app.state.testnet_lab.recent_trades) || [];
     const tbody = $('#tradesTableBody');
     if (entries.length) {
       tbody.innerHTML = entries.map(e => `
@@ -8415,21 +8816,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <td data-label="Amount" class="text-right mono blur-sensitive">${esc(fmtSubfils(e.amount_subfils))}</td>
           <td data-label="Note" class="muted">${esc(cleanText(e.note))}</td>
         </tr>`).join('');
-    } else if (labTrades.length) {
-      tbody.innerHTML = labTrades.map(t => {
-        const isBuy = String(t.side || '').toUpperCase() === 'BUY';
-        const pillCls = isBuy ? 'pill-pos' : 'pill-warn';
-        const ordTag = t.exchange_order_id && !String(t.exchange_order_id).startsWith('SIM') ? ` (${t.exchange_order_id})` : '';
-        return `
-        <tr>
-          <td data-label="Date" class="mono">${esc(fmtLocalTime(t.ts_iso))}</td>
-          <td data-label="Type"><span class="pill ${pillCls}">Practice ${esc(t.side || 'TRADE')}</span></td>
-          <td data-label="Asset"><div class="coin-cell">${coinIconSvg(t.symbol, 22)}<strong>${esc(t.symbol)}</strong></div></td>
-          <td data-label="Quantity" class="text-right mono">${Number(t.qty || 0).toFixed(4)}</td>
-          <td data-label="Amount" class="text-right mono blur-sensitive">${esc(fmtMoney(usdToDisplayNum(t.notional_usd || 0)))}</td>
-          <td data-label="Note" class="muted">${esc(cleanText((t.rationale || '') + ordTag))}</td>
-        </tr>`;
-      }).join('');
     } else {
       tbody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">No trades or cash entries recorded yet.</td></tr>';
     }
@@ -8489,149 +8875,99 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#perfShariahVal').textContent = p.shariah_compliant_100pct ? '100%' : 'Review';
     $('#perfBlockedSub').textContent = `${p.blocked_risks || 0} blocked risks`;
     $('#perfWeeklySummary').textContent = cleanText(p.weekly_summary || 'Connect Binance and run sync to start tracking performance.');
-    const tn = app.state.testnet_lab;
-    const tradesLabel = (p.total_trades || 0) > 0
-      ? `${p.total_trades} Spot trades`
-      : (hasTestnetKeyConnected(app.state) && tn && tn.evolving && tn.evolving.total_trades > 0)
-        ? `${tn.evolving.total_trades} Practice Lab trades`
-        : '0 trades';
+    const tradesLabel = (p.total_trades || 0) > 0 ? `${p.total_trades} Spot trades` : '0 trades';
     $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${tradesLabel}`;
 
-    if (tn) {
+    const eng = app.state.spot_engine;
+    if (eng) {
       const paused = app.state.profile?.bot_paused !== false;
       const aiMode = getAiMode(app.state);
-      const hasTnKey = hasTestnetKeyConnected(app.state);
+      const env = getAccountEnvironment(app.state);
+      const envLbl = env === 'live' ? 'Official Binance' : 'Binance Testnet';
+      const hasKey = Boolean(eng.api_key_connected || hasKeyForEnv(env));
       const cur = getDisplayCurrency();
 
-      const gateSlot = $('#tnKeyGateSlot');
-      const budgetSlot = $('#tnBudgetStripSlot');
-      const evoSlot = $('#tnEvoDiscoverySlot');
-      const editBudBtn = $('#editPracticeBudgetBtn');
-      const runCycleBtn = $('#runTestnetCycleBtn');
-      const runEvoBtn = $('#runTestnetEvolveBtn');
+      const gateSlot = $('#engineKeyGateSlot');
+      const evoSlot = $('#evoDiscoverySlot');
+      const runCycleBtn = $('#runEngineCycleBtn');
+      const runEvoBtn = $('#runStrategyEvolveBtn');
 
-      if (editBudBtn) editBudBtn.disabled = !hasTnKey;
       if (runCycleBtn) {
-        runCycleBtn.disabled = !hasTnKey;
-        runCycleBtn.textContent = aiMode === 'advisory' ? 'Run Advisory Scan' : 'Run Cycle';
+        runCycleBtn.disabled = !hasKey;
+        runCycleBtn.textContent = aiMode === 'advisory' ? 'Run Advisory Scan' : 'Run AI Cycle';
       }
-      if (runEvoBtn) runEvoBtn.disabled = !hasTnKey;
+      if (runEvoBtn) runEvoBtn.disabled = false;
 
-      if (!hasTnKey) {
+      if (!hasKey) {
         if (gateSlot) {
           gateSlot.hidden = false;
           gateSlot.innerHTML = `
-            <div class="lab-key-gate" id="tnKeyGateBanner">
+            <div class="lab-key-gate" id="engineKeyGateBanner">
               <div class="lab-key-gate-copy">
-                <strong>Connect a Binance Testnet Key to Unlock Practice Lab</strong>
-                <p>Practice Lab derives capital budgets from your real Binance Testnet wallet and runs live 1x Halal Spot cycles with zero real money at risk. Connect a free Testnet key first to configure capital, run cycles, or evolve rules.</p>
+                <strong>Connect a Binance API Key to Activate Live Execution</strong>
+                <p>Aras AI operates directly on your connected Binance account (Testnet or Official Binance) with 1x Halal Spot discipline, zero leverage, and exact ledger reconciliation.</p>
               </div>
-              <button type="button" class="btn btn-primary" id="tnConnectKeyBtn">Connect Binance Testnet Key</button>
+              <button type="button" class="btn btn-primary" id="engineConnectKeyBtn">Connect ${esc(envLbl)} Key</button>
             </div>`;
-          $('#tnConnectKeyBtn', gateSlot)?.addEventListener('click', () => {
-            openApiKeyRequiredModal('testnet', async () => {
+          $('#engineConnectKeyBtn', gateSlot)?.addEventListener('click', () => {
+            openApiKeyRequiredModal(env === 'live' ? 'auto_guarded' : 'testnet', async () => {
               await loadState();
               renderPerformance();
             });
           });
         }
-        if (budgetSlot) {
-          budgetSlot.hidden = true;
-          budgetSlot.innerHTML = '';
-        }
-        $('#testnetLabMeta').textContent = 'Binance Testnet API key required before starting practice cycles';
-        $('#tnEvolvingEq').textContent = 'Awaiting Key';
-        $('#tnEvolvingSub').textContent = 'Connect Testnet key to unlock';
-        $('#tnFrozenEq').textContent = 'Awaiting Key';
-        $('#tnFrozenSub').textContent = 'Static baseline twin';
-        const btcEl2 = $('#tnBtcVal');
-        btcEl2.textContent = fmtPct(tn.btc_buy_hold_return_pct || 0);
-        btcEl2.className = 'stat-value';
-        $('#tnAlphaSub').textContent = 'Unlocks after Testnet key sync';
-        $('#tnGenVal').textContent = `Gen ${tn.evolution?.generation || tn.evolution_generation || 1}`;
-        $('#tnCyclesSub').textContent = 'Locked until Testnet key connected';
-        $('#tnLessonNote').textContent = 'Connect your Binance Testnet API key above to inspect real practice balances and begin strategy discovery.';
+        $('#strategyEngineMeta').textContent = `${envLbl} · Connect a verified API key to run live Spot cycles`;
+        $('#engEquityVal').textContent = 'Awaiting Key';
+        $('#engEquitySub').textContent = 'Connect API key to sync';
+        $('#engStateVal').textContent = 'Standby';
+        $('#engStateSub').textContent = '0 cycles · 0 orders';
+        $('#engGenVal').textContent = `Gen ${eng.evolution?.generation || 1}`;
+        $('#engGenSub').textContent = `${Number(eng.evolution?.total_promotions || 0)} promoted rules`;
+        $('#engShariahVal').textContent = 'Clean';
+        $('#engShariahSub').textContent = '0 non-compliant holdings';
+        $('#engineLessonNote').textContent = 'Connect your Binance API key above to sync real balances and run live strategy execution.';
       } else {
         if (gateSlot) {
           gateSlot.hidden = true;
           gateSlot.innerHTML = '';
         }
-        const modeLbl = aiMode === 'advisory'
-          ? 'Monitoring Only (Advisory)'
-          : paused
-            ? 'Paused (Testnet key connected)'
-            : `Auto-running every 10m (${humanizeLabel(aiMode)})`;
-        const cmmBadge = (app.state.cmm?.trained || tn.cmm_trained) ? ' · Market Memory Active' : '';
-        const startBudgetUsd = Number(tn.start_equity_usd || 2000);
-        const budgetLbl = `${fmtWholeMoney(usdToDisplayNum(startBudgetUsd, cur), cur)} budget`;
-        $('#testnetLabMeta').textContent = `${modeLbl} · ${budgetLbl}${cmmBadge} · ${tn.cycles_completed || 0} cycles`;
-        $('#tnEvolvingEq').textContent = fmtMoney(usdToDisplayNum(tn.evolving?.equity_usd || startBudgetUsd, cur), cur);
-        $('#tnEvolvingSub').textContent = `${fmtPct(tn.evolving?.return_pct || 0)} · ${tn.evolving?.total_trades || 0} trades`;
-        $('#tnFrozenEq').textContent = fmtMoney(usdToDisplayNum(tn.frozen_twin?.equity_usd || startBudgetUsd, cur), cur);
-        $('#tnFrozenSub').textContent = `${fmtPct(tn.frozen_twin?.return_pct || 0)} · Static control`;
-        const btcEl2 = $('#tnBtcVal');
-        btcEl2.textContent = fmtPct(tn.btc_buy_hold_return_pct || 0);
-        btcEl2.className = 'stat-value ' + ((tn.btc_buy_hold_return_pct || 0) > 0 ? 'pos' : (tn.btc_buy_hold_return_pct || 0) < 0 ? 'neg' : '');
-        $('#tnAlphaSub').textContent = `Vs frozen twin: ${fmtPct(tn.evolution_alpha_vs_frozen_pct || 0)}`;
-        const evoGen = (tn.evolution && tn.evolution.generation) || tn.evolution_generation || 1;
-        $('#tnGenVal').textContent = `Gen ${evoGen}`;
-        $('#tnCyclesSub').textContent = `${tn.evolving?.open_positions || 0} open · ${tn.real_testnet_orders || 0} Testnet fills`;
-        const lastLesson = (tn.recent_lessons && tn.recent_lessons[0]) ? tn.recent_lessons[0].lesson : '';
-        const lastTrade = (tn.recent_trades && tn.recent_trades[0]) ? `${tn.recent_trades[0].side} ${tn.recent_trades[0].symbol}: ${tn.recent_trades[0].rationale}` : '';
-        $('#tnLessonNote').textContent = cleanText(lastLesson || lastTrade || 'Active on live Binance Spot candles, relative strength, volume surges, News Radar, and Market Memory. Zero real funds at risk.');
-
-        // Render synced Testnet budget presets derived directly from real Testnet balance
-        const suggested = Array.isArray(tn.suggested_budgets) ? tn.suggested_budgets : [];
-        const syncedEqUsd = Number(tn.synced_testnet_equity_usd || 0);
-        const syncedCashUsd = Number(tn.synced_testnet_free_cash_usd || 0);
-        if (budgetSlot && (suggested.length || syncedEqUsd > 0)) {
-          budgetSlot.hidden = false;
-          const chipsHtml = suggested.map(b => {
-            const usdVal = Number(b.amount_usd || 0);
-            const dispAmt = Math.max(1, Math.round(usdToDisplayNum(usdVal, cur)));
-            const isCur = Math.abs(startBudgetUsd - usdVal) < Math.max(2, startBudgetUsd * 0.02);
-            return `<button type="button" class="onb-suggest-chip ${isCur ? 'active' : ''}" data-lab-budget="${usdVal}">${esc(cleanText(b.label))} · ${esc(fmtWholeMoney(dispAmt, cur))}</button>`;
-          }).join('');
-          budgetSlot.innerHTML = `
-            <div class="lab-budget-strip" id="tnBudgetStrip">
-              <div>
-                <div style="font-size:12.5px;font-weight:600;color:var(--c-ink);">Synced Testnet Capital · ${esc(fmtWholeMoney(usdToDisplayNum(syncedEqUsd || startBudgetUsd, cur), cur))} total (${esc(fmtWholeMoney(usdToDisplayNum(syncedCashUsd, cur), cur))} free cash)</div>
-                <div class="card-meta">Select a practice allocation sized directly from your verified Testnet account</div>
-              </div>
-              <div class="onb-suggest-bar">${chipsHtml}</div>
-            </div>`;
-          $$('[data-lab-budget]', budgetSlot).forEach(btn => {
-            btn.addEventListener('click', async () => {
-              const nextUsd = Number(btn.dataset.labBudget);
-              if (!Number.isFinite(nextUsd) || nextUsd <= 0) return;
-              btn.disabled = true;
-              try {
-                const res = await apiJson('/api/profile', {
-                  method: 'POST',
-                  body: JSON.stringify({ practice_budget_usd: Number(nextUsd.toFixed(2)) })
-                });
-                if (res.state) app.state = res.state;
-                renderAll();
-                showToast(`Practice Lab budget updated to ${fmtWholeMoney(usdToDisplayNum(nextUsd, cur), cur)}`, 'pos');
-              } catch (e) {
-                showToast(e.message, 'neg');
-                btn.disabled = false;
-              }
-            });
-          });
-        } else if (budgetSlot) {
-          budgetSlot.hidden = true;
-          budgetSlot.innerHTML = '';
-        }
+        const stateLblMap = {
+          active_guarded: 'Active (10m)',
+          advisory_only: 'Monitoring Only',
+          paused: 'Paused',
+          daily_stop_paused: 'Daily Stop Active',
+          drawdown_paused: 'Drawdown Guard',
+          awaiting_api_key: 'Awaiting Key'
+        };
+        const stateLbl = stateLblMap[eng.execution_state] || humanizeLabel(eng.execution_state || 'standby');
+        const cmmBadge = (app.state.cmm?.trained || eng.cmm_trained) ? ' · Market Memory Active' : '';
+        $('#strategyEngineMeta').textContent = `${envLbl} · ${stateLbl}${cmmBadge} · ${eng.cycles_completed || 0} cycles`;
+        $('#engEquityVal').textContent = fmtMoney(usdToDisplayNum(Number(eng.account_equity_usd || 0), cur), cur);
+        $('#engEquitySub').textContent = `${fmtMoney(usdToDisplayNum(Number(eng.free_cash_usd || 0), cur), cur)} free cash · ${Number(eng.active_positions_count || 0)} open`;
+        $('#engStateVal').textContent = stateLbl;
+        $('#engStateSub').textContent = `${eng.cycles_completed || 0} cycles · ${eng.orders_executed || 0} orders`;
+        const evoGen = Number(eng.evolution?.generation || 1);
+        $('#engGenVal').textContent = `Gen ${evoGen}`;
+        $('#engGenSub').textContent = `${Number(eng.evolution?.total_promotions || 0)} promoted · ${(eng.cooldown_symbols || []).length} on cooldown`;
+        const heldRed = Number(eng.held_red_count || 0);
+        const shEl = $('#engShariahVal');
+        shEl.textContent = heldRed > 0 ? `${heldRed} Review` : '100% Halal';
+        shEl.className = 'stat-value ' + (heldRed > 0 ? 'neg' : 'pos');
+        $('#engShariahSub').textContent = heldRed > 0
+          ? `${heldRed} non-compliant ${heldRed === 1 ? 'holding' : 'holdings'} detected`
+          : `${Number(eng.red_unwound_count || 0)} unwound cleanly`;
+        const lastLesson = (eng.recent_lessons && eng.recent_lessons[0]) ? eng.recent_lessons[0].lesson : '';
+        $('#engineLessonNote').textContent = cleanText(
+          lastLesson || (paused ? `Connected to ${envLbl} (paused). Click Run AI Cycle or activate automation when ready.` : `Operating directly on ${envLbl} across live Spot candles, relative strength, volume, News Radar, and Market Memory.`)
+        );
       }
 
-      // Render consumer-friendly Strategy Discovery & Verification summary from tn.evolution
       if (evoSlot) {
-        const evo = tn.evolution || null;
+        const evo = eng.evolution || null;
         if (!evo) {
           evoSlot.innerHTML = '';
         } else {
-          const gen = Number(evo.generation || tn.evolution_generation || 1);
+          const gen = Number(evo.generation || 1);
           const regCov = Number(evo.regimes_covered || 0);
           const regTot = Number(evo.total_regimes || 9);
           const oosRet = Number(evo.oos_net_return_pct || 0);
@@ -8655,7 +8991,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             ? `<div class="card-meta" style="margin-top:5px;">${esc(cleanText(evo.champion_formula))}</div>`
             : '';
           evoSlot.innerHTML = `
-            <div class="evo-discovery-box" id="tnEvoDiscoveryBox">
+            <div class="evo-discovery-box" id="evoDiscoveryBox">
               <div class="row-between">
                 <div>
                   <strong style="font-size:13.5px;color:var(--c-ink);">Strategy Discovery &amp; Out-of-Sample Verification</strong>
@@ -8663,7 +8999,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
                 <div class="chip-bar">
                   <span class="pill pill-neutral">${esc(champSym)}</span>
-                  <span class="pill ${badgeCls}" id="tnNullControlBadge">${esc(badgeTxt)}</span>
+                  <span class="pill ${badgeCls}" id="evoNullControlBadge">${esc(badgeTxt)}</span>
                 </div>
               </div>
               <div class="evo-rule-callout">
@@ -8712,27 +9048,152 @@ html[data-theme="light"] .mismatch-prompt-banner {
         }
       }
 
-      const ptBody = $('#practiceStratTableBody');
-      if (ptBody) {
-        const strats = tn.strategies || [];
-        if (!strats.length) {
-          ptBody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">Waiting for Practice Lab strategy verification.</td></tr>';
+      const jepaSlot = $('#jepaInsightsSlot');
+      if (jepaSlot) {
+        const j = app.state.jepa || null;
+        if (!j) {
+          jepaSlot.innerHTML = '';
         } else {
-          ptBody.innerHTML = strats.slice(0, 10).map(s => {
-            const ret = Number(s.oos_net_bps || 0) / 100;
-            const wr = Number(s.oos_win_rate_bps || 0) / 100;
-            const rsTxt = Number(s.min_rel_btc_bps || 0) >= 0 ? `Rel Strength +${s.min_rel_btc_bps}` : `Rel Strength ${s.min_rel_btc_bps}`;
-            const vzTxt = `Vol ${(Number(s.min_vol_z_bps || 0) / 100).toFixed(1)}x`;
+          const reg = j.regime || {};
+          const regLabels = Array.isArray(reg.labels) && reg.labels.length === 4
+            ? reg.labels
+            : ['Trend Expansion', 'Range Mean-Reversion', 'High-Volatility Stress', 'Quiet Drift'];
+          const regProbs = Array.isArray(reg.probabilities) && reg.probabilities.length === 4
+            ? reg.probabilities
+            : [0.25, 0.25, 0.25, 0.25];
+          const domIdx = Number(reg.dominant_idx || 0);
+          const shiftRiskPct = Math.round(Number(reg.transition_risk || 0) * 100);
+          const dec = j.latest_decision || null;
+          const branches = dec && Array.isArray(dec.branches) ? dec.branches.slice(0, 5) : [];
+          const pms = Array.isArray(j.recent_post_mortems) ? j.recent_post_mortems.slice(0, 4) : [];
+          const hyps = Array.isArray(j.hypotheses) ? j.hypotheses.slice(0, 4) : [];
+
+          const regimeCardsHtml = regLabels.map((lbl, idx) => {
+            const pct = Math.round(Number(regProbs[idx] || 0) * 100);
+            const isDom = idx === domIdx;
             return `
-              <tr>
-                <td data-label="Coin"><div class="coin-cell">${coinIconSvg(s.symbol, 22)}<strong>${esc(s.symbol.replace(/USDT$/, ''))}</strong></div></td>
-                <td data-label="Horizon" class="mono">${esc(s.horizon || '1h')}</td>
-                <td data-label="Strategy">${esc(humanizeLabel(s.family))} <span class="card-meta mono">Gen ${s.generation || 1}</span></td>
-                <td data-label="Filters" class="mono card-meta">${esc(rsTxt)} · ${esc(vzTxt)}</td>
-                <td data-label="OOS Return" class="text-right mono ${ret >= 0 ? 'pos' : 'neg'}">${esc(fmtPct(ret))}</td>
-                <td data-label="Win Rate" class="text-right mono">${wr.toFixed(1)}%</td>
-              </tr>`;
+              <div class="jepa-regime-cell ${isDom ? 'dominant' : ''}">
+                <div class="row-between">
+                  <span class="evo-metric-k">${esc(cleanText(lbl))}</span>
+                  <span class="mono" style="font-size:12px;font-weight:700;color:var(--c-ink);">${pct}%</span>
+                </div>
+                <div class="jepa-regime-bar"><div class="jepa-regime-fill" style="width:${Math.max(2, Math.min(100, pct))}%;"></div></div>
+              </div>`;
           }).join('');
+
+          const formatHorizonSec = (sec, fallbackHours) => {
+            const s = Number(sec || 0) > 0 ? Math.round(Number(sec)) : Math.max(1, Number(fallbackHours || 4)) * 3600;
+            if (s < 60) return `${s}s`;
+            const fmtU = (v, u) => {
+              const r = Math.round(v * 10) / 10;
+              return Math.abs(r - Math.round(r)) < 0.05 ? `${Math.round(r)}${u}` : `${r.toFixed(1)}${u}`;
+            };
+            if (s < 3600) return fmtU(s / 60, 'm');
+            if (s < 86400) return fmtU(s / 3600, 'h');
+            if (s < 604800) return fmtU(s / 86400, 'd');
+            return fmtU(s / 604800, 'w');
+          };
+
+          const branchRowsHtml = branches.length
+            ? `<div class="table-wrap" style="margin-top:4px;">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Action Branch</th>
+                      <th>Horizon</th>
+                      <th class="num">Expected Net</th>
+                      <th class="num">Risk Drop</th>
+                      <th class="num">Uncertainty</th>
+                      <th class="num">Score</th>
+                      <th class="num">Target Size</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${branches.map((b, i) => `
+                      <tr>
+                        <td><strong>${esc(cleanText(b.action_label || humanizeLabel(b.action)))}</strong>${i === 0 ? ' <span class="pill pill-pos" style="margin-left:4px;">Top</span>' : ''}</td>
+                        <td class="mono">${esc(b.horizon_label || formatHorizonSec(b.horizon_sec, b.horizon_hours))}</td>
+                        <td class="num mono ${Number(b.pred_net_bps || 0) > 0 ? 'pos' : Number(b.pred_net_bps || 0) < 0 ? 'neg' : ''}">${(Number(b.pred_net_bps || 0) / 100).toFixed(2)}%</td>
+                        <td class="num mono">-${(Math.abs(Number(b.pred_dd_bps || 0)) / 100).toFixed(2)}%</td>
+                        <td class="num mono">${(Math.abs(Number(b.pred_sigma_bps || 0)) / 100).toFixed(2)}%</td>
+                        <td class="num mono">${(Number(b.bellman_score_bps || 0) / 100).toFixed(2)}%</td>
+                        <td class="num mono">${Number(b.kelly_weight_pct || 0).toFixed(1)}%</td>
+                      </tr>`).join('')}
+                  </tbody>
+                </table>
+              </div>`
+            : '<div class="card-meta">Run an AI cycle to populate live multi-horizon action comparisons.</div>';
+
+          const formatJepaActionLabel = (raw) => {
+            const k = String(raw || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+            if (k === 'waitcash') return 'Stay in Cash';
+            if (k === 'buysmall') return 'Starter Spot Buy';
+            if (k === 'buyfull' || k === 'buyspot') return 'Full Spot Buy';
+            if (k === 'hold') return 'Hold Spot Position';
+            if (k === 'trim35') return 'Trim 35% Position';
+            if (k === 'trim50' || k === 'trim') return 'Trim 50% Position';
+            if (k === 'trailtight') return 'Tighten Trailing Stop';
+            if (k === 'exitspot' || k === 'sell') return 'Exit to USDT';
+            return humanizeLabel(raw || 'Standby');
+          };
+
+          const pmHtml = pms.length
+            ? pms.map(ep => `
+                <div style="padding:7px 9px;border-radius:var(--r-sm);background:var(--bg-elev);border:1px solid var(--border);">
+                  <div class="row-between">
+                    <strong style="font-size:12px;">${esc(ep.symbol.replace(/USDT$/, ''))} · ${esc(formatJepaActionLabel(ep.chosen_action))} · ${esc(formatHorizonSec(ep.horizon_sec, ep.horizon_hours))}</strong>
+                    <span class="mono" style="font-size:11.5px;">${(Number(ep.realized_net_bps || 0) / 100).toFixed(2)}%</span>
+                  </div>
+                  <div class="card-meta" style="margin-top:3px;">${esc(cleanText(ep.plain_lesson || 'Outcome recorded for causal review.'))}</div>
+                </div>`).join('')
+            : `<div class="card-meta">${Number(j.episodes_total || 0)} active predictions awaiting outcome resolution (${Number(j.episodes_resolved || 0)} resolved).</div>`;
+
+          const hypHtml = hyps.length
+            ? hyps.map(h => {
+                const stCls = h.status === 'active' ? 'pill-pos' : h.status === 'candidate' ? 'pill-warn' : 'pill-neutral';
+                return `
+                  <div style="padding:7px 9px;border-radius:var(--r-sm);background:var(--bg-elev);border:1px solid var(--border);">
+                    <div class="row-between">
+                      <strong style="font-size:12px;">${esc(humanizeLabel(h.factor))}</strong>
+                      <span class="pill ${stCls}">${esc(humanizeLabel(h.status))}</span>
+                    </div>
+                    <div class="card-meta" style="margin-top:3px;">${esc(cleanText(h.description || 'Adaptive guardrail tested on sealed holdout data.'))}</div>
+                  </div>`;
+              }).join('')
+            : '<div class="card-meta">New corrective rules appear here after live outcomes complete and pass out-of-sample checks.</div>';
+
+          jepaSlot.innerHTML = `
+            <div class="jepa-box" id="jepaInsightsBox">
+              <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                <div>
+                  <strong style="font-size:13.5px;color:var(--c-ink);">Aras AI Predictive Core &amp; Market Regime Odds</strong>
+                  <div class="card-meta">Generation ${Number(j.generation || 0)} · ${Number(j.param_count || 0).toLocaleString()} adaptive weights · ${Number(j.episodes_total || 0)} tracked decisions (${Number(j.episodes_resolved || 0)} audited)</div>
+                </div>
+                <div class="chip-bar">
+                  <span class="pill ${j.trained ? 'pill-pos' : 'pill-warn'}">${j.trained ? 'Verified Active' : 'Calibrating'}</span>
+                  <span class="pill pill-neutral">Regime Shift Risk ${shiftRiskPct}%</span>
+                </div>
+              </div>
+              <div class="jepa-regime-grid">${regimeCardsHtml}</div>
+              <div class="jepa-subcard">
+                <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+                  <span class="stat-label">Latest Counterfactual Action Comparison${dec ? ` (${esc(dec.symbol.replace(/USDT$/, ''))})` : ''}</span>
+                  ${dec ? `<span class="pill ${dec.blocked_by_no_trade_zone ? 'pill-neutral' : 'pill-pos'}">${esc(cleanText(formatJepaActionLabel(dec.chosen_action)))}</span>` : ''}
+                </div>
+                ${dec && dec.rationale ? `<div class="card-meta">${esc(cleanText(dec.rationale))}</div>` : ''}
+                ${branchRowsHtml}
+              </div>
+              <div class="jepa-two-col">
+                <div class="jepa-subcard">
+                  <span class="stat-label">Causal Post-Mortems</span>
+                  ${pmHtml}
+                </div>
+                <div class="jepa-subcard">
+                  <span class="stat-label">Verified Adaptive Rules</span>
+                  ${hypHtml}
+                </div>
+              </div>
+            </div>`;
         }
       }
     }
@@ -8860,58 +9321,58 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
   });
 
-  if ($('#runTestnetCycleBtn')) {
-    $('#runTestnetCycleBtn').addEventListener('click', async () => {
-      if (!hasTestnetKeyConnected(app.state)) {
-        openApiKeyRequiredModal('testnet');
+  if ($('#runEngineCycleBtn')) {
+    $('#runEngineCycleBtn').addEventListener('click', async () => {
+      const env = getAccountEnvironment(app.state);
+      if (!hasKeyForEnv(env)) {
+        openApiKeyRequiredModal(env === 'live' ? 'auto_guarded' : 'testnet');
         return;
       }
-      const btn = $('#runTestnetCycleBtn');
+      const btn = $('#runEngineCycleBtn');
       btn.disabled = true;
       btn.textContent = 'Running...';
       try {
-        await apiJson('/api/testnet/cycle', { method: 'POST' });
-        await loadState();
-        showToast('Autonomous Testnet cycle finished', 'pos');
+        const res = await apiJson('/api/engine/cycle', { method: 'POST' });
+        if (res.state) app.state = res.state;
+        await loadStatement();
+        renderAll();
+        const st = res.status || {};
+        showToast(`Spot engine cycle #${st.cycles_completed || 1} completed`, 'pos');
       } catch (e) {
-        if (e.code === 'TESTNET_KEY_REQUIRED' || e.code === 'API_KEY_REQUIRED') {
-          openApiKeyRequiredModal('testnet');
+        if (e.code === 'API_KEY_REQUIRED') {
+          openApiKeyRequiredModal(env === 'live' ? 'auto_guarded' : 'testnet');
         } else {
           showToast(e.message, 'neg');
         }
       } finally {
-        btn.disabled = !hasTestnetKeyConnected(app.state);
-        btn.textContent = getAiMode(app.state) === 'advisory' ? 'Run Advisory Scan' : 'Run Cycle';
+        btn.disabled = !hasKeyForEnv(getAccountEnvironment(app.state));
+        btn.textContent = getAiMode(app.state) === 'advisory' ? 'Run Advisory Scan' : 'Run AI Cycle';
       }
     });
   }
-  if ($('#runTestnetEvolveBtn')) {
-    $('#runTestnetEvolveBtn').addEventListener('click', async () => {
-      if (!hasTestnetKeyConnected(app.state)) {
-        openApiKeyRequiredModal('testnet');
-        return;
-      }
-      const btn = $('#runTestnetEvolveBtn');
+  if ($('#runStrategyEvolveBtn')) {
+    $('#runStrategyEvolveBtn').addEventListener('click', async () => {
+      const btn = $('#runStrategyEvolveBtn');
       btn.disabled = true;
-      btn.textContent = 'Discovering & Verifying...';
+      btn.textContent = 'Verifying & Evolving...';
       try {
-        const res = await apiJson('/api/testnet/evolve', { method: 'POST' });
+        const jRes = await apiJson('/api/jepa/evolve', { method: 'POST' }).catch(() => null);
+        const res = await apiJson('/api/strategy/evolve', { method: 'POST' });
         if (res.state) app.state = res.state;
+        else if (jRes && jRes.state) app.state = jRes.state;
         else await loadState();
         renderAll();
-        const promoted = Number(res.report?.promoted_count ?? res.promoted ?? 0);
-        const note = res.report?.summary_note
-          ? cleanText(res.report.summary_note)
-          : `Strategy verification complete (${promoted} ${promoted === 1 ? 'rule' : 'rules'} promoted)`;
+        const promoted = Number(res.report?.promoted_count ?? res.promoted ?? 0) + (jRes?.promoted ? 1 : 0);
+        const note = jRes?.report?.summary_note
+          ? cleanText(jRes.report.summary_note)
+          : (res.report?.summary_note
+            ? cleanText(res.report.summary_note)
+            : `Verification complete (${promoted} ${promoted === 1 ? 'upgrade' : 'upgrades'} promoted)`);
         showToast(note, promoted > 0 ? 'pos' : 'neutral');
       } catch (e) {
-        if (e.code === 'TESTNET_KEY_REQUIRED' || e.code === 'API_KEY_REQUIRED') {
-          openApiKeyRequiredModal('testnet');
-        } else {
-          showToast(e.message, 'neg');
-        }
+        showToast(e.message, 'neg');
       } finally {
-        btn.disabled = !hasTestnetKeyConnected(app.state);
+        btn.disabled = false;
         btn.textContent = 'Evolve Rules';
       }
     });
@@ -9175,9 +9636,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   function hasTestnetKeyConnected(st) {
     const s = st || app.state || {};
-    const tn = s.testnet_lab || {};
-    if (tn.awaiting_testnet_key === true) return false;
-    return Boolean(s.has_testnet_key || tn.testnet_key_connected || hasKeyForMode('testnet'));
+    return Boolean(s.has_testnet_key || hasKeyForMode('testnet'));
   }
 
   function updateAccountLiveMotion() {
@@ -9273,108 +9732,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     });
   });
 
-  $('#budgetConnectTestnetBtn')?.addEventListener('click', () => {
-    openApiKeyRequiredModal('testnet', async () => {
-      await loadState();
-      populateAccountForms();
-    });
-  });
-
-  let _lastBudgetCur = null;
-  function syncPracticeBudgetCurrencyUi(targetCur, convertExistingInput = false) {
-    const cur = targetCur || getDisplayCurrency();
-    const input = $('#profPracticeBudget');
-    const hasTnKey = hasTestnetKeyConnected(app.state);
-    const tn = app.state?.testnet_lab || {};
-
-    if (convertExistingInput && input && _lastBudgetCur && _lastBudgetCur !== cur) {
-      const curNum = Number(input.value);
-      if (Number.isFinite(curNum) && curNum > 0) {
-        const usdVal = displayToUsdNum(curNum, _lastBudgetCur);
-        input.value = Math.max(1, Math.round(usdToDisplayNum(usdVal, cur)));
-      }
-    }
-    _lastBudgetCur = cur;
-    if ($('#profPracticeBudgetLabel')) {
-      $('#profPracticeBudgetLabel').textContent = `Practice Lab Capital Budget (${cur})`;
-    }
-    if (input) input.disabled = !hasTnKey;
-    const bar = $('#profBudgetPresetsBar');
-    if (bar) {
-      const suggested = Array.isArray(tn.suggested_budgets) && tn.suggested_budgets.length ? tn.suggested_budgets : null;
-      if (hasTnKey && suggested) {
-        bar.innerHTML = suggested.map(b => {
-          const usdVal = Number(b.amount_usd || 0);
-          const dispVal = Math.max(1, Math.round(usdToDisplayNum(usdVal, cur)));
-          return `<button type="button" class="btn btn-sm" data-budget-preset="${usdVal}">${esc(cleanText(b.label))} (${esc(fmtWholeMoney(dispVal, cur))})</button>`;
-        }).join('');
-        $$('[data-budget-preset]', bar).forEach(btn => {
-          btn.addEventListener('click', () => applyPracticeBudgetPreset(btn.dataset.budgetPreset));
-        });
-      } else {
-        $$('[data-budget-preset]', bar).forEach(btn => { btn.disabled = !hasTnKey; });
-        const presetMap = [
-          ['#budgetPresetLow', 500],
-          ['#budgetPresetMid', 2000],
-          ['#budgetPresetHigh', 10000]
-        ];
-        presetMap.forEach(([sel, usdBase]) => {
-          const el = $(sel);
-          if (el) el.textContent = fmtWholeMoney(usdToDisplayNum(usdBase, cur), cur);
-        });
-        const cashUsd = Number(tn.synced_testnet_free_cash_usd || 0) || (subfilsToDisplayNum(app.state?.cash_balance_subfils || 0) / (fxRateFor(getDisplayCurrency()) || 1));
-        const eqUsd = Number(tn.synced_testnet_equity_usd || 0) || (subfilsToDisplayNum(app.state?.actual_total_equity_subfils || 0) / (fxRateFor(getDisplayCurrency()) || 1));
-        if ($('#budgetFullCashBtn')) {
-          $('#budgetFullCashBtn').textContent = cashUsd > 0 ? `Full Cash (${fmtWholeMoney(usdToDisplayNum(cashUsd, cur), cur)})` : 'Full Cash';
-        }
-        if ($('#budgetFullWalletBtn')) {
-          $('#budgetFullWalletBtn').textContent = eqUsd > 0 ? `Full Wallet (${fmtWholeMoney(usdToDisplayNum(eqUsd, cur), cur)})` : 'Full Wallet';
-        }
-      }
-    }
-    if ($('#budgetConnectTestnetBtn')) {
-      $('#budgetConnectTestnetBtn').hidden = hasTnKey;
-    }
-    if ($('#practiceBudgetHint')) {
-      if (!hasTnKey) {
-        $('#practiceBudgetHint').textContent = 'Connect a Binance Testnet API key first to size Practice Lab capital from your real synced Testnet balance.';
-      } else {
-        const eqUsd = Number(tn.synced_testnet_equity_usd || 0);
-        const eqStr = eqUsd > 0 ? fmtWholeMoney(usdToDisplayNum(eqUsd, cur), cur) : 'your synced Testnet wallet';
-        $('#practiceBudgetHint').textContent = `Shown in ${cur}. Presets are computed directly from ${eqStr} without losing learned strategies.`;
-      }
-    }
-  }
-
-  function applyPracticeBudgetPreset(presetVal) {
-    if (!hasTestnetKeyConnected(app.state)) {
-      showToast('Connect a Binance Testnet key first to configure Practice Lab capital', 'warn');
-      return;
-    }
-    const input = $('#profPracticeBudget');
-    if (!input) return;
-    const cur = $('#profCurrency')?.value || getDisplayCurrency();
-    const tn = app.state?.testnet_lab || {};
-    let targetUsd = 2000;
-    if (presetVal === 'full_cash') {
-      targetUsd = Number(tn.synced_testnet_free_cash_usd || 0) || ((Number(app.state?.cash_balance_subfils || 0) / 10000) / (fxRateFor('AED') || 3.6725));
-      if (targetUsd < 10) targetUsd = 500;
-    } else if (presetVal === 'full_wallet') {
-      targetUsd = Number(tn.synced_testnet_equity_usd || 0) || ((Number(app.state?.actual_total_equity_subfils || 0) / 10000) / (fxRateFor('AED') || 3.6725));
-      if (targetUsd < 10) targetUsd = 2000;
-    } else {
-      targetUsd = Number(presetVal) || 500;
-    }
-    const dispVal = Math.max(1, Math.round(usdToDisplayNum(targetUsd, cur)));
-    input.value = dispVal;
-    app.profileFormDirty = true;
-    showToast(`Practice budget set to ${fmtWholeMoney(dispVal, cur)}. Click Save Changes to apply.`, 'pos');
-  }
-
-  $('#profCurrency').addEventListener('change', () => {
-    syncPracticeBudgetCurrencyUi($('#profCurrency').value, true);
-  });
-
   function populateAccountForms() {
     if (!app.state) return;
     const p = app.state.profile || {};
@@ -9402,11 +9759,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#profCurrency').value = cur;
     $('#profAccountEnv').value = getAccountEnvironment(app.state);
     $('#profAiMode').value = getAiMode(app.state);
-    if ($('#profPracticeBudget')) {
-      const curBudgetUsd = Number(p.practice_budget_usd || app.state.testnet_lab?.start_equity_usd || 2000);
-      $('#profPracticeBudget').value = Math.max(1, Math.round(usdToDisplayNum(curBudgetUsd, cur)));
-      syncPracticeBudgetCurrencyUi(cur, false);
-    }
     $('#profMaxCoin').value = p.max_coin_alloc_pct ?? 15;
     $('#profDailyStop').value = p.daily_loss_stop_pct ?? 2.5;
     $('#profMaxDd').value = p.max_drawdown_pct ?? 8;
@@ -9479,7 +9831,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         ? `Downloading private AI model (${formatBytesCompact(ms.downloaded_bytes)}${ms.total_bytes > 0 ? ' of ' + formatBytesCompact(ms.total_bytes) : ''}). You can keep using SBTA while it finishes.`
         : (ms.last_error
             ? `${esc(cleanText(ms.last_error))} Click Resume Download anytime.`
-            : 'Core screening, Practice Lab, Market Memory, and Zakat already work offline. Download the private conversational AI pack once to unlock natural local chat.');
+            : 'Core screening, Strategy Discovery, Market Memory, and Zakat already work offline. Download the private conversational AI pack once to unlock natural local chat.');
     const btnHtml = present
       ? ''
       : downloading
@@ -9541,16 +9893,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if (!app.state) return;
     const ms = app.state.model_setup || {};
     const cmm = app.state.cmm || {};
+    const jepa = app.state.jepa || {};
     const cmmPill = $('#accCmmStatusPill');
     if (cmmPill) {
-      cmmPill.className = `pill ${cmm.trained ? 'pill-pos' : 'pill-neutral'}`;
-      cmmPill.textContent = cmm.trained ? `Market Memory Active (${Number(cmm.param_count || 0).toLocaleString()} weights)` : 'Market Memory Standby';
+      const active = Boolean(jepa.trained || cmm.trained);
+      const weightsCnt = Number(jepa.param_count || cmm.param_count || 0);
+      cmmPill.className = `pill ${active ? 'pill-pos' : 'pill-neutral'}`;
+      cmmPill.textContent = active ? `Predictive Core Active (${weightsCnt.toLocaleString()} weights)` : 'Predictive Core Standby';
     }
     const brainCard = $('#accAiBrainCard');
     if (brainCard) {
       brainCard.innerHTML = renderAiBrainSetupMarkup(ms, 'acc');
       bindAiBrainButtons(brainCard, 'acc');
     }
+    renderChatProviderSettings();
     if (ms.downloading) ensureModelDownloadPolling();
 
     const mems = app.state.user_memories || [];
@@ -9603,6 +9959,138 @@ html[data-theme="light"] .mismatch-prompt-banner {
       if (app.state) app.state.user_memories = res.memories || [];
       renderAiSetupAndMemory();
       showToast('Preference saved for Aras AI', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  });
+
+  let selectedChatProvMode = 'builtin';
+  let chatProvFormDirty = false;
+
+  function applyChatProvModeUi(mode) {
+    selectedChatProvMode = mode === 'custom' ? 'custom' : 'builtin';
+    $$('#chatProvModeSeg [data-chat-prov-mode]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.chatProvMode === selectedChatProvMode);
+    });
+    const fields = $('#chatProvCustomFields');
+    if (fields) fields.hidden = selectedChatProvMode !== 'custom';
+    const testBtn = $('#chatProvTestBtn');
+    if (testBtn) testBtn.hidden = selectedChatProvMode !== 'custom';
+    const fb = $('#chatProvTestFeedback');
+    if (fb && selectedChatProvMode !== 'custom') fb.hidden = true;
+  }
+
+  function renderChatProviderSettings() {
+    const cp = (app.state && app.state.chat_provider) || { mode: 'builtin', endpoint_url: '', model_name: '', has_api_key: false };
+    const pill = $('#chatProvStatusPill');
+    if (pill) {
+      const isCustom = cp.mode === 'custom' && cp.model_name;
+      pill.className = `pill ${isCustom ? 'pill-pos' : 'pill-neutral'}`;
+      pill.textContent = isCustom ? `Custom: ${cp.model_name}` : 'Built-in On-Device';
+    }
+    if (!chatProvFormDirty && document.activeElement !== $('#chatProvEndpoint') && document.activeElement !== $('#chatProvModel') && document.activeElement !== $('#chatProvApiKey')) {
+      applyChatProvModeUi(cp.mode || 'builtin');
+      if ($('#chatProvEndpoint')) $('#chatProvEndpoint').value = cp.endpoint_url || '';
+      if ($('#chatProvModel')) $('#chatProvModel').value = cp.model_name || '';
+      const keyInp = $('#chatProvApiKey');
+      if (keyInp) {
+        keyInp.value = '';
+        keyInp.placeholder = cp.has_api_key ? 'Encrypted key saved (leave blank to keep)' : 'Optional for local endpoints';
+      }
+    }
+    const clrBtn = $('#chatProvClearKeyBtn');
+    if (clrBtn) clrBtn.hidden = !cp.has_api_key;
+  }
+
+  $$('#chatProvModeSeg [data-chat-prov-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      chatProvFormDirty = true;
+      applyChatProvModeUi(btn.dataset.chatProvMode);
+    });
+  });
+  ['#chatProvEndpoint', '#chatProvModel', '#chatProvApiKey'].forEach(sel => {
+    $(sel)?.addEventListener('input', () => { chatProvFormDirty = true; });
+  });
+
+  $('#chatProvTestBtn')?.addEventListener('click', async () => {
+    const btn = $('#chatProvTestBtn');
+    const fb = $('#chatProvTestFeedback');
+    const endpoint_url = ($('#chatProvEndpoint')?.value || '').trim();
+    const model_name = ($('#chatProvModel')?.value || '').trim();
+    const api_key = sanitizeCredInput($('#chatProvApiKey')?.value || '');
+    btn.disabled = true;
+    const prevLbl = btn.textContent;
+    btn.textContent = 'Testing...';
+    if (fb) {
+      fb.hidden = false;
+      fb.className = 'card-meta';
+      fb.textContent = 'Checking endpoint and model response...';
+    }
+    try {
+      const res = await apiJson('/api/chat/provider/test', {
+        method: 'POST',
+        body: JSON.stringify({ endpoint_url, model_name, api_key })
+      });
+      if (fb) {
+        fb.hidden = false;
+        fb.className = 'card-meta pos';
+        fb.textContent = cleanText(res.message || 'Connection verified.');
+      }
+      showToast(res.message || 'Custom chat endpoint verified', 'pos');
+    } catch (e) {
+      if (fb) {
+        fb.hidden = false;
+        fb.className = 'card-meta neg';
+        fb.textContent = cleanText(e.message || 'Connection test failed.');
+      }
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prevLbl;
+    }
+  });
+
+  $('#chatProvSaveBtn')?.addEventListener('click', async () => {
+    const btn = $('#chatProvSaveBtn');
+    const endpoint_url = ($('#chatProvEndpoint')?.value || '').trim();
+    const model_name = ($('#chatProvModel')?.value || '').trim();
+    const api_key = sanitizeCredInput($('#chatProvApiKey')?.value || '');
+    btn.disabled = true;
+    try {
+      const res = await apiJson('/api/chat/provider', {
+        method: 'POST',
+        body: JSON.stringify({ mode: selectedChatProvMode, endpoint_url, model_name, api_key })
+      });
+      chatProvFormDirty = false;
+      if (res.state) app.state = res.state;
+      else if (app.state && res.chat_provider) app.state.chat_provider = res.chat_provider;
+      if ($('#chatProvApiKey')) $('#chatProvApiKey').value = '';
+      renderChatProviderSettings();
+      showToast(selectedChatProvMode === 'custom' ? `Chat routed to ${model_name}` : 'Chat set to Built-in On-Device Aras AI', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('#chatProvClearKeyBtn')?.addEventListener('click', async () => {
+    try {
+      const cp = (app.state && app.state.chat_provider) || {};
+      const res = await apiJson('/api/chat/provider', {
+        method: 'POST',
+        body: JSON.stringify({
+          mode: selectedChatProvMode,
+          endpoint_url: ($('#chatProvEndpoint')?.value || cp.endpoint_url || '').trim(),
+          model_name: ($('#chatProvModel')?.value || cp.model_name || '').trim(),
+          clear_api_key: true
+        })
+      });
+      chatProvFormDirty = false;
+      if (res.state) app.state = res.state;
+      else if (app.state && res.chat_provider) app.state.chat_provider = res.chat_provider;
+      renderChatProviderSettings();
+      showToast('Saved custom chat API key removed', 'neutral');
     } catch (e) {
       showToast(e.message, 'neg');
     }
@@ -9939,9 +10427,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
       showToast(`Connect a verified ${targetName} API key before switching environments`, 'warn');
       const prevEnv = getAccountEnvironment(app.state);
       openApiKeyRequiredModal(nextEnv === 'live' ? 'auto_guarded' : 'testnet', async () => {
+        const aiMode = $('#profAiMode')?.value || getAiMode(app.state);
+        const switchBody = {
+          account_environment: nextEnv,
+          ai_mode: aiMode,
+          execution_mode: legacyExecModeFor(nextEnv, aiMode)
+        };
+        if (nextEnv === 'live') switchBody.bot_paused = true;
+        await apiJson('/api/profile', {
+          method: 'POST',
+          body: JSON.stringify(switchBody)
+        }).catch(() => {});
         await loadState();
         $('#profAccountEnv').value = nextEnv;
-        app.profileFormDirty = true;
+        app.profileFormDirty = false;
         syncAccountEnvUi();
       });
       if (!hasKeyForEnv(nextEnv)) {
@@ -9955,7 +10454,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   $('#switchBackToAutoBtn')?.addEventListener('click', switchBackToAutonomousLive);
   [
-    '#profName', '#profPracticeBudget', '#profMaxCoin',
+    '#profName', '#profMaxCoin',
     '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl'
   ].forEach(sel => {
     $(sel)?.addEventListener('input', () => { app.profileFormDirty = true; });
@@ -9964,26 +10463,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     '#profCurrency', '#profStrictness', '#profNisab'
   ].forEach(sel => {
     $(sel)?.addEventListener('change', () => { app.profileFormDirty = true; });
-  });
-
-  $('#editPracticeBudgetBtn')?.addEventListener('click', () => {
-    if (!hasTestnetKeyConnected(app.state)) {
-      openApiKeyRequiredModal('testnet');
-      return;
-    }
-    switchPage('account');
-    switchAccountTab('profile');
-    setTimeout(() => {
-      const el = $('#profPracticeBudget');
-      if (el) {
-        el.focus();
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }, 120);
-  });
-
-  $$('[data-budget-preset]').forEach(btn => {
-    btn.addEventListener('click', () => applyPracticeBudgetPreset(btn.dataset.budgetPreset));
   });
 
   $('#saveProfileBtn').addEventListener('click', async () => {
@@ -10010,12 +10489,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       nisab_standard: $('#profNisab').value,
       hawl_day: Number($('#profHawl').value)
     };
-    if (hasTestnetKeyConnected(app.state)) {
-      const budgetDisp = Number($('#profPracticeBudget')?.value || 0);
-      if (budgetDisp > 0) {
-        payload.practice_budget_usd = Number(Math.max(10, displayToUsdNum(budgetDisp, selectedCur)).toFixed(2));
-      }
-    }
     if (aiMode === 'manual') {
       payload.max_coin_alloc_pct = Number($('#profMaxCoin').value);
       payload.daily_loss_stop_pct = Number($('#profDailyStop').value);
@@ -10079,15 +10552,22 @@ html[data-theme="light"] .mismatch-prompt-banner {
     list.innerHTML = handles.map(h => {
       const isQuarantined = h.status && h.status !== 'ACTIVE_AIRGAPPED';
       const vMode = String(h.verified_mode || '');
+      const isReadOnlyVerified = vMode === 'binance_spot_readonly_verified';
       const isVerified = Boolean(
         !isQuarantined &&
         h.spot_only &&
         h.withdrawals_disabled &&
-        vMode.includes('verified') &&
+        (vMode === 'binance_sapi_live' || isReadOnlyVerified || vMode.includes('verified')) &&
         !vMode.includes('failed')
       );
       const pillCls = isQuarantined ? 'pill-neg' : isVerified ? 'pill-pos' : 'pill-warn';
-      const pillLbl = isQuarantined ? 'Quarantined' : isVerified ? 'Verified Spot-Only' : 'Encrypted Locally';
+      const pillLbl = isQuarantined
+        ? 'Quarantined'
+        : isReadOnlyVerified
+          ? 'Verified Read-Only'
+          : isVerified
+            ? 'Verified Spot-Only'
+            : 'Encrypted Locally';
       const stampText = h.verified_at_iso
         ? `${isVerified ? 'Verified' : 'Saved'} ${fmtLocalTime(h.verified_at_iso)}`
         : 'Encrypted locally';
@@ -10121,40 +10601,75 @@ html[data-theme="light"] .mismatch-prompt-banner {
     });
   }
 
+  function paintExVerifyChecks(checks, verifying = false) {
+    const box = $('#exVerifyChecks');
+    if (!box) return;
+    if (!checks && !verifying) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = renderVerifyChecksMarkup(checks || makePendingChecks(), verifying);
+  }
+  ['#exApiKey', '#exApiSecret'].forEach(sel => {
+    $(sel)?.addEventListener('input', () => paintExVerifyChecks(null, false));
+  });
+  $('#exProvider')?.addEventListener('change', () => paintExVerifyChecks(null, false));
+
   $('#saveExchangeKeyBtn').addEventListener('click', async () => {
     const prov = $('#exProvider').value;
-    const apiKey = $('#exApiKey').value.trim();
-    const apiSecret = $('#exApiSecret').value.trim();
-    if (!apiKey) {
+    const apiKey = sanitizeCredInput($('#exApiKey').value);
+    const apiSecret = sanitizeCredInput($('#exApiSecret').value);
+    const verifyLive = Boolean($('#exVerifyLive')?.checked);
+    if (apiKey.length < 12) {
+      const failChecks = makePendingChecks();
+      failChecks.connection_read = { status: 'fail', detail: 'Enter a valid API key (at least 12 characters).' };
+      paintExVerifyChecks(failChecks, false);
       showToast('Enter an API key first', 'warn');
       return;
     }
     if ((prov === 'binance' || prov === 'binance_testnet') && apiSecret.length < 12) {
+      const failChecks = makePendingChecks();
+      failChecks.connection_read = { status: 'fail', detail: 'Both Binance API Key and API Secret (at least 12 characters) are required.' };
+      paintExVerifyChecks(failChecks, false);
       showToast('Both Binance API Key and API Secret are required', 'warn');
       return;
     }
     const btn = $('#saveExchangeKeyBtn');
+    const prevLbl = btn.textContent;
     btn.disabled = true;
+    btn.textContent = verifyLive ? 'Verifying with Binance...' : 'Saving...';
+    paintExVerifyChecks(makePendingChecks(), verifyLive);
     try {
       const res = await apiJson('/api/vault/store', {
         method: 'POST',
         body: JSON.stringify({
-          provider: $('#exProvider').value,
+          provider: prov,
           label: $('#exLabel').value.trim() || undefined,
           api_key: apiKey,
           api_secret: apiSecret || undefined,
-          verify_live: $('#exVerifyLive').checked
+          verify_live: verifyLive
         })
       });
+      if (res.checks) paintExVerifyChecks(res.checks, false);
       $('#exApiKey').value = '';
       $('#exApiSecret').value = '';
       await loadState();
       renderVaultHandles();
       showToast(res.verification_note || 'API key encrypted and stored locally', 'pos');
     } catch (e) {
+      if (e.checks) {
+        paintExVerifyChecks(e.checks, false);
+      } else {
+        const failChecks = makePendingChecks();
+        failChecks.connection_read = { status: 'fail', detail: cleanText(e.message || 'Verification failed') };
+        paintExVerifyChecks(failChecks, false);
+      }
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
+      btn.textContent = prevLbl;
     }
   });
 
@@ -10782,7 +11297,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       theme_mode: app.themePref || p.theme_mode || 'dark',
       autonomy_mode: p.autonomy_mode || 'autonomous',
       execution_mode: execMode,
-      practice_budget_usd: Number(p.practice_budget_usd || app.state?.testnet_lab?.start_equity_usd || 2000),
       risk_preset: 'balanced',
       max_coin_alloc_pct: p.max_coin_alloc_pct ?? 15,
       daily_loss_stop_pct: p.daily_loss_stop_pct ?? 2.5,
@@ -10945,8 +11459,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const d = app.onbDraft;
     if (d.key_verifying) return false;
     const prov = d.ex_provider || (d.execution_mode === 'testnet' ? 'binance_testnet' : 'binance');
-    const apiKey = (d.ex_key || '').trim();
-    const apiSecret = (d.ex_secret || '').trim();
+    const onbEnv = prov === 'binance_testnet' ? 'testnet' : 'live';
+    d.execution_mode = onbEnv === 'testnet'
+      ? 'testnet'
+      : (d.execution_mode === 'advisory' ? 'advisory' : 'auto_guarded');
+    const apiKey = sanitizeCredInput(d.ex_key);
+    const apiSecret = sanitizeCredInput(d.ex_secret);
+    d.ex_key = apiKey;
+    d.ex_secret = apiSecret;
 
     const paintChecksBox = () => {
       const box = $('#onbVerifyChecks');
@@ -10974,15 +11494,19 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderOnboardingProgress(app.onbStep);
     };
 
-    if (!apiKey || apiSecret.length < 12) {
+    if (apiKey.length < 12 || apiSecret.length < 12) {
       // Allow advancing with an already-verified matching stored key if input left empty
-      if (!apiKey && !apiSecret && hasKeyForMode(d.execution_mode)) {
+      if (!apiKey && !apiSecret && hasKeyForEnv(onbEnv)) {
         d.key_verifying = true;
         paintChecksBox();
         try {
           await apiJson('/api/profile', {
             method: 'POST',
-            body: JSON.stringify({ execution_mode: d.execution_mode, autonomy_mode: d.autonomy_mode })
+            body: JSON.stringify({
+              account_environment: onbEnv,
+              execution_mode: d.execution_mode,
+              autonomy_mode: d.autonomy_mode
+            })
           });
           const cal = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
           if (cal.state) app.state = cal.state;
@@ -11021,10 +11545,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
     d.key_verified = false;
     paintChecksBox();
     try {
-      // Sync chosen execution_mode & autonomy_mode before live calibration runs inside /api/vault/store
+      // Sync chosen account_environment, execution_mode & autonomy_mode before live calibration runs inside /api/vault/store
       await apiJson('/api/profile', {
         method: 'POST',
         body: JSON.stringify({
+          account_environment: onbEnv,
           execution_mode: d.execution_mode,
           autonomy_mode: d.autonomy_mode,
           keep_awake_enabled: d.keep_awake_enabled,
@@ -11079,15 +11604,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   function applyVerifiedAccountDefaults(d) {
     const snap = d.account_snapshot;
-    if (snap && Array.isArray(snap.suggested_budgets) && snap.suggested_budgets.length) {
-      const balPreset = snap.suggested_budgets.find(b => Number(b.pct_of_account) >= 45 && Number(b.pct_of_account) <= 60)
-        || snap.suggested_budgets[Math.min(1, snap.suggested_budgets.length - 1)];
-      if (balPreset && Number(balPreset.amount_usd) > 0) {
-        d.practice_budget_usd = Number(Number(balPreset.amount_usd).toFixed(2));
-      }
-    } else if (snap && Number(snap.total_usd) > 0) {
-      d.practice_budget_usd = Math.max(10, Number((Number(snap.total_usd) * 0.5).toFixed(2)));
-    }
     const auto = d.autonomous_state;
     const held = Array.isArray(snap?.held_halal_symbols) ? snap.held_halal_symbols : [];
     const recs = Array.isArray(auto?.recommended_coins) ? auto.recommended_coins.map(c => c.symbol) : [];
@@ -11120,8 +11636,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="onb-pillar-desc">Screens coins across four Shariah sources and blocks leverage, shorting, and interest automatically.</div>
             </div>
             <div class="onb-pillar">
-              <div class="onb-pillar-title">2. Self-Evolving Practice Lab</div>
-              <div class="onb-pillar-desc">Tests and compares Spot strategies across candles, RSI, volume, and live news before real funds move.</div>
+              <div class="onb-pillar-title">2. Self-Evolving Spot Strategy</div>
+              <div class="onb-pillar-desc">Verifies Spot rules out-of-sample across candles, RSI, volume, and live news directly on your connected account.</div>
             </div>
             <div class="onb-pillar">
               <div class="onb-pillar-title">3. Private On-Device Aras AI</div>
@@ -11344,11 +11860,17 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="field">
                 <label for="onbKey">API Key</label>
-                <input class="input mono" id="onbKey" type="password" autocomplete="off" value="${esc(d.ex_key)}" placeholder="${hasSaved ? 'Saved key active (or paste new)' : 'Paste API key'}">
+                <div class="input-secret-wrap">
+                  <input class="input mono" id="onbKey" data-cred-input type="password" autocomplete="off" value="${esc(d.ex_key)}" placeholder="${hasSaved ? 'Saved key active (or paste new)' : 'Paste API key'}">
+                  <button type="button" class="secret-eye-btn" data-toggle-secret="onbKey" aria-label="Show API key" aria-pressed="false" title="Show or hide key">${EYE_OPEN_SVG}</button>
+                </div>
               </div>
               <div class="field">
                 <label for="onbSec">API Secret</label>
-                <input class="input mono" id="onbSec" type="password" autocomplete="off" value="${esc(d.ex_secret)}" placeholder="${hasSaved ? 'Saved secret active (or paste new)' : 'Paste API secret'}">
+                <div class="input-secret-wrap">
+                  <input class="input mono" id="onbSec" data-cred-input type="password" autocomplete="off" value="${esc(d.ex_secret)}" placeholder="${hasSaved ? 'Saved secret active (or paste new)' : 'Paste API secret'}">
+                  <button type="button" class="secret-eye-btn" data-toggle-secret="onbSec" aria-label="Show API secret" aria-pressed="false" title="Show or hide secret">${EYE_OPEN_SVG}</button>
+                </div>
               </div>
             </div>
 
@@ -11403,12 +11925,17 @@ html[data-theme="light"] .mismatch-prompt-banner {
       $('#onbKey')?.addEventListener('input', resetChecksOnEdit);
       $('#onbSec')?.addEventListener('input', resetChecksOnEdit);
       $('#onbProv')?.addEventListener('change', () => {
-        d.ex_provider = $('#onbProv').value;
+        const nextProv = $('#onbProv').value;
+        d.ex_provider = nextProv;
+        d.execution_mode = nextProv === 'binance_testnet'
+          ? 'testnet'
+          : (d.execution_mode === 'advisory' ? 'advisory' : 'auto_guarded');
         resetChecksOnEdit();
+        renderOnboardingProgress(app.onbStep);
       });
       $('#onbVerifyNowBtn')?.addEventListener('click', () => { verifyOnboardingApiKey(); });
     } else {
-      // Step 4: Account Analysis, Real Balance Budget, Guardrails & Analyzed Halal Coins
+      // Step 4: Account Analysis, Guardrails & Analyzed Halal Coins
       const isAuto = d.autonomy_mode !== 'manual';
       const auto = d.autonomous_state || (app.state && app.state.autonomous_state) || null;
       const snap = d.account_snapshot || (auto && auto.account_snapshot) || (app.state && app.state.account_snapshot) || {};
@@ -11416,19 +11943,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       const totalUsd = Number(snap.total_usd || 0);
       const freeUsd = Number(snap.free_cash_usd || 0);
       const heldCoins = Array.isArray(snap.held_halal_coins) ? snap.held_halal_coins : [];
-      const suggestedBudgets = (Array.isArray(snap.suggested_budgets) && snap.suggested_budgets.length)
-        ? snap.suggested_budgets
-        : (totalUsd > 0
-            ? [
-                { label: 'Conservative (25%)', amount_usd: Math.max(10, Math.round(totalUsd * 0.25)), pct_of_account: 25 },
-                { label: 'Balanced (50%)', amount_usd: Math.max(10, Math.round(totalUsd * 0.50)), pct_of_account: 50 },
-                { label: 'Growth (75%)', amount_usd: Math.max(10, Math.round(totalUsd * 0.75)), pct_of_account: 75 },
-                { label: 'Full Account (100%)', amount_usd: Math.max(10, Math.round(totalUsd)), pct_of_account: 100 }
-              ]
-            : [
-                { label: 'Starter', amount_usd: 500, pct_of_account: 0 },
-                { label: 'Standard', amount_usd: 2000, pct_of_account: 0 }
-              ]);
       const recCoins = (Array.isArray(auto?.recommended_coins) && auto.recommended_coins.length)
         ? auto.recommended_coins.slice(0, 10)
         : DEFAULT_HALAL_PICKS.map(sym => ({ symbol: sym, asset: sym.replace(/USDT$/, ''), rsi_14: null, trend_24h_pct: null, held_usd: 0, shariah_ok: true }));
@@ -11489,23 +12003,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
           </div>
 
-          <div class="onb-subcard">
-            <div class="row-between">
-              <div>
-                <strong style="font-size:13.5px;color:var(--c-ink);">Capital Budget (${esc(cur)})</strong>
-                <div class="card-meta">Computed directly from your synced ${esc(fmtWholeMoney(usdToDisplayNum(totalUsd, cur), cur))} account balance.</div>
-              </div>
-              <input class="input mono" id="onbBudget" type="number" min="1" max="1000000000" step="any" value="${Math.max(1, Math.round(usdToDisplayNum(d.practice_budget_usd || 2000, cur)))}" style="width:140px;min-height:36px;text-align:right;font-weight:700;">
-            </div>
-            <div class="onb-suggest-bar" id="onbBudgetPresets">
-              ${suggestedBudgets.map(b => {
-                const dispAmt = Math.max(1, Math.round(usdToDisplayNum(Number(b.amount_usd || 0), cur)));
-                const active = Math.abs(Number(d.practice_budget_usd || 0) - Number(b.amount_usd || 0)) < 2;
-                return `<button type="button" class="onb-suggest-chip ${active ? 'active' : ''}" data-onb-budget="${Number(b.amount_usd || 0)}">${esc(cleanText(b.label))} · ${esc(fmtWholeMoney(dispAmt, cur))}</button>`;
-              }).join('')}
-            </div>
-          </div>
-
           ${guardrailsHtml}
 
           <div class="onb-subcard">
@@ -11537,15 +12034,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
           </div>
         </div>`;
-
-      $$('[data-onb-budget]', body).forEach(btn => {
-        btn.addEventListener('click', () => {
-          const usdVal = Number(btn.dataset.onbBudget) || 500;
-          d.practice_budget_usd = usdVal;
-          if ($('#onbBudget')) $('#onbBudget').value = Math.max(1, Math.round(usdToDisplayNum(usdVal, cur)));
-          $$('[data-onb-budget]', body).forEach(b => b.classList.toggle('active', b === btn));
-        });
-      });
 
       if (!isAuto) {
         initM3Ranges(body);
@@ -11594,16 +12082,16 @@ html[data-theme="light"] .mismatch-prompt-banner {
       d.theme_mode = $('#onbTheme')?.value || 'dark';
       applyTheme(d.theme_mode, false);
     } else if (current.id === 'connect') {
-      d.ex_provider = $('#onbProv')?.value || (d.execution_mode === 'testnet' ? 'binance_testnet' : 'binance');
-      d.ex_key = ($('#onbKey')?.value || '').trim();
-      d.ex_secret = ($('#onbSec')?.value || '').trim();
+      const nextProv = $('#onbProv')?.value || (d.execution_mode === 'testnet' ? 'binance_testnet' : 'binance');
+      d.ex_provider = nextProv;
+      d.execution_mode = nextProv === 'binance_testnet'
+        ? 'testnet'
+        : (d.execution_mode === 'advisory' ? 'advisory' : 'auto_guarded');
+      d.ex_key = sanitizeCredInput($('#onbKey')?.value || '');
+      d.ex_secret = sanitizeCredInput($('#onbSec')?.value || '');
       if ($('#onbKeepAwake')) d.keep_awake_enabled = Boolean($('#onbKeepAwake').checked);
       if ($('#onbAutoNet')) d.auto_net_refresh_enabled = Boolean($('#onbAutoNet').checked);
     } else if (current.id === 'analyze') {
-      const onbBudDisp = Number($('#onbBudget')?.value || 0);
-      if (onbBudDisp > 0) {
-        d.practice_budget_usd = Math.max(10, Number(displayToUsdNum(onbBudDisp, d.display_currency).toFixed(2)));
-      }
       if (d.autonomy_mode === 'manual') {
         if ($('#onbMaxCoin')) d.max_coin_alloc_pct = Number($('#onbMaxCoin').value || 15);
         if ($('#onbDaily')) d.daily_loss_stop_pct = Number($('#onbDaily').value || 2.5);
@@ -11619,8 +12107,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
     btn.disabled = true;
     btn.textContent = exploreOnly ? 'Opening Explore Mode...' : 'Launching...';
     const d = app.onbDraft;
-    const onbEnv = d.execution_mode === 'testnet' ? 'testnet' : 'live';
-    const onbAiMode = d.execution_mode === 'advisory'
+    const onbEnv = d.ex_provider === 'binance_testnet' ? 'testnet' : 'live';
+    const effectiveExecMode = onbEnv === 'testnet'
+      ? 'testnet'
+      : (d.execution_mode === 'advisory' ? 'advisory' : 'auto_guarded');
+    d.execution_mode = effectiveExecMode;
+    const onbAiMode = effectiveExecMode === 'advisory'
       ? 'advisory'
       : (d.autonomy_mode === 'manual' ? 'manual' : 'autonomous');
     try {
@@ -11641,9 +12133,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
         hawl_day: d.hawl_day,
         cycle_coins: d.cycle_coins
       };
-      if (!exploreOnly && onbEnv === 'testnet' && d.practice_budget_usd) {
-        profBody.practice_budget_usd = d.practice_budget_usd;
-      }
       if (onbAiMode === 'manual') {
         profBody.max_coin_alloc_pct = d.max_coin_alloc_pct;
         profBody.daily_loss_stop_pct = d.daily_loss_stop_pct;

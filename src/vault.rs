@@ -419,7 +419,11 @@ impl VaultManager {
         api_secret: Option<&str>,
         verify_live: bool,
     ) -> Result<StoreSecretResponse, (String, ApiVerificationChecks)> {
-        let clean_key = api_key.trim();
+        let clean_key_owned = sanitize_api_credential(api_key);
+        let clean_key = clean_key_owned.as_str();
+        let clean_sec_owned = api_secret
+            .map(sanitize_api_credential)
+            .filter(|s| !s.is_empty());
         let norm_provider = normalize_provider(provider);
         if clean_key.len() < 12 {
             let checks = ApiVerificationChecks {
@@ -448,7 +452,7 @@ impl VaultManager {
                 let outcome = verify_binance_credentials_detailed(
                     &norm_provider,
                     clean_key,
-                    api_secret.unwrap_or("").trim(),
+                    clean_sec_owned.as_deref().unwrap_or(""),
                     verify_live,
                 )
                 .await;
@@ -481,8 +485,21 @@ impl VaultManager {
         let mut payload = self
             .load_payload()
             .map_err(|e| (e, checks.clone()))?;
-        payload.seq += 1;
-        let handle_id = format!("vlt_{}_{:02}", norm_provider, payload.seq);
+        let existing_id = payload
+            .records
+            .iter()
+            .rev()
+            .find(|r| r.handle.provider == norm_provider && r.api_key == clean_key)
+            .map(|r| r.handle.id.clone());
+        payload
+            .records
+            .retain(|r| !(r.handle.provider == norm_provider && r.api_key == clean_key));
+        let handle_id = if let Some(id) = existing_id {
+            id
+        } else {
+            payload.seq += 1;
+            format!("vlt_{}_{:02}", norm_provider, payload.seq)
+        };
         let masked_hint = mask_secret_tail(clean_key);
         let final_label = label
             .map(str::trim)
@@ -517,7 +534,7 @@ impl VaultManager {
         payload.records.push(StoredSecretRecord {
             handle: handle.clone(),
             api_key: clean_key.to_string(),
-            api_secret: api_secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            api_secret: clean_sec_owned,
         });
         self.save_payload(&payload)
             .map_err(|e| (e, checks.clone()))?;
@@ -624,6 +641,74 @@ impl VaultManager {
         Ok(None)
     }
 
+    /// Stores or replaces an optional custom OpenAI-compatible chat API key in the encrypted Vault.
+    /// Plaintext key is NEVER returned in public status responses or passed into AI prompts.
+    pub fn store_custom_chat_api_key(&self, api_key: &str) -> Result<VaultHandlePublic, String> {
+        let clean_owned = sanitize_api_credential(api_key);
+        let clean = clean_owned.as_str();
+        if clean.is_empty() {
+            return Err("API key cannot be empty.".to_string());
+        }
+        let mut payload = self.load_payload()?;
+        payload
+            .records
+            .retain(|r| r.handle.provider != "custom_chat_llm");
+        payload.seq = payload.seq.saturating_add(1);
+        let handle = VaultHandlePublic {
+            id: format!("vault_chat_{:04}", payload.seq),
+            provider: "custom_chat_llm".to_string(),
+            label: "Custom Chat Model Key".to_string(),
+            spot_only: true,
+            withdrawals_disabled: true,
+            verified_mode: "encrypted_local".to_string(),
+            verified_at_iso: Utc::now().to_rfc3339(),
+            status: "ACTIVE_AIRGAPPED".to_string(),
+            masked_hint: mask_secret_tail(clean),
+        };
+        payload.records.push(StoredSecretRecord {
+            handle: handle.clone(),
+            api_key: clean.to_string(),
+            api_secret: None,
+        });
+        self.save_payload(&payload)?;
+        Ok(handle)
+    }
+
+    /// Transiently decrypts the optional custom chat provider API key inside Rust memory.
+    pub fn get_custom_chat_api_key(&self) -> Result<Option<String>, String> {
+        let payload = self.load_payload()?;
+        for rec in payload.records.iter().rev() {
+            if rec.handle.provider == "custom_chat_llm"
+                && rec.handle.status == "ACTIVE_AIRGAPPED"
+                && !rec.api_key.trim().is_empty()
+            {
+                return Ok(Some(rec.api_key.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn has_custom_chat_api_key(&self) -> bool {
+        self.get_custom_chat_api_key()
+            .ok()
+            .flatten()
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_custom_chat_api_key(&self) -> Result<bool, String> {
+        let mut payload = self.load_payload()?;
+        let before = payload.records.len();
+        payload
+            .records
+            .retain(|r| r.handle.provider != "custom_chat_llm");
+        let removed = payload.records.len() != before;
+        if removed {
+            self.save_payload(&payload)?;
+        }
+        Ok(removed)
+    }
+
     /// Pre-AI Regex + Shannon-Entropy Secret Interceptor.
     /// Runs STRICTLY BEFORE SQLite chat persistence or LLM prompt building.
     pub async fn intercept_and_store_secrets(&self, raw_input: &str) -> Result<InterceptResult, String> {
@@ -661,22 +746,45 @@ impl VaultManager {
                 } else {
                     "binance"
                 };
-                let verify_live = prov == "binance_testnet";
-                if let Ok(resp) = self
+                let pair_label = if prov == "binance_testnet" {
+                    "Binance Spot Testnet API"
+                } else {
+                    "Binance Spot API"
+                };
+                match self
                     .store_secret(
                         prov,
-                        Some(if prov == "binance_testnet" {
-                            "Binance Spot Testnet API"
-                        } else {
-                            "Binance Spot API"
-                        }),
+                        Some(pair_label),
                         &key_c.token,
                         Some(&sc.token),
-                        verify_live,
+                        true,
                     )
                     .await
                 {
-                    created_handles.push(resp.handle);
+                    Ok(resp) => {
+                        created_handles.push(resp.handle);
+                    }
+                    Err(e) => {
+                        // Still encrypt locally when a non-policy error occurs (e.g. offline/unverified paste),
+                        // while never storing policy-violating keys (WITHDRAW_ENABLED / MARGIN_ENABLED).
+                        let low = e.to_ascii_lowercase();
+                        let policy_blocked = low.contains("withdrawals are enabled")
+                            || low.contains("margin or futures");
+                        if !policy_blocked {
+                            if let Ok(resp) = self
+                                .store_secret(
+                                    prov,
+                                    Some(pair_label),
+                                    &key_c.token,
+                                    Some(&sc.token),
+                                    false,
+                                )
+                                .await
+                            {
+                                created_handles.push(resp.handle);
+                            }
+                        }
+                    }
                 }
                 paired_tokens.push(key_c.token.clone());
                 paired_tokens.push(sc.token.clone());
@@ -721,6 +829,39 @@ struct SecretCandidate {
     token: String,
     provider: String,
     label: String,
+}
+
+/// Cleans real-world copy-pasted API credentials (optional `"API Key:"` / `"API Secret:"` label
+/// prefix, surrounding quotes/backticks, internal newlines/spaces, and zero-width Unicode chars).
+pub fn sanitize_api_credential(raw: &str) -> String {
+    let mut s = raw
+        .replace(['\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}'], "")
+        .trim()
+        .to_string();
+    let low = s.to_ascii_lowercase();
+    for prefix in [
+        "api secret key:",
+        "binance api key:",
+        "binance api secret:",
+        "api key:",
+        "api secret:",
+        "secret key:",
+        "api_key:",
+        "api_secret:",
+        "key:",
+        "secret:",
+        "api key=",
+        "api secret=",
+        "api_key=",
+        "api_secret=",
+    ] {
+        if low.starts_with(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+    let s = s.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn normalize_provider(raw: &str) -> String {
@@ -954,6 +1095,8 @@ struct BinanceApiRestrictions {
     enable_withdrawals: bool,
     enable_margin: bool,
     enable_futures: bool,
+    enable_options: bool,
+    enable_portfolio_margin: bool,
     enable_spot_trading: bool,
 }
 
@@ -961,78 +1104,105 @@ async fn fetch_binance_api_restrictions(
     api_key: &str,
     api_secret: &str,
 ) -> Result<BinanceApiRestrictions, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .user_agent("SBTADesktop/3.2")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut cb = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("SBTADesktop/3.2");
+    if !crate::binance::use_env_proxy_opt_in() {
+        cb = cb.no_proxy();
+    }
+    let client = cb.build().unwrap_or_else(|_| reqwest::Client::new());
 
-    let ts = match client
-        .get("https://api.binance.com/api/v3/time")
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v.get("serverTime").and_then(serde_json::Value::as_i64))
-            .unwrap_or_else(|| Utc::now().timestamp_millis()),
-        _ => Utc::now().timestamp_millis(),
-    };
+    let mut last_err = String::new();
+    for &base in crate::binance::MAINNET_MIRRORS {
+        let ts = match client.get(format!("{base}/api/v3/time")).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("serverTime").and_then(serde_json::Value::as_i64))
+                .unwrap_or_else(|| Utc::now().timestamp_millis()),
+            _ => Utc::now().timestamp_millis(),
+        };
 
-    let query = format!("recvWindow=10000&timestamp={ts}");
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(api_secret.as_bytes())
-        .map_err(|_| "Could not sign Binance restrictions check.".to_string())?;
-    mac.update(query.as_bytes());
-    let sig = hex::encode(mac.finalize().into_bytes());
-    let url = format!(
-        "https://api.binance.com/sapi/v1/account/apiRestrictions?{query}&signature={sig}"
-    );
+        let query = format!("recvWindow=10000&timestamp={ts}");
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(api_secret.as_bytes())
+            .map_err(|_| "Could not sign Binance restrictions check.".to_string())?;
+        mac.update(query.as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let url = format!("{base}/sapi/v1/account/apiRestrictions?{query}&signature={sig}");
 
-    let resp = client
-        .get(&url)
-        .header("X-MBX-APIKEY", api_key)
-        .send()
-        .await
-        .map_err(|e| format_binance_user_error(&format!("Could not reach Binance permission service: {e}"), false))?;
+        match client.get(&url).header("X-MBX-APIKEY", api_key).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    let code_u16 = status.as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let body_preview: String = body.chars().take(200).collect();
+                    last_err = format_binance_user_error(
+                        &format!(
+                            "Binance Official Spot rejected permission check (HTTP {status}): {body_preview}"
+                        ),
+                        false,
+                    );
+                    if code_u16 == 451 || code_u16 == 429 || code_u16 >= 500 {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
 
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format_binance_user_error(
-            &format!("Binance Official Spot rejected permission check (HTTP {code}): {body}"),
-            false,
-        ));
+                let json = resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| format!("Invalid Binance permission response: {e}"))?;
+
+                let enable_withdrawals = json
+                    .get("enableWithdrawals")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let enable_margin = json
+                    .get("enableMargin")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let enable_futures = json
+                    .get("enableFutures")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let enable_options = json
+                    .get("enableVanillaOptions")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let enable_portfolio_margin = json
+                    .get("enablePortfolioMarginTrading")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let enable_spot_trading = json
+                    .get("enableSpotAndMarginTrading")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+
+                return Ok(BinanceApiRestrictions {
+                    enable_withdrawals,
+                    enable_margin,
+                    enable_futures,
+                    enable_options,
+                    enable_portfolio_margin,
+                    enable_spot_trading,
+                });
+            }
+            Err(e) => {
+                last_err = format_binance_user_error(
+                    &format!("Could not reach Binance permission service: {e}"),
+                    false,
+                );
+                continue;
+            }
+        }
     }
 
-    let json = resp
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|e| format!("Invalid Binance permission response: {e}"))?;
-
-    let enable_withdrawals = json
-        .get("enableWithdrawals")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let enable_margin = json
-        .get("enableMargin")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let enable_futures = json
-        .get("enableFutures")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let enable_spot_trading = json
-        .get("enableSpotAndMarginTrading")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-
-    Ok(BinanceApiRestrictions {
-        enable_withdrawals,
-        enable_margin,
-        enable_futures,
-        enable_spot_trading,
+    Err(if last_err.is_empty() {
+        "Could not reach Binance permission service.".to_string()
+    } else {
+        last_err
     })
 }
 
@@ -1046,8 +1216,10 @@ pub async fn verify_binance_credentials_detailed(
     verify_live: bool,
 ) -> LiveVerificationOutcome {
     let norm = normalize_provider(provider);
-    let clean_key = api_key.trim();
-    let clean_sec = api_secret.trim();
+    let clean_key_owned = sanitize_api_credential(api_key);
+    let clean_sec_owned = sanitize_api_credential(api_secret);
+    let clean_key = clean_key_owned.as_str();
+    let clean_sec = clean_sec_owned.as_str();
     let upper = clean_key.to_ascii_uppercase();
 
     // 1. Explicit unsafe policy marker guard (fails specific offending check cleanly)
@@ -1253,8 +1425,33 @@ pub async fn verify_binance_credentials_detailed(
     match (acc_res, rest_res) {
         (Ok(snap), Ok(rest)) => {
             let wd_ok = !rest.enable_withdrawals && snap.withdrawals_disabled;
-            let margin_ok = !rest.enable_margin && !rest.enable_futures && snap.spot_only;
+            let margin_ok = !rest.enable_margin
+                && !rest.enable_futures
+                && !rest.enable_options
+                && !rest.enable_portfolio_margin
+                && snap.spot_only;
             let spot_ok = snap.spot_only;
+            let mut margin_reasons: Vec<&str> = Vec::new();
+            if rest.enable_margin {
+                margin_reasons.push("'Enable Margin Loan, Repay & Transfer'");
+            }
+            if rest.enable_futures {
+                margin_reasons.push("'Enable Futures'");
+            }
+            if rest.enable_options {
+                margin_reasons.push("'Enable Vanilla Options'");
+            }
+            if rest.enable_portfolio_margin {
+                margin_reasons.push("'Enable Portfolio Margin Trading'");
+            }
+            let margin_fail_detail = if !margin_reasons.is_empty() {
+                format!(
+                    "Uncheck {} in Binance API Management. SBTA allows 1x Spot only.",
+                    margin_reasons.join(" and ")
+                )
+            } else {
+                "Non-Spot margin or derivative permissions detected on this API key. SBTA allows 1x Spot only.".to_string()
+            };
             let checks = ApiVerificationChecks {
                 connection_read: ApiCheckItem {
                     status: "pass".to_string(),
@@ -1278,15 +1475,15 @@ pub async fn verify_binance_credentials_detailed(
                     detail: if wd_ok {
                         "Confirmed withdrawals are disabled on this API key.".to_string()
                     } else {
-                        "Withdrawals are enabled on this API key. Turn off withdrawals in Binance API Management and try again.".to_string()
+                        "Uncheck 'Enable Withdrawals' in Binance API Management and try again.".to_string()
                     },
                 },
                 margin_disabled: ApiCheckItem {
                     status: if margin_ok { "pass" } else { "fail" }.to_string(),
                     detail: if margin_ok {
-                        "Confirmed Margin and Futures are disabled (1x Spot only).".to_string()
+                        "Confirmed Margin, Futures, and Options are disabled (1x Spot only).".to_string()
                     } else {
-                        "Margin or Futures permission is enabled on this API key. SBTA allows 1x Spot only.".to_string()
+                        margin_fail_detail
                     },
                 },
             };
@@ -1314,6 +1511,53 @@ pub async fn verify_binance_credentials_detailed(
             }
         }
         (Ok(snap), Err(rest_err)) => {
+            // Read-only Binance Spot keys (used for Advisory mode) often lack Wallet SAPI scope for
+            // `/sapi/v1/account/apiRestrictions`, while `/api/v3/account` already proves `!canTrade`,
+            // `!canWithdraw`, and strictly Spot-only permissions. Allow that exact safe case cleanly;
+            // fail closed for any trade-capable key or whenever withdrawals/non-Spot are not proven off.
+            let rest_low = rest_err.to_ascii_lowercase();
+            let sapi_scope_only = rest_low.contains("401")
+                || rest_low.contains("403")
+                || rest_low.contains("permission")
+                || rest_low.contains("-2015")
+                || rest_low.contains("-1002");
+            if !snap.can_trade && snap.spot_only && snap.withdrawals_disabled && sapi_scope_only {
+                let checks = ApiVerificationChecks {
+                    connection_read: ApiCheckItem {
+                        status: "pass".to_string(),
+                        detail: format!(
+                            "Connected to Binance Official Spot (read-only) and read {} non-zero balances.",
+                            snap.balances.len()
+                        ),
+                    },
+                    spot_permission: ApiCheckItem {
+                        status: "pass".to_string(),
+                        detail: "1x Spot read-only access confirmed (suitable for Advisory mode).".to_string(),
+                    },
+                    withdrawals_disabled: ApiCheckItem {
+                        status: "pass".to_string(),
+                        detail: "Confirmed withdrawals are disabled on this read-only Spot key.".to_string(),
+                    },
+                    margin_disabled: ApiCheckItem {
+                        status: "pass".to_string(),
+                        detail: "Confirmed Spot-only permissions with zero Margin or Futures scope.".to_string(),
+                    },
+                };
+                let note = format!(
+                    "Verified Binance Official Spot read-only key: 1x Spot only, withdrawals disabled, {} assets read.",
+                    snap.balances.len()
+                );
+                return LiveVerificationOutcome {
+                    all_passed: true,
+                    spot_only: true,
+                    withdrawals_disabled: true,
+                    verified_mode: "binance_spot_readonly_verified".to_string(),
+                    verification_note: note,
+                    checks,
+                    binance_account: Some(snap),
+                };
+            }
+
             // Fail closed: account read succeeded, but API key restrictions could not be confirmed!
             let checks = ApiVerificationChecks {
                 connection_read: ApiCheckItem {
@@ -1504,6 +1748,48 @@ mod tests {
         // Verify encrypted secrets.enc does not contain plaintext secret
         let raw_file = fs::read_to_string(dir.join("secrets.enc")).map_err(|e| e.to_string())?;
         assert!(!raw_file.contains(fake_binance));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sanitizes_pasted_credentials_and_deduplicates_handles() -> Result<(), String> {
+        assert_eq!(
+            sanitize_api_credential("  API Key: \"AbCdEf123456\n7890\" \u{200B} "),
+            "AbCdEf1234567890"
+        );
+        assert_eq!(
+            sanitize_api_credential("Secret Key: 'ZxYwVuTsRqPoNmLk1234'"),
+            "ZxYwVuTsRqPoNmLk1234"
+        );
+
+        let dir = std::env::temp_dir().join(format!("sbta_vault_dedup_{}", rand::random::<u64>()));
+        let mgr = VaultManager::open_at(dir.clone())?;
+        let first = mgr
+            .store_secret_checked(
+                "binance_testnet",
+                Some("First Label"),
+                "API Key: \"TestKeyAbCdEf1234567890\"",
+                Some("Secret Key: \"TestSecAbCdEf1234567890\""),
+                false,
+            )
+            .await
+            .map_err(|(e, _)| e)?;
+        let second = mgr
+            .store_secret_checked(
+                "binance_testnet",
+                Some("Updated Label"),
+                "TestKeyAbCdEf1234567890",
+                Some("TestSecAbCdEf1234567890"),
+                false,
+            )
+            .await
+            .map_err(|(e, _)| e)?;
+        assert_eq!(first.handle.id, second.handle.id);
+        let handles = mgr.list_handles()?;
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].label, "Updated Label");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

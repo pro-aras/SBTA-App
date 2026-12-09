@@ -5,7 +5,7 @@
 <h1 align="center">SBTA</h1>
 
 <p align="center">
-  <strong>Non-custodial Halal Spot crypto desktop software with daily four-source Shariah screening, exact Lunar Zakat tracking, an autonomous Binance Spot Testnet practice lab, and private on-device Aras AI.</strong>
+  <strong>Non-custodial Halal Spot crypto desktop software with daily four-source Shariah screening, exact Lunar Zakat tracking, self-evolving Spot strategy execution, and private on-device Aras AI.</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Screening-4--Source_Consensus-0EA5E9?style=flat-square" alt="4-Source Consensus Screening">
   <img src="https://img.shields.io/badge/Aras_AI-Private_On--Device-6366F1?style=flat-square" alt="Private On-Device Aras AI">
   <img src="https://img.shields.io/badge/Zakat-354d_Lunar_Hawl-F59E0B?style=flat-square" alt="Lunar Hawl and Zakat Tracking">
-  <img src="https://img.shields.io/badge/Practice_Lab-Binance_Spot_Testnet-8B5CF6?style=flat-square" alt="Autonomous Testnet Practice Lab">
+  <img src="https://img.shields.io/badge/Execution-Unified_Spot_Engine-8B5CF6?style=flat-square" alt="Unified 1x Halal Spot Engine">
   <img src="https://img.shields.io/badge/Security-Encrypted_Local_Vault-18181B?style=flat-square" alt="Encrypted Local Vault">
 </p>
 
@@ -46,7 +46,7 @@ Your funds never leave your own Binance Spot account. API keys are encrypted loc
 - **Alive, Private On-Device Aras AI:** Runs completely on your machine with live streaming replies, time- and portfolio-aware briefings, proactive updates on strategy improvements and manual changes, safe dashboard layout customization (with instant Undo), and zero cloud prompts.
 - **Autonomous Finance Management + Optional Manual Caps:** Aras AI can autonomously decide what Halal Spot positions to hold, trim, buy, or park in cash while always obeying immutable Shariah and exchange safety rules. You can switch to Manual Override in **Account** at any time to enforce fixed allocation, reserve, and drawdown ceilings.
 - **Exact Financial Accounting & 354-Day Lunar Zakat:** Separates pure Spot trading performance from personal or card withdrawals with zero rounding drift, tracks your 354-day lunar Hawl cycle against Silver (595g) or Gold (85g) Nisab thresholds (`2.5%` lunar / `2.577%` solar), and calculates charity purification if a held coin changes status.
-- **24/7 Autonomous Binance Spot Testnet Practice Lab:** Safely benchmarks **Aras AI Evolving** side-by-side against a static **Frozen Twin** baseline and passive **BTC Buy & Hold** on Binance Spot Testnet with transparent post-trade lessons.
+- **Unified Self-Evolving Spot Engine:** Operates directly on whatever Binance Spot account you connect (Binance Spot Testnet or Official Binance), verifying strategy updates out-of-sample net of fees, unwinding non-compliant holdings cleanly, and recording every fill directly in your portfolio ledger.
 - **Encrypted Local Vault & Automatic Key Protection:** Exchange credentials stay encrypted on your own device, never leave your computer, and are automatically protected if accidentally pasted into chat.
 - **Full-Screen Guided Onboarding:** Walk through workspace setup, Autonomous vs. Manual account mode, one-click suggested risk presets, optional Device Continuity, and optional Binance connection with clear skip controls for non-mandatory steps.
 - **Built-In Device Continuity:** Optional **Keep Computer Awake** (native OS sleep protection that releases cleanly on exit) and hardware-agnostic **Auto Network Recovery** that detects your active network adapter and refreshes stalled connections without rebooting.
@@ -124,8 +124,8 @@ Start with free paper practice on Binance Spot Testnet (`https://testnet.binance
    - Choose your display currency (`USD`, `AED`, `EUR`, `GBP`, `SAR`, `MYR`, etc.) and theme (**Light**, **Dark**, or **Auto**).
    - Pick **Autonomous Aras AI** or configure optional **Manual** safety limits.
    - Configure your Shariah Nisab standard (`Silver 595g` or `Gold 85g`) and Lunar Hawl cycle day.
-   - Select **Testnet Practice**, enter your Testnet API keys (encrypted locally on your machine), and click **Verify & Save**.
-3. Click **Sync Binance** on Overview to view live Spot prices, Shariah screening verdicts, and practice performance under **Performance -> Practice Lab**.
+   - Select **Binance Testnet**, enter your Testnet API keys (encrypted locally on your machine), and click **Verify & Save**.
+3. Click **Sync Now** on Overview to view live Spot balances, Shariah screening verdicts, and strategy discovery under **Performance**.
 
 ---
 
@@ -196,7 +196,6 @@ cargo build --release
 ```
 
 Optional headless local web mode: `./target/release/sbta-live --headless --port 8795`
-Optional 24/7 Practice Lab daemon: `./target/release/sbta-live --testnet-daemon`
 
 ### Local Inference Runtime & Model Setup (Source Builds)
 
@@ -220,7 +219,7 @@ curl -L -o ~/.local/share/sbta/models/Qwen3-4B-Q4_K_M.gguf \
 - `src/shariah.rs` & `src/live_feeds.rs`: Pre-trade Shariah veto, 4-source consensus screening, News Radar, and Lunar Zakat calculations.
 - `src/money.rs` & `src/ledger.rs`: Exact integer accounting and Two-Layer SQLite ledger.
 - `src/harness.rs`, `src/brain.rs`, `src/fact_math_guard.rs` & `src/cmm.rs`: Local AI coordinator, priority queue, idle sleep manager, Continuous Memory Machine (CMM) market-state module, proactive briefings, and grounding verification.
-- `src/testnet_lab.rs` & `src/algo_evo.rs`: Autonomous Binance Spot Testnet evaluator with signed-valence episodic memory and walk-forward benchmarking against Frozen Twin and BTC Buy & Hold.
+- `src/spot_engine.rs` & `src/algo_evo.rs`: Unified 1x Halal Spot execution and walk-forward strategy evolution engine operating directly on the connected Binance API account (`testnet` or `live`) with signed-valence episodic memory, per-symbol cooldowns, and Shariah compliance unwind.
 - `src/updater.rs`: Cryptographic release verification and pre-update backups.
 - `training/`: Reproducible Colab training scripts for the Continuous Memory Machine (`train_cmm.py`) and VALET-weighted multi-turn fine-tuning (`generate_dataset.py`, `train_qlora_grpo.py`, `eval_aras_gate.py`).
 

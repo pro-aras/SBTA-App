@@ -30,6 +30,7 @@ else
   INFER_BIN_SRC="${LOCAL_BIN}/sbta-infer"
 fi
 CMM_SRC="${APP_DIR}/assets/aras-cmm-v1.bin"
+JEPA_SRC="${APP_DIR}/assets/aras-jepa-v1.bin"
 ICON_512_SRC="${APP_DIR}/assets/sbta-logo.png"
 ICON_192_SRC="${APP_DIR}/assets/sbta-logo-192.png"
 
@@ -68,6 +69,9 @@ if [[ -x "${INFER_BIN_SRC}" ]]; then
 fi
 if [[ -f "${CMM_SRC}" ]]; then
   install -m 0644 "${CMM_SRC}" "${DEB_ROOT}/usr/share/sbta/models/aras-cmm-v1.bin"
+fi
+if [[ -f "${JEPA_SRC}" ]]; then
+  install -m 0644 "${JEPA_SRC}" "${DEB_ROOT}/usr/share/sbta/models/aras-jepa-v1.bin"
 fi
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -125,6 +129,9 @@ fi
 if [[ -f "${CMM_SRC}" ]]; then
   install -m 0644 "${CMM_SRC}" "${TAR_STAGE}/models/aras-cmm-v1.bin"
 fi
+if [[ -f "${JEPA_SRC}" ]]; then
+  install -m 0644 "${JEPA_SRC}" "${TAR_STAGE}/models/aras-jepa-v1.bin"
+fi
 install -m 0644 "${ICON_512_SRC}" "${TAR_STAGE}/sbta-logo.png"
 install -m 0644 "${APP_DIR}/API_CONTRACT.md" "${TAR_STAGE}/API_CONTRACT.md"
 
@@ -140,6 +147,9 @@ if [[ -x "${HERE}/sbta-infer" ]]; then
 fi
 if [[ -f "${HERE}/models/aras-cmm-v1.bin" ]]; then
   install -m 0644 "${HERE}/models/aras-cmm-v1.bin" "${HOME}/.local/share/sbta/models/aras-cmm-v1.bin"
+fi
+if [[ -f "${HERE}/models/aras-jepa-v1.bin" ]]; then
+  install -m 0644 "${HERE}/models/aras-jepa-v1.bin" "${HOME}/.local/share/sbta/models/aras-jepa-v1.bin"
 fi
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -235,6 +245,13 @@ ZIP_SHA="$(sha256sum "${ZIP_OUT}" | awk '{print $1}')"
 ZIP_SIZE="$(stat -c%s "${ZIP_OUT}")"
 NOW_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
+if [[ -f "${CMM_SRC}" ]]; then
+  cp -f "${CMM_SRC}" "${DOWNLOADS_DIR}/aras-cmm-v1.bin"
+fi
+if [[ -f "${JEPA_SRC}" ]]; then
+  cp -f "${JEPA_SRC}" "${DOWNLOADS_DIR}/aras-jepa-v1.bin"
+fi
+
 EXTRA_ARTIFACTS=""
 append_extra_artifact() {
   local fname="$1" os="$2" arch="$3" fmt="$4"
@@ -274,6 +291,7 @@ if [[ "${DEB_ARCH}" != "arm64" ]]; then
 fi
 append_extra_artifact "aras-ai-4b-q4_k_m.gguf" "all" "universal" "gguf"
 append_extra_artifact "aras-cmm-v1.bin" "all" "universal" "cmm"
+append_extra_artifact "aras-jepa-v1.bin" "all" "universal" "jepa"
 
 RAW_MANIFEST="${WORK_DIR}/manifest_payload.json"
 cat > "${RAW_MANIFEST}" <<EOF
@@ -282,11 +300,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Self-contained Windows desktop installer with the official SBTA taskbar, window, and installer icon and zero external library setup",
-    "Redesigned account-first onboarding with live Binance API permission checks and a dedicated Explore Mode for browsing before connecting",
-    "True Autonomous Aras AI with live dynamic risk calibration, locked guardrails, separated Environment and AI Mode controls, and coin pinning or exclusion",
-    "Live Notification Center for unexplained balance drops, separated Active Spot Positions and Watchlist, and automatic 60-second portfolio sync",
-    "Rebuilt Strategy Discovery engine with out-of-sample walk-forward validation across multi-timeframe market signals, News Radar, and Market Memory"
+    "Upgraded self-evolving Aras AI trading engine with continuous multi-horizon market forecasting from seconds up to weeks and strict out-of-sample verification",
+    "Rebuilt Binance Spot and Testnet API key connection pipeline with live 4-check verification cards, show/hide toggles, automatic copy-paste cleanup, and direct connectivity",
+    "Read-only Binance Spot keys verify cleanly for Advisory monitoring while withdrawals, margin, futures, and options remain strictly blocked",
+    "Automatic environment alignment when connecting a key from Explore Mode or Guided Setup, plus live connection testing for custom chat models",
+    "Streamlined desktop workspace focused directly on live Spot and Testnet portfolios with daily 4-source Halal screening and Lunar Zakat tracking"
   ],
   "artifacts": [
     {
@@ -334,6 +352,10 @@ fi
 
 if [[ -n "${SBTA_WEBSITE_DOWNLOADS_DIR}" ]]; then
   mkdir -p "${SBTA_WEBSITE_DOWNLOADS_DIR}"
+  if [[ -f "${JEPA_SRC}" ]]; then
+    cp -f "${JEPA_SRC}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin"
+    sha256sum "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin" | awk '{print $1"  aras-jepa-v1.bin"}' > "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin.sha256"
+  fi
   if [[ "$(realpath -m "${SBTA_WEBSITE_DOWNLOADS_DIR}")" != "$(realpath -m "${DOWNLOADS_DIR}")" ]]; then
     cp -f "${DEB_OUT}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/${DEB_NAME}"
     cp -f "${TAR_OUT}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/${TAR_NAME}"

@@ -16,14 +16,14 @@ use crate::live_feeds::fetch_live_shariah_sources;
 use crate::money::format_subfils;
 use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest};
 use crate::system_guard::SystemGuard;
-use crate::testnet_lab::TestnetLab;
+use crate::spot_engine::SpotEngine;
 use crate::updater::{
     apply_verified_update, check_live_release_manifest, get_update_status,
     sync_installed_binary_version, ApplyUpdateRequest, APP_VERSION,
 };
 use crate::vault::{
-    format_binance_user_error, verify_binance_credentials_detailed, ApiCheckItem,
-    ApiVerificationChecks, VaultManager,
+    format_binance_user_error, sanitize_api_credential, verify_binance_credentials_detailed,
+    ApiCheckItem, ApiVerificationChecks, VaultManager,
 };
 use axum::{
     extract::{
@@ -89,7 +89,7 @@ pub struct AppState {
     pub brain: BrainEngine,
     pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
-    pub lab_cycle_gate: Arc<AsyncMutex<()>>,
+    pub engine_cycle_gate: Arc<AsyncMutex<()>>,
     pub auto_sync_status: Mutex<AutoSyncStatus>,
 }
 
@@ -130,7 +130,7 @@ impl AppState {
             brain: BrainEngine::new(),
             system_guard,
             ws_tx,
-            lab_cycle_gate: Arc::new(AsyncMutex::new(())),
+            engine_cycle_gate: Arc::new(AsyncMutex::new(())),
             auto_sync_status: Mutex::new(init_sync),
         })
     }
@@ -172,9 +172,7 @@ impl AppState {
         let current_ver = self.ledger.get_meta("current_version", APP_VERSION);
         let last_sync = self.ledger.get_meta("last_exchange_sync_iso", "");
         let exchange_network = self.ledger.get_meta("active_exchange_network", "");
-        let testnet_lab = TestnetLab::open(self.vault.vault_dir())
-            .ok()
-            .and_then(|lab| lab.status_with_context(&self.ledger, &self.vault, usd_to_aed).ok());
+        let spot_engine = SpotEngine::status(&self.ledger, &self.vault, usd_to_aed).ok();
         let (has_testnet_key, has_mainnet_key) = self
             .vault
             .has_binance_keys_by_network()
@@ -182,6 +180,10 @@ impl AppState {
         let has_binance_key = has_testnet_key || has_mainnet_key;
         let model_setup = self.brain.model_setup_status();
         let cmm_status = self.brain.cmm_status(&self.ledger);
+        let jepa_status = SpotEngine::jepa_status(&self.ledger, &self.brain);
+        let chat_provider = self
+            .ledger
+            .get_chat_provider_config(self.vault.has_custom_chat_api_key());
         let user_memories = self.ledger.list_user_memories(16).unwrap_or_default();
         let autonomous_state = resolve_current_calibration(&self.ledger, &self.vault);
         let has_matching_key = has_matching_binance_key(&self.vault, &profile.account_environment);
@@ -221,36 +223,6 @@ impl AppState {
                     p.halal_status.clone(),
                     profile.account_environment.clone(),
                 ));
-            }
-            if profile.account_environment == "testnet" {
-                if let Some(ref lab) = testnet_lab {
-                    for lp in &lab.active_positions {
-                        let sym_u = lp.symbol.to_ascii_uppercase();
-                        if raw_rows.iter().any(|r| r.0 == sym_u) {
-                            continue;
-                        }
-                        let val_usd = lp.qty * lp.current_px;
-                        if lp.qty <= 0.0 || val_usd < 0.50 {
-                            continue;
-                        }
-                        let pnl_usd = val_usd - lp.cost_usd;
-                        total_pos_usd += val_usd;
-                        let asset = sym_u.trim_end_matches("USDT").to_string();
-                        raw_rows.push((
-                            sym_u,
-                            asset,
-                            lp.qty,
-                            format!("{:.8}", lp.qty),
-                            lp.current_px,
-                            val_usd,
-                            lp.entry_px,
-                            pnl_usd,
-                            true,
-                            "GREEN".to_string(),
-                            "testnet".to_string(),
-                        ));
-                    }
-                }
             }
             let total_eq_usd = (cash_usd + total_pos_usd).max(1.0);
             for (sym, asset, qty, qty_fmt, px, val, entry, pnl, sh_ok, halal, src) in raw_rows {
@@ -364,6 +336,8 @@ impl AppState {
             "has_mainnet_key": has_mainnet_key,
             "model_setup": model_setup,
             "cmm": cmm_status,
+            "jepa": jepa_status,
+            "chat_provider": chat_provider,
             "user_memories": user_memories,
             "last_exchange_sync_iso": last_sync,
             "exchange_network": exchange_network,
@@ -409,7 +383,7 @@ impl AppState {
                 "evolution_generation": sleep.evolution_generation
             },
             "zakat": stmt.zakat,
-            "testnet_lab": testnet_lab,
+            "spot_engine": spot_engine,
             "system_reliability": self.system_guard.status()
         }))
     }
@@ -572,66 +546,147 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }
         }
 
-        // Built-in Practice Lab scheduler inside `sbta-live`: runs a 10-minute Testnet cycle ONLY
-        // when onboarding is complete, automation is unpaused, mode is `testnet`, a Testnet API key
-        // is stored, and no external daemon already wrote a fresh cycle (< 540s old).
-        let st_lab = Arc::clone(&state);
+        // Built-in unified SpotEngine scheduler inside `sbta-live`: runs a 10-minute cycle directly
+        // against whatever Binance API account is connected (`testnet` or `live`) whenever
+        // onboarding is complete, automation is unpaused, AI mode is not `advisory`, and a
+        // matching verified API key is stored in the vault.
+        // Fast local-SQLite watcher (2s cadence, zero network I/O when nothing is due) so sub-minute
+        // and multi-day/week JEPA efference episodes resolve within 1-2s of their exact horizon.
+        let st_fast_ep = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut ep_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            loop {
+                ep_tick.tick().await;
+                let Some(earliest_due) = st_fast_ep.ledger.earliest_due_jepa_episode_iso() else {
+                    continue;
+                };
+                if Utc::now().to_rfc3339() < earliest_due {
+                    continue;
+                }
+                let is_testnet = st_fast_ep
+                    .ledger
+                    .get_profile()
+                    .map(|p| p.account_environment != "live")
+                    .unwrap_or(true);
+                let resolved = SpotEngine::resolve_due_jepa_episodes(
+                    &st_fast_ep.ledger,
+                    &st_fast_ep.brain,
+                    is_testnet,
+                )
+                .await;
+                if resolved > 0 {
+                    st_fast_ep.broadcast_event(json!({
+                        "type": "state_changed",
+                        "reason": "jepa_post_mortem",
+                        "ts_iso": Utc::now().to_rfc3339()
+                    }));
+                }
+            }
+        });
+
+        let st_engine = Arc::clone(&state);
         tokio::spawn(async move {
             let start = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
             let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(60));
+            let mut tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
-                let Ok(profile) = st_lab.ledger.get_profile() else {
+                tick_count = tick_count.saturating_add(1);
+                let Ok(profile) = st_engine.ledger.get_profile() else {
                     continue;
                 };
+                let is_testnet = profile.account_environment != "live";
+
+                // Always resolve due committed JEPA efference episodes every 5m even when paused/advisory
+                if tick_count % 5 == 0 {
+                    let resolved = SpotEngine::resolve_due_jepa_episodes(
+                        &st_engine.ledger,
+                        &st_engine.brain,
+                        is_testnet,
+                    )
+                    .await;
+                    if resolved > 0 {
+                        st_engine.broadcast_event(json!({
+                            "type": "state_changed",
+                            "reason": "jepa_post_mortem",
+                            "ts_iso": Utc::now().to_rfc3339()
+                        }));
+                    }
+                }
+
+                // Every 30 minutes, run shadow JEPA training + 5-Judge falsification & atomic promotion
+                let last_jepa_iso = st_engine.ledger.get_meta("jepa_last_evolve_iso", "");
+                let jepa_stale = if last_jepa_iso.trim().is_empty() {
+                    tick_count >= 5
+                } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_jepa_iso) {
+                    Utc::now()
+                        .signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        >= 1800
+                } else {
+                    true
+                };
+                if jepa_stale {
+                    if let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() {
+                        if SpotEngine::run_jepa_shadow_improvement(
+                            &st_engine.ledger,
+                            &st_engine.vault,
+                            &st_engine.brain,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            st_engine.brain.invalidate_briefing_cache();
+                            st_engine.broadcast_event(json!({
+                                "type": "state_changed",
+                                "reason": "jepa_evolution",
+                                "ts_iso": Utc::now().to_rfc3339()
+                            }));
+                        }
+                    }
+                }
+
                 if !profile.onboarding_completed
                     || profile.bot_paused
-                    || profile.account_environment != "testnet"
                     || profile.ai_mode == "advisory"
                 {
                     continue;
                 }
-                let has_testnet = st_lab
-                    .vault
-                    .has_binance_keys_by_network()
-                    .map(|(t, _)| t)
-                    .unwrap_or(false);
-                if !has_testnet {
+                if !has_matching_binance_key(&st_engine.vault, &profile.account_environment) {
                     continue;
                 }
-                let Ok(lab) = TestnetLab::open(st_lab.vault.vault_dir()) else {
-                    continue;
-                };
-                let stale = match lab.status(&st_lab.vault) {
-                    Ok(st) => {
-                        if st.last_cycle_iso.trim().is_empty() {
-                            true
-                        } else if let Ok(dt) =
-                            chrono::DateTime::parse_from_rfc3339(&st.last_cycle_iso)
-                        {
-                            Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_seconds()
-                                >= 600
-                        } else {
-                            true
-                        }
-                    }
-                    Err(_) => false,
+                let last_iso = st_engine.ledger.get_meta("engine_last_cycle_iso", "");
+                let stale = if last_iso.trim().is_empty() {
+                    true
+                } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_iso) {
+                    Utc::now()
+                        .signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        >= 600
+                } else {
+                    true
                 };
                 if !stale {
                     continue;
                 }
-                let Ok(_guard) = st_lab.lab_cycle_gate.try_lock() else {
+                let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() else {
                     continue;
                 };
-                if lab
-                    .run_cycle(&st_lab.ledger, &st_lab.vault, &st_lab.brain)
+                if SpotEngine::run_cycle(&st_engine.ledger, &st_engine.vault, &st_engine.brain)
                     .await
                     .is_ok()
                 {
-                    st_lab.brain.invalidate_briefing_cache();
-                    st_lab.broadcast_event(json!({
+                    let auto_cal =
+                        resolve_current_calibration(&st_engine.ledger, &st_engine.vault);
+                    st_engine.brain.sync_aras_operational_memory(
+                        &st_engine.ledger,
+                        &st_engine.vault,
+                        &auto_cal,
+                    );
+                    st_engine.brain.invalidate_briefing_cache();
+                    st_engine.broadcast_event(json!({
                         "type": "state_changed",
-                        "reason": "testnet_cycle",
+                        "reason": "engine_cycle",
                         "ts_iso": Utc::now().to_rfc3339()
                     }));
                 }
@@ -695,8 +750,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/chat/history", get(api_chat_history))
         .route("/api/chat", post(api_chat_post))
         .route("/api/chat/stream", post(api_chat_stream))
+        .route(
+            "/api/chat/provider",
+            get(api_chat_provider_get).post(api_chat_provider_post),
+        )
+        .route("/api/chat/provider/test", post(api_chat_provider_test))
         .route("/api/aras/briefing", get(api_aras_briefing))
         .route("/api/cmm/status", get(api_cmm_status))
+        .route("/api/jepa/status", get(api_jepa_status))
+        .route("/api/jepa/evolve", post(api_jepa_evolve))
         .route("/api/system/reliability", get(api_system_reliability))
         .route("/api/system/network-refresh", post(api_system_network_refresh))
         .route("/api/news", get(api_news_get))
@@ -704,9 +766,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/news/refresh", post(api_news_refresh))
         .route("/api/sleep/status", get(api_sleep_status))
         .route("/api/sleep/run", post(api_sleep_run))
-        .route("/api/testnet/status", get(api_testnet_status))
-        .route("/api/testnet/cycle", post(api_testnet_cycle))
-        .route("/api/testnet/evolve", post(api_testnet_evolve))
+        .route("/api/engine/status", get(api_engine_status))
+        .route("/api/engine/cycle", post(api_engine_cycle))
+        .route("/api/strategy/evolve", post(api_strategy_evolve))
+        .route("/api/shariah/unwind-red", post(api_shariah_unwind_red))
         .route("/api/updates/status", get(api_updates_status))
         .route("/api/updates/check", post(api_updates_check))
         .route("/api/updates/apply", post(api_updates_apply))
@@ -1094,6 +1157,199 @@ async fn api_cmm_status(State(st): State<Arc<AppState>>) -> Response {
     Json(json!({ "ok": true, "cmm": status })).into_response()
 }
 
+async fn api_jepa_status(State(st): State<Arc<AppState>>) -> Response {
+    let jepa = SpotEngine::jepa_status(&st.ledger, &st.brain);
+    Json(json!({ "ok": true, "jepa": jepa })).into_response()
+}
+
+async fn api_jepa_evolve(State(st): State<Arc<AppState>>) -> Response {
+    let _guard = st.engine_cycle_gate.lock().await;
+    match SpotEngine::run_jepa_shadow_improvement(&st.ledger, &st.vault, &st.brain).await {
+        Ok(report) => {
+            let jepa = SpotEngine::jepa_status(&st.ledger, &st.brain);
+            st.brain.invalidate_briefing_cache();
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "jepa_evolution",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "promoted": report.promoted,
+                    "report": report,
+                    "jepa": jepa,
+                    "state": state_json
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatProviderUpdateReq {
+    mode: String,
+    #[serde(default)]
+    endpoint_url: String,
+    #[serde(default)]
+    model_name: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    clear_api_key: bool,
+}
+
+async fn api_chat_provider_get(State(st): State<Arc<AppState>>) -> Response {
+    let cfg = st
+        .ledger
+        .get_chat_provider_config(st.vault.has_custom_chat_api_key());
+    Json(json!({ "ok": true, "chat_provider": cfg })).into_response()
+}
+
+async fn api_chat_provider_post(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ChatProviderUpdateReq>,
+) -> Response {
+    let mode_norm = if req.mode.trim().eq_ignore_ascii_case("custom") {
+        "custom"
+    } else {
+        "builtin"
+    };
+    if mode_norm == "custom" {
+        let ep = req.endpoint_url.trim();
+        let mdl = req.model_name.trim();
+        if ep.is_empty() || (!ep.starts_with("http://") && !ep.starts_with("https://")) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Enter a valid http:// or https:// endpoint URL for your custom chat model."
+                })),
+            )
+                .into_response();
+        }
+        if mdl.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "Enter the model name served by your custom chat endpoint."
+                })),
+            )
+                .into_response();
+        }
+    }
+    if req.clear_api_key {
+        let _ = st.vault.clear_custom_chat_api_key();
+    } else if !req.api_key.trim().is_empty() {
+        if let Err(e) = st.vault.store_custom_chat_api_key(req.api_key.trim()) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = st
+        .ledger
+        .set_chat_provider_config(mode_norm, &req.endpoint_url, &req.model_name)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response();
+    }
+    let cfg = st
+        .ledger
+        .get_chat_provider_config(st.vault.has_custom_chat_api_key());
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "chat_provider_updated",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    let state_json = st.build_state_json().await.ok();
+    Json(json!({
+        "ok": true,
+        "chat_provider": cfg,
+        "state": state_json
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatProviderTestReq {
+    #[serde(default)]
+    endpoint_url: String,
+    #[serde(default)]
+    model_name: String,
+    #[serde(default)]
+    api_key: String,
+}
+
+async fn api_chat_provider_test(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<ChatProviderTestReq>,
+) -> Response {
+    let ep = req.endpoint_url.trim();
+    let mdl = req.model_name.trim();
+    if ep.is_empty() || (!ep.starts_with("http://") && !ep.starts_with("https://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Enter a valid http:// or https:// endpoint URL first."
+            })),
+        )
+            .into_response();
+    }
+    if mdl.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Enter the model name served by your custom chat endpoint first."
+            })),
+        )
+            .into_response();
+    }
+    let clean_inline = sanitize_api_credential(&req.api_key);
+    let effective_key = if !clean_inline.is_empty() {
+        Some(clean_inline)
+    } else {
+        st.vault.get_custom_chat_api_key().ok().flatten()
+    };
+    match st
+        .brain
+        .test_custom_chat_connection(ep, mdl, effective_key.as_deref())
+        .await
+    {
+        Ok((reply_preview, latency_ms)) => Json(json!({
+            "ok": true,
+            "latency_ms": latency_ms,
+            "reply_preview": reply_preview,
+            "message": format!("Connected cleanly to {mdl} ({latency_ms} ms).")
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_profile_update(
     State(st): State<Arc<AppState>>,
     Json(req): Json<UpdateProfileRequest>,
@@ -1192,21 +1448,7 @@ async fn api_profile_update(
             .into_response();
     }
 
-    // Gate 3: Practice Lab budget allocation requires a verified Binance Testnet API key
-    if req.practice_budget_usd.is_some() && !has_testnet {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "code": "TESTNET_KEY_REQUIRED",
-                "required_provider": "binance_testnet",
-                "error": "Connect a verified Binance Testnet API key before setting Practice Lab capital."
-            })),
-        )
-            .into_response();
-    }
-
-    // Gate 4: Autonomous mode strictly locks manual guardrail sliders server-side!
+    // Gate 3: Autonomous mode strictly locks manual guardrail sliders server-side!
     if prev_onboarding && target_ai_mode == "autonomous" {
         if let Some(ref old) = prev {
             let slider_changed = req
@@ -1240,8 +1482,13 @@ async fn api_profile_update(
         }
     }
 
-    // Gate 5: Arming automation without a matching verified API key fails closed
+    // Gate 4: Arming automation without a matching verified API key fails closed;
+    // switching from Testnet to Official Binance always defaults to paused unless explicitly armed.
     let mut effective_req = req.clone();
+    if env_switched && target_env == "live" && req.bot_paused != Some(false) {
+        target_paused = true;
+        effective_req.bot_paused = Some(true);
+    }
     if target_ai_mode == "advisory" {
         target_paused = true;
         effective_req.bot_paused = Some(true);
@@ -1264,30 +1511,6 @@ async fn api_profile_update(
         }
         target_paused = true;
         effective_req.bot_paused = Some(true);
-    }
-
-    // Gate 5b: Validate & apply Practice Lab budget against real Testnet account balance BEFORE persisting profile
-    if let Some(budget_usd) = req.practice_budget_usd {
-        if let Ok(lab) = TestnetLab::open(st.vault.vault_dir()) {
-            let fx = st.brain.cached_fx_or_default();
-            let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-            if let Err(err_msg) = lab.set_practice_budget_for_account(
-                &st.vault,
-                &st.ledger,
-                budget_usd,
-                usd_to_aed,
-            ) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "ok": false,
-                        "code": "TESTNET_BUDGET_REJECTED",
-                        "error": err_msg
-                    })),
-                )
-                    .into_response();
-            }
-        }
     }
 
     match st.ledger.update_profile(&effective_req) {
@@ -1382,17 +1605,6 @@ async fn api_profile_update(
                     };
                     diffs.push(format!(
                         "AI mode changed from {old_ai_label} to {ai_label}"
-                    ));
-                }
-                if (old.practice_budget_usd - p.practice_budget_usd).abs() >= 1.0 {
-                    let fx = st.brain.cached_fx_or_default();
-                    let rate = *fx.rates.get(&p.display_currency).unwrap_or(&1.0);
-                    diffs.push(format!(
-                        "Practice Lab budget resized from {:.0} {} to {:.0} {}",
-                        old.practice_budget_usd * rate,
-                        p.display_currency,
-                        p.practice_budget_usd * rate,
-                        p.display_currency
                     ));
                 }
                 if old.bot_paused != p.bot_paused {
@@ -2488,7 +2700,7 @@ async fn api_vault_store(
         let sec_ok = req
             .api_secret
             .as_deref()
-            .map(|s| s.trim().len() >= 12)
+            .map(|s| sanitize_api_credential(s).len() >= 12)
             .unwrap_or(false);
         if !sec_ok {
             let mut checks = ApiVerificationChecks::all_pending(
@@ -2511,6 +2723,13 @@ async fn api_vault_store(
                 .into_response();
         }
     }
+    let cur_env_before = st
+        .ledger
+        .get_profile()
+        .map(|p| p.account_environment)
+        .unwrap_or_else(|_| "testnet".to_string());
+    let had_matching_before = has_matching_binance_key(&st.vault, &cur_env_before);
+
     match st
         .vault
         .store_secret_checked(
@@ -2526,6 +2745,23 @@ async fn api_vault_store(
             let is_binance_active = matches!(prov_norm.as_str(), "binance" | "binance_testnet")
                 && res.handle.status == "ACTIVE_AIRGAPPED";
             let is_testnet_prov = prov_norm == "binance_testnet";
+            let stored_env = if is_testnet_prov { "testnet" } else { "live" };
+
+            // If the user had no key for their current environment (Explore Mode) and just connected
+            // a valid Binance key, automatically align account_environment so Explore Mode exits cleanly
+            // while keeping live trading strictly paused until explicit double-confirmation.
+            if is_binance_active && !had_matching_before && cur_env_before != stored_env {
+                let align_req = UpdateProfileRequest {
+                    account_environment: Some(stored_env.to_string()),
+                    bot_paused: if stored_env == "live" {
+                        Some(true)
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                };
+                let _ = st.ledger.update_profile(&align_req);
+            }
 
             // Immediately sync verified live balances into the ledger so Step 4 shows real holdings & budgets!
             let mut synced_snap_view: Option<AccountSnapshotView> = None;
@@ -2540,7 +2776,7 @@ async fn api_vault_store(
                     let now_iso = Utc::now().to_rfc3339();
                     st.record_auto_sync(
                         true,
-                        if is_testnet_prov { "testnet" } else { "live" },
+                        stored_env,
                         "synced",
                         &format!("Synced {pos_n} active Spot holdings cleanly."),
                         Some(&now_iso),
@@ -2553,7 +2789,6 @@ async fn api_vault_store(
                     &reds,
                 ));
             } else if is_binance_active {
-                let stored_env = if is_testnet_prov { "testnet" } else { "live" };
                 let cur_env = st
                     .ledger
                     .get_profile()
@@ -2806,6 +3041,16 @@ async fn api_chat_post(
     };
 
     if secret_intercepted {
+        if !handle_ids.is_empty() {
+            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "vault_update",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+        }
         st.broadcast_event(json!({
             "type": "chat_redaction",
             "count": intercept.redacted_count,
@@ -2960,6 +3205,16 @@ async fn api_chat_stream(
     };
 
     if secret_intercepted {
+        if !handle_ids.is_empty() {
+            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "vault_update",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+        }
         st.broadcast_event(json!({
             "type": "chat_redaction",
             "count": intercept.redacted_count,
@@ -3283,12 +3538,10 @@ async fn handle_ws(mut socket: WebSocket, st: Arc<AppState>) {
     }
 }
 
-async fn api_testnet_status(State(st): State<Arc<AppState>>) -> Response {
+async fn api_engine_status(State(st): State<Arc<AppState>>) -> Response {
     let fx = st.brain.cached_fx_or_default();
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-    match TestnetLab::open(st.vault.vault_dir())
-        .and_then(|lab| lab.status_with_context(&st.ledger, &st.vault, usd_to_aed))
-    {
+    match SpotEngine::status(&st.ledger, &st.vault, usd_to_aed) {
         Ok(status) => (StatusCode::OK, Json(json!(status))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3298,59 +3551,69 @@ async fn api_testnet_status(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
-    let has_testnet = st
-        .vault
-        .has_binance_keys_by_network()
-        .map(|(t, _)| t)
-        .unwrap_or(false);
-    if !has_testnet {
+async fn api_engine_cycle(State(st): State<Arc<AppState>>) -> Response {
+    let profile = st.ledger.get_profile().unwrap_or_default();
+    if !has_matching_binance_key(&st.vault, &profile.account_environment) {
+        let (required_provider, network_label) = if profile.account_environment == "live" {
+            ("binance", "Official Binance")
+        } else {
+            ("binance_testnet", "Binance Testnet")
+        };
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
-                "code": "TESTNET_KEY_REQUIRED",
-                "required_provider": "binance_testnet",
-                "error": "Connect a verified Binance Testnet API key before running Practice Lab cycles."
+                "code": "API_KEY_REQUIRED",
+                "required_provider": required_provider,
+                "account_environment": profile.account_environment,
+                "error": format!("Connect a verified {network_label} API key before running an Aras AI execution cycle.")
             })),
         )
             .into_response();
     }
-    let _guard = st.lab_cycle_gate.lock().await;
-    let lab = match TestnetLab::open(st.vault.vault_dir()) {
-        Ok(l) => l,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e })),
-            )
-                .into_response()
-        }
-    };
-    match lab.run_cycle(&st.ledger, &st.vault, &st.brain).await {
+    let _guard = st.engine_cycle_gate.lock().await;
+    match SpotEngine::run_cycle(&st.ledger, &st.vault, &st.brain).await {
         Ok(status) => {
             let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
             st.brain.invalidate_briefing_cache();
+            let env_label = if status.account_environment == "live" {
+                "Official Binance"
+            } else {
+                "Binance Testnet"
+            };
             let note = format!(
-                "Practice Lab cycle #{} completed ({} mode, Gen {}): Evolving {:+.2}% ({} open) vs Frozen {:+.2}% and BTC {:+.2}%.",
+                "Spot cycle #{} completed on {} ({}, Gen {}): {} open positions, {} orders executed, {} Shariah RED holdings.",
                 status.cycles_completed,
-                status.ai_mode,
-                status.evolution_generation,
-                status.evolving.return_pct,
-                status.evolving.open_positions,
-                status.frozen_twin.return_pct,
-                status.btc_buy_hold_return_pct
+                env_label,
+                status.execution_state,
+                status.evolution.generation,
+                status.active_positions_count,
+                status.orders_executed,
+                status.held_red_count
             );
             st.broadcast_event(json!({
                 "type": "aras_proactive_note",
-                "trigger": "testnet_cycle",
+                "trigger": "engine_cycle",
                 "content": note,
                 "ts_iso": Utc::now().to_rfc3339()
             }));
-            st.broadcast_event(json!({ "type": "state_updated", "reason": "testnet_cycle" }));
-            (StatusCode::OK, Json(json!(status))).into_response()
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "engine_cycle",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "status": status,
+                    "state": state_json
+                })),
+            )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3360,23 +3623,14 @@ async fn api_testnet_cycle(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
-    let _guard = st.lab_cycle_gate.lock().await;
-    let lab = match TestnetLab::open(st.vault.vault_dir()) {
-        Ok(l) => l,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e })),
-            )
-                .into_response()
-        }
-    };
+async fn api_strategy_evolve(State(st): State<Arc<AppState>>) -> Response {
+    let _guard = st.engine_cycle_gate.lock().await;
     let fx = st.brain.cached_fx_or_default();
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-    match lab.run_evolution_pass(&st.ledger, &st.vault, &st.brain).await {
-        Ok(report) => match lab.status_with_context(&st.ledger, &st.vault, usd_to_aed) {
+    match SpotEngine::run_evolution_pass(&st.ledger, &st.vault, &st.brain).await {
+        Ok(report) => match SpotEngine::status(&st.ledger, &st.vault, usd_to_aed) {
             Ok(status) => {
+                st.brain.invalidate_briefing_cache();
                 st.broadcast_event(json!({
                     "type": "state_changed",
                     "reason": "strategy_evolution",
@@ -3401,6 +3655,60 @@ async fn api_testnet_evolve(State(st): State<Arc<AppState>>) -> Response {
             )
                 .into_response(),
         },
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
+    let profile = st.ledger.get_profile().unwrap_or_default();
+    if !has_matching_binance_key(&st.vault, &profile.account_environment) {
+        let (required_provider, network_label) = if profile.account_environment == "live" {
+            ("binance", "Official Binance")
+        } else {
+            ("binance_testnet", "Binance Testnet")
+        };
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "API_KEY_REQUIRED",
+                "required_provider": required_provider,
+                "account_environment": profile.account_environment,
+                "error": format!("Connect a verified {network_label} API key before unwinding non-compliant holdings.")
+            })),
+        )
+            .into_response();
+    }
+    let _guard = st.engine_cycle_gate.lock().await;
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    match SpotEngine::unwind_all_red_holdings(&st.ledger, &st.vault, &st.brain).await {
+        Ok((unwound, skipped)) => {
+            st.brain.invalidate_briefing_cache();
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "shariah_red_unwind",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let status = SpotEngine::status(&st.ledger, &st.vault, usd_to_aed).ok();
+            let state_json = st.build_state_json().await.ok();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "unwound_count": unwound.len(),
+                    "unwound": unwound,
+                    "skipped": skipped,
+                    "status": status,
+                    "state": state_json
+                })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e })),
@@ -3457,7 +3765,10 @@ mod tests {
         });
 
         let base = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
 
         // 1. Health, Version & Original PNG Logo
         let health: Value = client
@@ -3673,8 +3984,8 @@ mod tests {
         let csv_body = csv_resp.text().await.map_err(|e| e.to_string())?;
         assert!(csv_body.starts_with("id,timestamp_utc,layer,type,symbol"));
 
-        // 8. API Key Activation Guardrails, CMM Trained Embedded Weights & Personalization Memory
-        assert_eq!(health["db_schema_version"], 6);
+        // 8. API Key Activation Guardrails, CMM + JEPA Trained Embedded Weights & BYO Chat Provider
+        assert_eq!(health["db_schema_version"], 9);
         let cmm_resp: Value = client
             .get(format!("{base}/api/cmm/status"))
             .send()
@@ -3684,6 +3995,51 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(cmm_resp["cmm"]["trained"], true);
+
+        let jepa_resp: Value = client
+            .get(format!("{base}/api/jepa/status"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(jepa_resp["ok"], true);
+        assert!(jepa_resp["jepa"]["param_count"].as_u64().unwrap_or(0) > 10_000);
+        assert_eq!(
+            jepa_resp["jepa"]["regime"]["probabilities"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(4)
+        );
+
+        let cp_save: Value = client
+            .post(format!("{base}/api/chat/provider"))
+            .json(&json!({
+                "mode": "custom",
+                "endpoint_url": "http://127.0.0.1:11434/v1",
+                "model_name": "llama3.1:8b",
+                "api_key": "sk-test-secret-never-echo-99999"
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(cp_save["ok"], true);
+        assert_eq!(cp_save["chat_provider"]["mode"], "custom");
+        assert_eq!(cp_save["chat_provider"]["has_api_key"], true);
+        assert!(
+            !cp_save.to_string().contains("sk-test-secret-never-echo"),
+            "custom chat API key must NEVER be echoed in JSON responses"
+        );
+        // Reset back to builtin default for remaining chat tests
+        let _ = client
+            .post(format!("{base}/api/chat/provider"))
+            .json(&json!({ "mode": "builtin", "clear_api_key": true }))
+            .send()
+            .await;
 
         // Activating automation without any API key+secret MUST return 400 API_KEY_REQUIRED
         let unpause_fail = client
@@ -3730,27 +4086,31 @@ mod tests {
         assert!(state_before_key["autonomous_state"]["recommended_coins"].is_array());
         assert_eq!(state_before_key["account_snapshot"]["connected"], false);
 
-        // Round 3 Server-Side Gates without API key:
-        // a) Practice Lab cycle MUST fail closed with TESTNET_KEY_REQUIRED
-        let lab_cycle_fail = client
-            .post(format!("{base}/api/testnet/cycle"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(lab_cycle_fail.status().as_u16(), 400);
-        let lab_cycle_err: Value = lab_cycle_fail.json().await.map_err(|e| e.to_string())?;
-        assert_eq!(lab_cycle_err["code"], "TESTNET_KEY_REQUIRED");
+        assert!(state_before_key.get("testnet_lab").is_none());
+        assert_eq!(state_before_key["spot_engine"]["execution_state"], "awaiting_api_key");
+        assert_eq!(state_before_key["performance"]["shariah_compliant_100pct"], true);
+        assert_eq!(state_before_key["performance"]["held_red_count"], 0);
 
-        // b) Setting Practice Lab budget without Testnet key MUST fail closed
-        let budget_fail = client
-            .post(format!("{base}/api/profile"))
-            .json(&json!({ "practice_budget_usd": 5000.0 }))
+        // Unified SpotEngine Server-Side Gates without API key:
+        // a) Execution cycle MUST fail closed with API_KEY_REQUIRED
+        let engine_cycle_fail = client
+            .post(format!("{base}/api/engine/cycle"))
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        assert_eq!(budget_fail.status().as_u16(), 400);
-        let budget_err: Value = budget_fail.json().await.map_err(|e| e.to_string())?;
-        assert_eq!(budget_err["code"], "TESTNET_KEY_REQUIRED");
+        assert_eq!(engine_cycle_fail.status().as_u16(), 400);
+        let engine_cycle_err: Value = engine_cycle_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(engine_cycle_err["code"], "API_KEY_REQUIRED");
+
+        // b) Shariah RED unwind without matching API key MUST fail closed with API_KEY_REQUIRED
+        let unwind_fail = client
+            .post(format!("{base}/api/shariah/unwind-red"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unwind_fail.status().as_u16(), 400);
+        let unwind_err: Value = unwind_fail.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(unwind_err["code"], "API_KEY_REQUIRED");
 
         // c) Switching account_environment to Live without Live key MUST fail closed
         let env_fail = client

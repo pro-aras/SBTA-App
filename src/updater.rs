@@ -255,11 +255,13 @@ pub async fn check_live_release_manifest(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| RELEASE_MANIFEST_URL.to_string());
-    let http = reqwest::Client::builder()
+    let mut http_b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
-        .user_agent("SBTADesktop/3.2")
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .user_agent("SBTADesktop/3.2");
+    if !crate::binance::use_env_proxy_opt_in() {
+        http_b = http_b.no_proxy();
+    }
+    let http = http_b.build().unwrap_or_else(|_| reqwest::Client::new());
 
     if let Ok(resp) = http.get(&url).send().await {
         if resp.status().is_success() {

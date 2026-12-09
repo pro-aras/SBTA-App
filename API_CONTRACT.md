@@ -582,13 +582,31 @@ Snapshots SQLite (`ledger.sqlite3.bak`), verifies Ed25519 signature, performs at
 
 ---
 
-## 11. WebSocket Real-Time Stream
+## 11. Unified 1x Halal Spot Execution & Strategy Discovery
+
+### `GET /api/engine/status`
+Returns the `SpotEngineStatus` snapshot (also included under `spot_engine` in `GET /api/state`): active `account_environment` (`testnet` or `live`), `execution_state` (`awaiting_api_key`, `advisory_only`, `paused`, `daily_stop_paused`, `drawdown_paused`, `active_guarded`), `cycles_completed`, `orders_executed`, `red_unwound_count`, `held_red_count`, `account_equity_usd`, `free_cash_usd`, `active_positions_count`, `cooldown_symbols`, `recent_lessons`, and `evolution` archive summary.
+
+### `POST /api/engine/cycle`
+Runs one guarded 1x Halal Spot cycle directly against the connected Binance account (`testnet.binance.vision` when `account_environment == "testnet"`, `api.binance.com` when `account_environment == "live"`). Returns `400 API_KEY_REQUIRED` if no matching verified key is stored. Every executed buy, sell, and Shariah unwind records directly in `ledger.sqlite3` with `0.0000` reconciliation discrepancy.
+
+### `POST /api/strategy/evolve`
+Runs a `720`-bar (`30d`) 3-fold purged walk-forward strategy discovery pass with circular-shift null controls (`p_holm < 0.05`) and persists the updated archive in `ledger.sqlite3`.
+**Response**: `{ "ok": true, "promoted": <usize>, "report": <EvolutionRunReport>, "status": <SpotEngineStatus>, "state": <GET /api/state> }`
+
+### `POST /api/shariah/unwind-red`
+Places Spot market sell orders on the connected Binance account to unwind held Shariah `RED` positions into `USDT`, recording any post-flip gain above cost basis into `purification_owed_subfils` and reporting any exchange-halted/non-tradable symbols under `skipped`. Returns `400 API_KEY_REQUIRED` if no matching verified key is stored.
+**Response**: `{ "ok": true, "unwound_count": <usize>, "unwound": [...], "skipped": [...], "status": <SpotEngineStatus>, "state": <GET /api/state> }`
+
+---
+
+## 12. WebSocket Real-Time Stream
 
 ### `GET /ws` (`ws://127.0.0.1:<port>/ws`)
 - **Server -> Client JSON frames**:
-  - `{ "type": "hello", "version": "2.0.0", "port": 8795, "ts_iso": "..." }`
+  - `{ "type": "hello", "version": "3.2.2", "port": 8795, "ts_iso": "..." }`
   - `{ "type": "pulse", "ts_iso": "...", "discrepancy_aed": "0.0000", "next_pulse_in_sec": 60, "positions_count": 2 }`
-  - `{ "type": "state_changed", "reason": "ledger_entry|takeover|compliance_flip|vault_update|sleep_run|update_applied", "ts_iso": "..." }`
+  - `{ "type": "state_changed", "reason": "ledger_entry|takeover|compliance_flip|shariah_red_unwind|engine_cycle|strategy_evolution|vault_update|sleep_run|update_applied", "ts_iso": "..." }`
   - `{ "type": "chat_redaction", "count": 1, "handles": ["vlt_binance_01"], "ts_iso": "..." }`
   - `{ "type": "compliance_flip", "symbol": "ETHUSDT", "outcome": "impure_gain_purified", "purification_routed_aed": "400.0000", "ts_iso": "..." }`
 - **Client -> Server JSON frames**:

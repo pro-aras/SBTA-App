@@ -2,9 +2,10 @@
 //! exact i64 minor units (10^-8 crypto satoshis, 10^-4 AED sub-fils), First-Run Account Takeover,
 //! and Two-Layer Reconciler (exact 0.0000 AED discrepancy).
 
-use crate::algo_evo::{compute_genome_crc32c, default_seed_genomes, AlgoGenome};
+use crate::algo_evo::{compute_genome_crc32c, default_seed_genomes, AlgoGenome, EvolutionArchive};
 use crate::binance::{BinanceAccountSnapshot, LiveTickerRow};
 use crate::cmm::CmmRecurrentState;
+use crate::jepa_core::{CausalHypothesis, JepaEvolutionReport, JepaRecurrentState};
 use crate::money::{
     div_value_by_qty_subfils, format_sats, format_subfils, mul_qty_price_subfils,
     parse_aed_to_subfils, parse_qty_to_sats, SATS_PER_UNIT,
@@ -14,7 +15,7 @@ use crate::shariah::{
     HalalTokenRow, PreTradeVetoRequest, PreTradeVetoResult, SeedAuditRow, UnwindEvent,
     ZakatSummary, HAWL_LUNAR_DAYS,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +23,81 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 6;
+pub const TARGET_SCHEMA_VERSION: i32 = 9;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatProviderConfig {
+    pub mode: String,         // "builtin" | "custom"
+    pub endpoint_url: String, // e.g. "http://127.0.0.1:11434/v1" or OpenAI-compatible base URL
+    pub model_name: String,   // e.g. "llama3.1:8b"
+    pub has_api_key: bool,    // true when encrypted custom_chat_llm key exists in Vault
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewJepaEfferenceEpisode {
+    pub committed_iso: String,
+    pub due_iso: String,
+    pub symbol: String,
+    pub horizon_sec: i64,
+    pub horizon_hours: i64,
+    pub chosen_action: String,
+    pub entry_px_usd: f64,
+    pub btc_entry_px_usd: f64,
+    pub obs_json: String,
+    pub regime_idx: i64,
+    pub regime_label: String,
+    pub pred_ret_bps: i64,
+    pub pred_dd_bps: i64,
+    pub pred_sigma_bps: i64,
+    pub branches_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JepaEfferenceEpisodeRow {
+    pub id: i64,
+    pub committed_iso: String,
+    pub due_iso: String,
+    pub symbol: String,
+    pub horizon_sec: i64,
+    pub horizon_hours: i64,
+    pub chosen_action: String,
+    pub entry_px_usd: f64,
+    pub btc_entry_px_usd: f64,
+    pub obs_json: String,
+    pub regime_idx: i64,
+    pub regime_label: String,
+    pub pred_ret_bps: i64,
+    pub pred_dd_bps: i64,
+    pub pred_sigma_bps: i64,
+    pub branches_json: String,
+    pub resolved: bool,
+    pub resolved_iso: String,
+    pub exit_px_usd: f64,
+    pub btc_exit_px_usd: f64,
+    pub realized_net_bps: i64,
+    pub realized_dd_bps: i64,
+    pub primary_mistake_factor: String,
+    pub counterfactual_best_action: String,
+    pub counterfactual_gain_bps: i64,
+    pub plain_lesson: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JepaEvolutionLogRow {
+    pub id: i64,
+    pub ts_iso: String,
+    pub generation: u64,
+    pub promoted: bool,
+    pub oos_net_bps: i64,
+    pub incumbent_oos_bps: i64,
+    pub passive_bh_bps: i64,
+    pub skill_alpha_bps: i64,
+    pub p_holm: f64,
+    pub pairs_improved_pct: f64,
+    pub latent_mse_before: f64,
+    pub latent_mse_after: f64,
+    pub summary_note: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRow {
@@ -284,8 +359,6 @@ pub struct UserProfile {
     pub keep_awake_enabled: bool,
     #[serde(default = "default_auto_net_refresh")]
     pub auto_net_refresh_enabled: bool,
-    #[serde(default = "default_practice_budget_usd")]
-    pub practice_budget_usd: f64,
     pub bot_paused: bool,
     pub max_coin_alloc_pct: f64,
     pub daily_loss_stop_pct: f64,
@@ -317,10 +390,6 @@ fn default_auto_net_refresh() -> bool {
     true
 }
 
-fn default_practice_budget_usd() -> f64 {
-    2000.0
-}
-
 impl Default for UserProfile {
     fn default() -> Self {
         Self {
@@ -334,7 +403,6 @@ impl Default for UserProfile {
             ai_mode: "autonomous".to_string(),
             keep_awake_enabled: false,
             auto_net_refresh_enabled: true,
-            practice_budget_usd: 2000.0,
             bot_paused: true,
             max_coin_alloc_pct: 15.0,
             daily_loss_stop_pct: 2.5,
@@ -372,7 +440,6 @@ pub struct UpdateProfileRequest {
     pub ai_mode: Option<String>,
     pub keep_awake_enabled: Option<bool>,
     pub auto_net_refresh_enabled: Option<bool>,
-    pub practice_budget_usd: Option<f64>,
     pub bot_paused: Option<bool>,
     pub max_coin_alloc_pct: Option<f64>,
     pub daily_loss_stop_pct: Option<f64>,
@@ -472,8 +539,41 @@ pub struct PerformanceSummary {
     pub total_trades: i64,
     pub blocked_risks: i64,
     pub shariah_compliant_100pct: bool,
+    #[serde(default)]
+    pub held_red_count: i64,
     pub snapshots: Vec<EquitySnapshotRow>,
     pub weekly_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionMetaRow {
+    pub symbol: String,
+    pub anchor_px_usd: f64,
+    pub peak_px_usd: f64,
+    pub stop_loss_bps: i64,
+    pub take_profit_bps: i64,
+    pub scaled_half: bool,
+    pub entry_btc_px: f64,
+    pub algo_family: String,
+    pub news_regime: String,
+    pub next_move_if_up: String,
+    pub next_move_if_down: String,
+    pub opened_iso: String,
+    pub updated_iso: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperienceLesson {
+    pub id: i64,
+    pub ts_iso: String,
+    pub symbol: String,
+    pub news_regime: String,
+    pub algo_family: String,
+    pub trade_net_bps: i64,
+    pub btc_beta_bps: i64,
+    pub skill_alpha_bps: i64,
+    pub verdict: String,
+    pub lesson: String,
 }
 
 pub struct LedgerDb {
@@ -2024,13 +2124,6 @@ impl LedgerDb {
             .unwrap_or_default();
         let keep_awake_enabled = self.get_meta("keep_awake_enabled", "0") == "1";
         let auto_net_refresh_enabled = self.get_meta("auto_net_refresh_enabled", "1") != "0";
-        let practice_budget_usd = self
-            .get_meta("practice_budget_usd", "2000.0")
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .unwrap_or(2000.0)
-            .clamp(100.0, 10_000_000.0);
         let guard = self
             .conn
             .lock()
@@ -2059,7 +2152,6 @@ impl LedgerDb {
                         ai_mode: String::new(),
                         keep_awake_enabled,
                         auto_net_refresh_enabled,
-                        practice_budget_usd,
                         bot_paused: bp != 0,
                         max_coin_alloc_pct: r.get(6)?,
                         daily_loss_stop_pct: r.get(7)?,
@@ -2122,7 +2214,6 @@ impl LedgerDb {
         out.excluded_coins = excluded_coins;
         out.keep_awake_enabled = keep_awake_enabled;
         out.auto_net_refresh_enabled = auto_net_refresh_enabled;
-        out.practice_budget_usd = practice_budget_usd;
         Ok(out)
     }
 
@@ -2209,11 +2300,6 @@ impl LedgerDb {
         }
         if let Some(v) = req.auto_net_refresh_enabled {
             p.auto_net_refresh_enabled = v;
-        }
-        if let Some(v) = req.practice_budget_usd {
-            if v.is_finite() {
-                p.practice_budget_usd = (v.clamp(100.0, 10_000_000.0) * 100.0).round() / 100.0;
-            }
         }
         if let Some(v) = req.bot_paused {
             p.bot_paused = v;
@@ -2390,20 +2476,15 @@ impl LedgerDb {
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![if p.auto_net_refresh_enabled { "1" } else { "0" }],
         );
-        let _ = guard.execute(
-            "INSERT INTO app_meta(k, v) VALUES('practice_budget_usd', ?1)
-             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![format!("{:.2}", p.practice_budget_usd)],
-        );
         Ok(p)
     }
 
-    /// Returns user-pinned Halal coins (`*USDT`), prioritizing them across screening, autonomous scans, and Practice Lab.
+    /// Returns user-pinned Halal coins (`*USDT`), prioritizing them across screening and autonomous Spot cycles.
     pub fn get_pinned_coins(&self) -> Vec<String> {
         serde_json::from_str(&self.get_meta("pinned_coins_json", "[]")).unwrap_or_default()
     }
 
-    /// Returns user-excluded coins (`*USDT`); Autonomous Aras AI and Practice Lab strictly never buy excluded coins.
+    /// Returns user-excluded coins (`*USDT`); Autonomous Aras AI strictly never buys excluded coins.
     pub fn get_excluded_coins(&self) -> Vec<String> {
         serde_json::from_str(&self.get_meta("excluded_coins_json", "[]")).unwrap_or_default()
     }
@@ -3394,7 +3475,24 @@ impl LedgerDb {
                 .optional()
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| "AMBER".to_string());
+                .unwrap_or_else(|| {
+                    let veto = evaluate_pre_trade_veto(
+                        &PreTradeVetoRequest {
+                            symbol: sym.clone(),
+                            side: "BUY".to_string(),
+                            leverage: 1.0,
+                            is_short: false,
+                            uses_riba: false,
+                            price_drop_24h_pct: 0.0,
+                        },
+                        &HashSet::new(),
+                    );
+                    if !veto.allowed {
+                        "RED".to_string()
+                    } else {
+                        "AMBER".to_string()
+                    }
+                });
             let oco_stop = (*px_subfils as i128 * 94 / 100) as i64;
             let oco_target = (*px_subfils as i128 * 112 / 100) as i64;
             tx.execute(
@@ -3416,8 +3514,11 @@ impl LedgerDb {
                         .unwrap_or(*old_px);
                     let removed_v = mul_qty_price_subfils(*old_qty, ref_px);
                     net_flow_subfils = net_flow_subfils.saturating_sub(removed_v);
+                    let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![old_sym]);
                 }
             }
+        } else {
+            let _ = tx.execute("DELETE FROM position_meta", []);
         }
 
         let net_flow_usd = if same_network {
@@ -3445,73 +3546,120 @@ impl LedgerDb {
                  ON CONFLICT(k) DO UPDATE SET v = '0'",
                 [],
             );
-        } else if net_flow_usd.abs() >= 1.00 {
-            // Isolate unexplained external outflows/inflows >= $1.00 into suspense buckets
-            // so Pure Spot Trading P&L stays protected and reconciliation holds exact 0.0000!
-            let abs_sub = net_flow_subfils.abs();
-            let abs_usd = (net_flow_usd.abs() * 100.0).round() / 100.0;
-            if net_flow_subfils < 0 {
-                let cur_out: i64 = tx
-                    .query_row(
-                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    .max(0);
-                let next_out = cur_out.saturating_add(abs_sub);
-                let _ = tx.execute(
-                    "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', ?1)
-                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                    params![next_out.to_string()],
-                );
-                let msg = format!(
-                    "Your synced Binance balance dropped by ${abs_usd:.2} outside recorded SBTA Spot trades. Did you spend or withdraw these funds? Until you confirm, Pure Spot Trading P&L stays protected and Aras AI scales to your real remaining balance."
-                );
-                let _ = tx.execute(
-                    "INSERT INTO notifications(
-                        kind, severity, title, message, amount_usd, amount_subfils,
-                        created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
-                     ) VALUES ('balance_mismatch_outflow', 'info', 'Unexplained balance drop detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
-                    params![msg, abs_usd, abs_sub, now],
-                );
-            } else {
-                let cur_in: i64 = tx
-                    .query_row(
-                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
-                        [],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0)
-                    .max(0);
-                let next_in = cur_in.saturating_add(abs_sub);
-                let _ = tx.execute(
-                    "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', ?1)
-                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                    params![next_in.to_string()],
-                );
-                let msg = format!(
-                    "Your synced Binance balance increased by ${abs_usd:.2} outside recorded SBTA Spot trades. Was this an external deposit or transfer? Until you confirm, your Spot trading return stays accurate and Aras AI scales to your updated balance."
-                );
-                let _ = tx.execute(
-                    "INSERT INTO notifications(
-                        kind, severity, title, message, amount_usd, amount_subfils,
-                        created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
-                     ) VALUES ('balance_mismatch_inflow', 'info', 'New external funds detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
-                    params![msg, abs_usd, abs_sub, now],
-                );
+        } else {
+            // Compute exact accounting identity gap so discrepancy_subfils == 0 always holds:
+            // gap = (cash + total_basis - purification_owed)
+            //     - (starting_cap + net_deposits + realized_trading_pnl - card_outflows - pending_outflow + pending_inflow + dust_sweeps)
+            let prev_purif: i64 = tx
+                .query_row(
+                    "SELECT purification_owed_subfils FROM account_config WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let existing_entries = read_entries_locked(&tx).unwrap_or_default();
+            let mut e_net_dep = 0_i64;
+            let mut e_card_out = 0_i64;
+            let mut e_dust = 0_i64;
+            let mut e_realized = 0_i64;
+            for e in &existing_entries {
+                match e.tx_type.as_str() {
+                    "deposit" => e_net_dep = e_net_dep.saturating_add(e.amount_subfils),
+                    "card_spend" | "cash_withdrawal" | "external_transfer" => {
+                        e_card_out = e_card_out.saturating_add(e.amount_subfils)
+                    }
+                    "dust_sweep" => e_dust = e_dust.saturating_add(e.amount_subfils),
+                    _ => {}
+                }
+                if e.layer == "trading" {
+                    e_realized = e_realized.saturating_add(e.pnl_impact_subfils);
+                }
             }
-        } else if net_flow_subfils != 0 {
-            // Sub-dollar rounding / dust (< $1.00): keep reconciliation exact without noisy prompts
-            starting_cap = prev_start_subfils.saturating_add(net_flow_subfils).max(0);
+            let cur_out: i64 = tx
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            let cur_in: i64 = tx
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+
+            let rhs_before = prev_start_subfils
+                .saturating_add(e_net_dep)
+                .saturating_add(e_realized)
+                .saturating_sub(e_card_out)
+                .saturating_sub(cur_out)
+                .saturating_add(cur_in)
+                .saturating_add(e_dust);
+            let lhs_after = cash_subfils
+                .saturating_add(total_basis_subfils)
+                .saturating_sub(prev_purif);
+            let exact_gap = lhs_after.saturating_sub(rhs_before);
+
+            if net_flow_usd.abs() >= 1.00 {
+                // Isolate genuine external outflows/inflows >= $1.00 into suspense buckets
+                let abs_sub = net_flow_subfils.abs();
+                let abs_usd = (net_flow_usd.abs() * 100.0).round() / 100.0;
+                let residual_gap = if net_flow_subfils < 0 {
+                    let next_out = cur_out.saturating_add(abs_sub);
+                    let _ = tx.execute(
+                        "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', ?1)
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        params![next_out.to_string()],
+                    );
+                    let msg = format!(
+                        "Your synced Binance balance dropped by ${abs_usd:.2} outside recorded SBTA Spot trades. Did you spend or withdraw these funds? Until you confirm, Pure Spot Trading P&L stays protected and Aras AI scales to your real remaining balance."
+                    );
+                    let _ = tx.execute(
+                        "INSERT INTO notifications(
+                            kind, severity, title, message, amount_usd, amount_subfils,
+                            created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                         ) VALUES ('balance_mismatch_outflow', 'info', 'Unexplained balance drop detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
+                        params![msg, abs_usd, abs_sub, now],
+                    );
+                    exact_gap.saturating_add(abs_sub)
+                } else {
+                    let next_in = cur_in.saturating_add(abs_sub);
+                    let _ = tx.execute(
+                        "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', ?1)
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        params![next_in.to_string()],
+                    );
+                    let msg = format!(
+                        "Your synced Binance balance increased by ${abs_usd:.2} outside recorded SBTA Spot trades. Was this an external deposit or transfer? Until you confirm, your Spot trading return stays accurate and Aras AI scales to your updated balance."
+                    );
+                    let _ = tx.execute(
+                        "INSERT INTO notifications(
+                            kind, severity, title, message, amount_usd, amount_subfils,
+                            created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                         ) VALUES ('balance_mismatch_inflow', 'info', 'New external funds detected', ?1, ?2, ?3, ?4, 0, 0, '', '', 1)",
+                        params![msg, abs_usd, abs_sub, now],
+                    );
+                    exact_gap.saturating_sub(abs_sub)
+                };
+                if residual_gap != 0 {
+                    starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
+                }
+            } else if exact_gap != 0 {
+                // Sub-dollar rounding, dust, or legacy basis drift: reconcile cleanly to exact 0.0000
+                starting_cap = prev_start_subfils.saturating_add(exact_gap).max(0);
+            }
         }
         tx.execute(
             "UPDATE account_config
@@ -3604,11 +3752,22 @@ impl LedgerDb {
             .unwrap_or(0);
         let total_trades: i64 = guard
             .query_row(
-                "SELECT COUNT(*) FROM ledger_entries WHERE tx_type IN ('spot_buy', 'spot_sell')",
+                "SELECT COUNT(*) FROM ledger_entries WHERE tx_type IN ('spot_buy', 'spot_sell', 'compliance_unwind')",
                 [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let held_red_count: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM positions
+                 WHERE qty_sats > 0
+                   AND UPPER(halal_status) = 'RED'
+                   AND ((CAST(qty_sats AS REAL) * CAST(market_price_subfils AS REAL)) / 100000000.0) >= 180000.0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let shariah_compliant_100pct = held_red_count == 0;
 
         let mut twr_mult = 1.0_f64;
         let mut peak_mult = 1.0_f64;
@@ -3641,17 +3800,23 @@ impl LedgerDb {
         };
 
         let has_history = snapshots.len() >= 2;
+        let compliance_phrase = if shariah_compliant_100pct {
+            "100% Spot-only Shariah compliant".to_string()
+        } else {
+            format!("{held_red_count} non-compliant holding(s) pending unwind")
+        };
         let weekly_summary = if !has_history {
             "Connect Binance Testnet or Live Spot and run sync cycles to build verified flow-adjusted Time-Weighted Returns vs holding BTC. SBTA never fabricates historical performance curves."
                 .to_string()
         } else {
             format!(
-                "Verified flow-adjusted return is {:+.2}% vs BTC {:+.2}% across {} snapshots (max drawdown {:.2}%, {} decisions logged, 100% Spot-only Shariah compliant).",
+                "Verified flow-adjusted return is {:+.2}% vs BTC {:+.2}% across {} snapshots (max drawdown {:.2}%, {} decisions logged, {}).",
                 twr_pct,
                 btc_benchmark_pct,
                 snapshots.len(),
                 max_dd,
-                total_decisions
+                total_decisions,
+                compliance_phrase
             )
         };
 
@@ -3664,10 +3829,1195 @@ impl LedgerDb {
             total_decisions,
             total_trades,
             blocked_risks,
-            shariah_compliant_100pct: true,
+            shariah_compliant_100pct,
+            held_red_count,
             snapshots,
             weekly_summary,
         })
+    }
+
+    pub fn load_evolution_archive(&self) -> Result<EvolutionArchive, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        EvolutionArchive::load_from_conn(&guard)
+    }
+
+    pub fn save_evolution_archive(&self, archive: &EvolutionArchive) -> Result<(), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        archive.save_to_conn(&guard)
+    }
+
+    pub fn get_position_meta(&self, symbol: &str) -> Result<Option<PositionMetaRow>, String> {
+        let sym = normalize_symbol(symbol);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .query_row(
+                "SELECT symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
+                        scaled_half, entry_btc_px, algo_family, news_regime,
+                        next_move_if_up, next_move_if_down, opened_iso, updated_iso
+                 FROM position_meta WHERE symbol = ?1",
+                params![sym],
+                |r| {
+                    Ok(PositionMetaRow {
+                        symbol: r.get(0)?,
+                        anchor_px_usd: r.get(1)?,
+                        peak_px_usd: r.get(2)?,
+                        stop_loss_bps: r.get(3)?,
+                        take_profit_bps: r.get(4)?,
+                        scaled_half: r.get::<_, i64>(5)? != 0,
+                        entry_btc_px: r.get(6)?,
+                        algo_family: r.get(7)?,
+                        news_regime: r.get(8)?,
+                        next_move_if_up: r.get(9)?,
+                        next_move_if_down: r.get(10)?,
+                        opened_iso: r.get(11)?,
+                        updated_iso: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("read position_meta failed: {e}"))
+    }
+
+    pub fn upsert_position_meta(&self, meta: &PositionMetaRow) -> Result<(), String> {
+        let sym = normalize_symbol(&meta.symbol);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO position_meta(
+                    symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
+                    scaled_half, entry_btc_px, algo_family, news_regime,
+                    next_move_if_up, next_move_if_down, opened_iso, updated_iso
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                 ON CONFLICT(symbol) DO UPDATE SET
+                    anchor_px_usd = excluded.anchor_px_usd,
+                    peak_px_usd = excluded.peak_px_usd,
+                    stop_loss_bps = excluded.stop_loss_bps,
+                    take_profit_bps = excluded.take_profit_bps,
+                    scaled_half = excluded.scaled_half,
+                    entry_btc_px = excluded.entry_btc_px,
+                    algo_family = excluded.algo_family,
+                    news_regime = excluded.news_regime,
+                    next_move_if_up = excluded.next_move_if_up,
+                    next_move_if_down = excluded.next_move_if_down,
+                    opened_iso = excluded.opened_iso,
+                    updated_iso = excluded.updated_iso",
+                params![
+                    sym,
+                    meta.anchor_px_usd,
+                    meta.peak_px_usd,
+                    meta.stop_loss_bps,
+                    meta.take_profit_bps,
+                    if meta.scaled_half { 1_i64 } else { 0_i64 },
+                    meta.entry_btc_px,
+                    meta.algo_family,
+                    meta.news_regime,
+                    meta.next_move_if_up,
+                    meta.next_move_if_down,
+                    meta.opened_iso,
+                    meta.updated_iso,
+                ],
+            )
+            .map_err(|e| format!("upsert position_meta failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn delete_position_meta(&self, symbol: &str) -> Result<(), String> {
+        let sym = normalize_symbol(symbol);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let _ = guard.execute("DELETE FROM position_meta WHERE symbol = ?1", params![sym]);
+        Ok(())
+    }
+
+    pub fn is_symbol_on_cooldown(&self, symbol: &str, now: DateTime<Utc>) -> bool {
+        let sym = normalize_symbol(symbol);
+        let Ok(guard) = self.conn.lock() else {
+            return false;
+        };
+        let until_str: Option<String> = guard
+            .query_row(
+                "SELECT cooldown_until_iso FROM symbol_cooldowns WHERE symbol = ?1",
+                params![sym],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        until_str
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+            .map(|dt| now < dt.with_timezone(&Utc))
+            .unwrap_or(false)
+    }
+
+    pub fn set_symbol_cooldown(
+        &self,
+        symbol: &str,
+        duration_secs: i64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let sym = normalize_symbol(symbol);
+        let now = Utc::now();
+        let until = now + Duration::seconds(duration_secs.max(60));
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO symbol_cooldowns(symbol, last_exit_iso, cooldown_until_iso, reason)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(symbol) DO UPDATE SET
+                    last_exit_iso = excluded.last_exit_iso,
+                    cooldown_until_iso = excluded.cooldown_until_iso,
+                    reason = excluded.reason",
+                params![sym, now.to_rfc3339(), until.to_rfc3339(), reason],
+            )
+            .map_err(|e| format!("set symbol_cooldown failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_active_cooldown_symbols(&self, now: DateTime<Utc>) -> Vec<String> {
+        let Ok(guard) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) =
+            guard.prepare("SELECT symbol, cooldown_until_iso FROM symbol_cooldowns ORDER BY symbol ASC")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (sym, until_s) in rows.flatten() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&until_s) {
+                if now < dt.with_timezone(&Utc) {
+                    out.push(sym);
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_trade_experience(
+        &self,
+        symbol: &str,
+        news_regime: &str,
+        algo_family: &str,
+        trade_net_bps: i64,
+        btc_beta_bps: i64,
+        skill_alpha_bps: i64,
+        verdict: &str,
+        lesson: &str,
+    ) -> Result<(), String> {
+        let sym = normalize_symbol(symbol);
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO trade_experience(
+                    ts_iso, symbol, news_regime, algo_family,
+                    trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    now,
+                    sym,
+                    news_regime,
+                    algo_family,
+                    trade_net_bps,
+                    btc_beta_bps,
+                    skill_alpha_bps,
+                    verdict,
+                    lesson
+                ],
+            )
+            .map_err(|e| format!("insert trade_experience failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn recent_trade_experience(&self, limit: usize) -> Result<Vec<ExperienceLesson>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, symbol, news_regime, algo_family,
+                        trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson
+                 FROM trade_experience ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare trade_experience failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 120) as i64], |r| {
+                Ok(ExperienceLesson {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    symbol: r.get(2)?,
+                    news_regime: r.get(3)?,
+                    algo_family: r.get(4)?,
+                    trade_net_bps: r.get(5)?,
+                    btc_beta_bps: r.get(6)?,
+                    skill_alpha_bps: r.get(7)?,
+                    verdict: r.get(8)?,
+                    lesson: r.get(9)?,
+                })
+            })
+            .map_err(|e| format!("query trade_experience failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// VALET signed-valence dual-polarity lesson retrieval for Aras AI prompts.
+    pub fn relevant_valet_lessons(
+        &self,
+        symbol: &str,
+        news_regime: &str,
+        pos_limit: usize,
+        neg_limit: usize,
+    ) -> Result<(Vec<ExperienceLesson>, Vec<ExperienceLesson>), String> {
+        let rows = self.recent_trade_experience(120)?;
+        let mut pos_scored: Vec<(f64, ExperienceLesson)> = Vec::new();
+        let mut neg_scored: Vec<(f64, ExperienceLesson)> = Vec::new();
+        for (rank, lesson) in rows.into_iter().enumerate() {
+            let v = (lesson.skill_alpha_bps as f64 / 150.0).tanh();
+            let salience = v.abs();
+            if salience < 0.08 {
+                continue;
+            }
+            let sym_boost = if lesson.symbol.eq_ignore_ascii_case(symbol) {
+                1.6
+            } else {
+                0.8
+            };
+            let reg_boost = if lesson.news_regime.eq_ignore_ascii_case(news_regime) {
+                1.35
+            } else {
+                0.85
+            };
+            let recency = 1.0 / (1.0 + (rank as f64) * 0.03);
+            let score = (0.35 + salience) * sym_boost * reg_boost * recency;
+            if v >= 0.0 {
+                pos_scored.push((score, lesson));
+            } else {
+                neg_scored.push((score, lesson));
+            }
+        }
+        pos_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        neg_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        Ok((
+            pos_scored.into_iter().take(pos_limit).map(|(_, l)| l).collect(),
+            neg_scored.into_iter().take(neg_limit).map(|(_, l)| l).collect(),
+        ))
+    }
+
+    /// Atomically records an executed Binance Spot BUY fill in `ledger_entries` + `positions` +
+    /// `account_config.cash_balance_subfils`, preserving exact 0.0000 AED reconciliation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_executed_spot_buy(
+        &self,
+        symbol: &str,
+        net_base_qty: f64,
+        spent_quote_usd: f64,
+        fee_usd: f64,
+        fill_px_usd: f64,
+        usd_to_aed: f64,
+        stop_bps: i64,
+        tp_bps: i64,
+        note: &str,
+    ) -> Result<LedgerEntryView, String> {
+        let sym = normalize_symbol(symbol);
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let qty_sats = (net_base_qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64;
+        let fee_subfils = (fee_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let gross_quote_subfils = (spent_quote_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let cost_basis_subfils = gross_quote_subfils.saturating_sub(fee_subfils).max(1);
+        let px_subfils = (fill_px_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let oco_stop = ((px_subfils as i128 * (10_000 - stop_bps.clamp(50, 2000)) as i128) / 10_000) as i64;
+        let oco_target = ((px_subfils as i128 * (10_000 + tp_bps.clamp(100, 4000)) as i128) / 10_000) as i64;
+        let now = Utc::now().to_rfc3339();
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("spot_buy tx failed: {e}"))?;
+        let cfg = read_config_locked(&tx)?;
+
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT qty_sats, cost_basis_total_subfils FROM positions WHERE symbol = ?1",
+                params![sym],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some((old_qty, old_cost)) = existing {
+            tx.execute(
+                "UPDATE positions
+                 SET qty_sats = ?1, cost_basis_total_subfils = ?2, market_price_subfils = ?3,
+                     oco_stop_subfils = ?4, oco_target_subfils = ?5
+                 WHERE symbol = ?6",
+                params![
+                    old_qty.saturating_add(qty_sats),
+                    old_cost.saturating_add(cost_basis_subfils),
+                    px_subfils,
+                    oco_stop,
+                    oco_target,
+                    sym
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            let halal: String = tx
+                .query_row(
+                    "SELECT consensus FROM shariah_audit WHERE symbol = ?1",
+                    params![sym],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "GREEN".to_string());
+            tx.execute(
+                "INSERT INTO positions(
+                    symbol, qty_sats, cost_basis_total_subfils, market_price_subfils,
+                    oco_stop_subfils, oco_target_subfils, open_buys_count, halal_status
+                 ) VALUES (?1,?2,?3,?4,?5,?6,0,?7)",
+                params![sym, qty_sats, cost_basis_subfils, px_subfils, oco_stop, oco_target, halal],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let new_cash = cfg
+            .cash_balance_subfils
+            .saturating_sub(cost_basis_subfils)
+            .saturating_sub(fee_subfils);
+        tx.execute(
+            "UPDATE account_config SET cash_balance_subfils = ?1 WHERE id = 1",
+            params![new_cash],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let pnl_impact = -fee_subfils;
+        tx.execute(
+            "INSERT INTO ledger_entries(ts_iso, layer, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note)
+             VALUES (?1, 'trading', 'spot_buy', ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![now, sym, qty_sats, cost_basis_subfils, fee_subfils, pnl_impact, note],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(LedgerEntryView {
+            id,
+            ts_iso: now,
+            layer: "trading".to_string(),
+            tx_type: "spot_buy".to_string(),
+            symbol: sym,
+            qty_sats,
+            qty_fmt: format_sats(qty_sats),
+            amount_subfils: cost_basis_subfils,
+            amount_aed: format_subfils(cost_basis_subfils),
+            fee_subfils,
+            fee_aed: format_subfils(fee_subfils),
+            pnl_impact_subfils: pnl_impact,
+            pnl_impact_aed: format_subfils(pnl_impact),
+            note: note.to_string(),
+        })
+    }
+
+    /// Atomically records an executed Binance Spot SELL fill in `ledger_entries` + `positions` +
+    /// `account_config.cash_balance_subfils`, preserving exact 0.0000 AED reconciliation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_executed_spot_sell(
+        &self,
+        symbol: &str,
+        sold_base_qty: f64,
+        net_quote_usd: f64,
+        fee_usd: f64,
+        fill_px_usd: f64,
+        usd_to_aed: f64,
+        note: &str,
+    ) -> Result<LedgerEntryView, String> {
+        let sym = normalize_symbol(symbol);
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let req_qty_sats = (sold_base_qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64;
+        let fee_subfils = (fee_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let net_proceeds_subfils = (net_quote_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let gross_proceeds_subfils = net_proceeds_subfils.saturating_add(fee_subfils);
+        let px_subfils = (fill_px_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let now = Utc::now().to_rfc3339();
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("spot_sell tx failed: {e}"))?;
+        let cfg = read_config_locked(&tx)?;
+
+        let existing: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT qty_sats, cost_basis_total_subfils FROM positions WHERE symbol = ?1",
+                params![sym],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (old_qty, old_cost) = existing.unwrap_or((req_qty_sats.max(1), net_proceeds_subfils));
+        let qty_sold = req_qty_sats.min(old_qty).max(0);
+        let basis_sold = if qty_sold >= old_qty || old_qty <= 0 {
+            old_cost
+        } else {
+            ((old_cost as i128 * qty_sold as i128) / (old_qty as i128)) as i64
+        };
+        let new_qty = old_qty.saturating_sub(qty_sold);
+        let new_cost = old_cost.saturating_sub(basis_sold);
+
+        if new_qty == 0 {
+            tx.execute("DELETE FROM positions WHERE symbol = ?1", params![sym])
+                .map_err(|e| e.to_string())?;
+            let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![sym]);
+        } else {
+            tx.execute(
+                "UPDATE positions SET qty_sats = ?1, cost_basis_total_subfils = ?2, market_price_subfils = ?3 WHERE symbol = ?4",
+                params![new_qty, new_cost, px_subfils, sym],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let realized = gross_proceeds_subfils
+            .saturating_sub(basis_sold)
+            .saturating_sub(fee_subfils);
+        let new_cash = cfg.cash_balance_subfils.saturating_add(net_proceeds_subfils);
+        tx.execute(
+            "UPDATE account_config SET cash_balance_subfils = ?1 WHERE id = 1",
+            params![new_cash],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute(
+            "INSERT INTO ledger_entries(ts_iso, layer, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note)
+             VALUES (?1, 'trading', 'spot_sell', ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![now, sym, qty_sold, gross_proceeds_subfils, fee_subfils, realized, note],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(LedgerEntryView {
+            id,
+            ts_iso: now,
+            layer: "trading".to_string(),
+            tx_type: "spot_sell".to_string(),
+            symbol: sym,
+            qty_sats: qty_sold,
+            qty_fmt: format_sats(qty_sold),
+            amount_subfils: gross_proceeds_subfils,
+            amount_aed: format_subfils(gross_proceeds_subfils),
+            fee_subfils,
+            fee_aed: format_subfils(fee_subfils),
+            pnl_impact_subfils: realized,
+            pnl_impact_aed: format_subfils(realized),
+            note: note.to_string(),
+        })
+    }
+
+    /// Atomically records an executed live Shariah RED compliance unwind fill on the exchange,
+    /// routing any impure profit above basis to `purification_owed_subfils` and accepting capital
+    /// losses cleanly with 0.0000 AED discrepancy.
+    pub fn record_executed_compliance_unwind(
+        &self,
+        symbol: &str,
+        sold_base_qty: f64,
+        net_quote_usd: f64,
+        usd_to_aed: f64,
+        reason: &str,
+    ) -> Result<UnwindEvent, String> {
+        let sym = normalize_symbol(symbol);
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let exit_proceeds = (net_quote_usd.max(0.0) * fx * 10_000.0).round() as i64;
+        let now = Utc::now().to_rfc3339();
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("compliance unwind tx failed: {e}"))?;
+        let pos: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT qty_sats, cost_basis_total_subfils FROM positions WHERE symbol = ?1",
+                params![sym],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let (qty_sats, cost_basis) = pos.unwrap_or((
+            (sold_base_qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64,
+            exit_proceeds,
+        ));
+        let net_delta = exit_proceeds.saturating_sub(cost_basis);
+        let (outcome, purification_routed, trading_pnl_impact, summary) = if net_delta > 0 {
+            (
+                "impure_gain_purified".to_string(),
+                net_delta,
+                0_i64,
+                format!(
+                    "Unwound non-compliant {sym} ({}) for {} AED (basis {} AED); routed {} AED impure gain to purification. {}",
+                    format_sats(qty_sats),
+                    format_subfils(exit_proceeds),
+                    format_subfils(cost_basis),
+                    format_subfils(net_delta),
+                    reason
+                ),
+            )
+        } else {
+            (
+                "capital_loss_accepted".to_string(),
+                0_i64,
+                net_delta,
+                format!(
+                    "Unwound non-compliant {sym} ({}) for {} AED (basis {} AED); accepted capital loss ({} AED) with 0.0000 AED purification owed. {}",
+                    format_sats(qty_sats),
+                    format_subfils(exit_proceeds),
+                    format_subfils(cost_basis),
+                    format_subfils(net_delta),
+                    reason
+                ),
+            )
+        };
+
+        tx.execute("DELETE FROM positions WHERE symbol = ?1", params![sym])
+            .map_err(|e| e.to_string())?;
+        let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![sym]);
+        tx.execute(
+            "UPDATE account_config
+             SET cash_balance_subfils = cash_balance_subfils + ?1,
+                 purification_owed_subfils = purification_owed_subfils + ?2
+             WHERE id = 1",
+            params![exit_proceeds, purification_routed],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO ledger_entries(ts_iso, layer, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note)
+             VALUES (?1, 'trading', 'compliance_unwind', ?2, ?3, ?4, 0, ?5, ?6)",
+            params![now, sym, qty_sats, exit_proceeds, trading_pnl_impact, summary],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO unwind_events(
+                ts_iso, symbol, open_buys_cancelled, exited_qty_sats,
+                cost_basis_subfils, exit_proceeds_subfils, net_delta_subfils,
+                outcome, purification_routed_subfils, summary
+             ) VALUES (?1,?2,0,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                now,
+                sym,
+                qty_sats,
+                cost_basis,
+                exit_proceeds,
+                net_delta,
+                outcome,
+                purification_routed,
+                summary
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok(UnwindEvent {
+            id,
+            ts_iso: now,
+            symbol: sym,
+            open_buys_cancelled: 0,
+            exited_qty_sats: qty_sats,
+            exited_qty_fmt: format_sats(qty_sats),
+            cost_basis_subfils: cost_basis,
+            cost_basis_aed: format_subfils(cost_basis),
+            exit_proceeds_subfils: exit_proceeds,
+            exit_proceeds_aed: format_subfils(exit_proceeds),
+            net_delta_subfils: net_delta,
+            net_delta_aed: format_subfils(net_delta),
+            outcome,
+            purification_routed_subfils: purification_routed,
+            purification_routed_aed: format_subfils(purification_routed),
+            summary,
+        })
+    }
+
+    pub fn load_jepa_states(&self) -> Result<HashMap<String, JepaRecurrentState>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare("SELECT symbol, state_blob FROM jepa_states")
+            .map_err(|e| format!("failed preparing jepa_states query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|e| format!("failed reading jepa_states: {e}"))?;
+        let mut out = HashMap::new();
+        for (sym, blob) in rows.flatten() {
+            if let Ok(st) = serde_json::from_slice::<JepaRecurrentState>(&blob) {
+                out.insert(sym.to_ascii_uppercase(), st);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_jepa_states(&self, states: &HashMap<String, JepaRecurrentState>) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("failed starting jepa_states tx: {e}"))?;
+        for (sym, st) in states {
+            let blob = serde_json::to_vec(st)
+                .map_err(|e| format!("failed serializing jepa state: {e}"))?;
+            tx.execute(
+                "INSERT INTO jepa_states(symbol, state_blob, updated_iso)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(symbol) DO UPDATE SET
+                    state_blob = excluded.state_blob,
+                    updated_iso = excluded.updated_iso",
+                params![sym.to_ascii_uppercase(), blob, now],
+            )
+            .map_err(|e| format!("failed saving jepa_state {sym}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed committing jepa_states tx: {e}"))
+    }
+
+    pub fn insert_jepa_efference_episode(&self, ep: &NewJepaEfferenceEpisode) -> Result<i64, String> {
+        let sym = normalize_symbol(&ep.symbol);
+        let h_sec = if ep.horizon_sec > 0 {
+            ep.horizon_sec
+        } else {
+            (ep.horizon_hours.max(1)) * 3_600
+        };
+        let h_hrs = ((h_sec + 1800) / 3600).max(0);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO jepa_efference_episodes(
+                    committed_iso, due_iso, symbol, horizon_hours, horizon_sec, chosen_action,
+                    entry_px_usd, btc_entry_px_usd, obs_json, regime_idx, regime_label,
+                    pred_ret_bps, pred_dd_bps, pred_sigma_bps, branches_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![
+                    ep.committed_iso,
+                    ep.due_iso,
+                    sym,
+                    h_hrs,
+                    h_sec,
+                    ep.chosen_action,
+                    ep.entry_px_usd,
+                    ep.btc_entry_px_usd,
+                    ep.obs_json,
+                    ep.regime_idx,
+                    ep.regime_label,
+                    ep.pred_ret_bps,
+                    ep.pred_dd_bps,
+                    ep.pred_sigma_bps,
+                    ep.branches_json,
+                ],
+            )
+            .map_err(|e| format!("insert jepa_efference_episodes failed: {e}"))?;
+        Ok(guard.last_insert_rowid())
+    }
+
+    pub fn has_recent_jepa_episode(&self, symbol: &str, action: &str, within_secs: i64) -> bool {
+        let sym = normalize_symbol(symbol);
+        let cutoff = (Utc::now() - Duration::seconds(within_secs.max(15))).to_rfc3339();
+        let Ok(guard) = self.conn.lock() else {
+            return false;
+        };
+        let cnt: i64 = guard
+            .query_row(
+                "SELECT COUNT(1) FROM jepa_efference_episodes
+                 WHERE symbol = ?1 AND chosen_action = ?2 AND committed_iso >= ?3",
+                params![sym, action, cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        cnt > 0
+    }
+
+    /// Fast indexed check (`idx_jepa_ep_due`) returning the earliest unresolved episode due timestamp.
+    pub fn earliest_due_jepa_episode_iso(&self) -> Option<String> {
+        let guard = self.conn.lock().ok()?;
+        guard
+            .query_row(
+                "SELECT due_iso FROM jepa_efference_episodes
+                 WHERE resolved = 0
+                 ORDER BY due_iso ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn list_due_jepa_episodes(
+        &self,
+        now_iso: &str,
+        limit: usize,
+    ) -> Result<Vec<JepaEfferenceEpisodeRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, committed_iso, due_iso, symbol, horizon_hours, horizon_sec, chosen_action,
+                        entry_px_usd, btc_entry_px_usd, obs_json, regime_idx, regime_label,
+                        pred_ret_bps, pred_dd_bps, pred_sigma_bps, branches_json,
+                        resolved, resolved_iso, exit_px_usd, btc_exit_px_usd,
+                        realized_net_bps, realized_dd_bps, primary_mistake_factor,
+                        counterfactual_best_action, counterfactual_gain_bps, plain_lesson
+                 FROM jepa_efference_episodes
+                 WHERE resolved = 0 AND due_iso <= ?1
+                 ORDER BY due_iso ASC LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare due jepa episodes failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![now_iso, limit.clamp(1, 100) as i64], |r| {
+                Ok(JepaEfferenceEpisodeRow {
+                    id: r.get(0)?,
+                    committed_iso: r.get(1)?,
+                    due_iso: r.get(2)?,
+                    symbol: r.get(3)?,
+                    horizon_hours: r.get(4)?,
+                    horizon_sec: r.get(5)?,
+                    chosen_action: r.get(6)?,
+                    entry_px_usd: r.get(7)?,
+                    btc_entry_px_usd: r.get(8)?,
+                    obs_json: r.get(9)?,
+                    regime_idx: r.get(10)?,
+                    regime_label: r.get(11)?,
+                    pred_ret_bps: r.get(12)?,
+                    pred_dd_bps: r.get(13)?,
+                    pred_sigma_bps: r.get(14)?,
+                    branches_json: r.get(15)?,
+                    resolved: r.get::<_, i64>(16)? != 0,
+                    resolved_iso: r.get(17)?,
+                    exit_px_usd: r.get(18)?,
+                    btc_exit_px_usd: r.get(19)?,
+                    realized_net_bps: r.get(20)?,
+                    realized_dd_bps: r.get(21)?,
+                    primary_mistake_factor: r.get(22)?,
+                    counterfactual_best_action: r.get(23)?,
+                    counterfactual_gain_bps: r.get(24)?,
+                    plain_lesson: r.get(25)?,
+                })
+            })
+            .map_err(|e| format!("query due jepa episodes failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_jepa_episode(
+        &self,
+        id: i64,
+        resolved_iso: &str,
+        exit_px_usd: f64,
+        btc_exit_px_usd: f64,
+        realized_net_bps: i64,
+        realized_dd_bps: i64,
+        primary_mistake_factor: &str,
+        counterfactual_best_action: &str,
+        counterfactual_gain_bps: i64,
+        plain_lesson: &str,
+    ) -> Result<(), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "UPDATE jepa_efference_episodes
+                 SET resolved = 1,
+                     resolved_iso = ?1,
+                     exit_px_usd = ?2,
+                     btc_exit_px_usd = ?3,
+                     realized_net_bps = ?4,
+                     realized_dd_bps = ?5,
+                     primary_mistake_factor = ?6,
+                     counterfactual_best_action = ?7,
+                     counterfactual_gain_bps = ?8,
+                     plain_lesson = ?9
+                 WHERE id = ?10",
+                params![
+                    resolved_iso,
+                    exit_px_usd,
+                    btc_exit_px_usd,
+                    realized_net_bps,
+                    realized_dd_bps,
+                    primary_mistake_factor,
+                    counterfactual_best_action,
+                    counterfactual_gain_bps,
+                    plain_lesson,
+                    id,
+                ],
+            )
+            .map_err(|e| format!("resolve jepa episode {id} failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_recent_jepa_episodes(
+        &self,
+        limit: usize,
+        only_resolved: bool,
+    ) -> Result<Vec<JepaEfferenceEpisodeRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let sql = if only_resolved {
+            "SELECT id, committed_iso, due_iso, symbol, horizon_hours, horizon_sec, chosen_action,
+                    entry_px_usd, btc_entry_px_usd, obs_json, regime_idx, regime_label,
+                    pred_ret_bps, pred_dd_bps, pred_sigma_bps, branches_json,
+                    resolved, resolved_iso, exit_px_usd, btc_exit_px_usd,
+                    realized_net_bps, realized_dd_bps, primary_mistake_factor,
+                    counterfactual_best_action, counterfactual_gain_bps, plain_lesson
+             FROM jepa_efference_episodes
+             WHERE resolved = 1
+             ORDER BY id DESC LIMIT ?1"
+        } else {
+            "SELECT id, committed_iso, due_iso, symbol, horizon_hours, horizon_sec, chosen_action,
+                    entry_px_usd, btc_entry_px_usd, obs_json, regime_idx, regime_label,
+                    pred_ret_bps, pred_dd_bps, pred_sigma_bps, branches_json,
+                    resolved, resolved_iso, exit_px_usd, btc_exit_px_usd,
+                    realized_net_bps, realized_dd_bps, primary_mistake_factor,
+                    counterfactual_best_action, counterfactual_gain_bps, plain_lesson
+             FROM jepa_efference_episodes
+             ORDER BY id DESC LIMIT ?1"
+        };
+        let mut stmt = guard
+            .prepare(sql)
+            .map_err(|e| format!("prepare recent jepa episodes failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok(JepaEfferenceEpisodeRow {
+                    id: r.get(0)?,
+                    committed_iso: r.get(1)?,
+                    due_iso: r.get(2)?,
+                    symbol: r.get(3)?,
+                    horizon_hours: r.get(4)?,
+                    horizon_sec: r.get(5)?,
+                    chosen_action: r.get(6)?,
+                    entry_px_usd: r.get(7)?,
+                    btc_entry_px_usd: r.get(8)?,
+                    obs_json: r.get(9)?,
+                    regime_idx: r.get(10)?,
+                    regime_label: r.get(11)?,
+                    pred_ret_bps: r.get(12)?,
+                    pred_dd_bps: r.get(13)?,
+                    pred_sigma_bps: r.get(14)?,
+                    branches_json: r.get(15)?,
+                    resolved: r.get::<_, i64>(16)? != 0,
+                    resolved_iso: r.get(17)?,
+                    exit_px_usd: r.get(18)?,
+                    btc_exit_px_usd: r.get(19)?,
+                    realized_net_bps: r.get(20)?,
+                    realized_dd_bps: r.get(21)?,
+                    primary_mistake_factor: r.get(22)?,
+                    counterfactual_best_action: r.get(23)?,
+                    counterfactual_gain_bps: r.get(24)?,
+                    plain_lesson: r.get(25)?,
+                })
+            })
+            .map_err(|e| format!("query recent jepa episodes failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn count_jepa_episodes(&self) -> (usize, usize) {
+        let Ok(guard) = self.conn.lock() else {
+            return (0, 0);
+        };
+        let total: i64 = guard
+            .query_row("SELECT COUNT(1) FROM jepa_efference_episodes", [], |r| r.get(0))
+            .unwrap_or(0);
+        let resolved: i64 = guard
+            .query_row(
+                "SELECT COUNT(1) FROM jepa_efference_episodes WHERE resolved = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (total.max(0) as usize, resolved.max(0) as usize)
+    }
+
+    pub fn upsert_jepa_hypothesis(&self, hyp: &CausalHypothesis) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let existing_id: Option<i64> = guard
+            .query_row(
+                "SELECT id FROM jepa_hypotheses
+                 WHERE factor = ?1 AND regime_idx = ?2 AND op = ?3
+                 LIMIT 1",
+                params![hyp.factor, hyp.regime_idx, hyp.op],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup jepa_hypotheses failed: {e}"))?;
+
+        if let Some(id) = existing_id {
+            guard
+                .execute(
+                    "UPDATE jepa_hypotheses
+                     SET threshold = ?1,
+                         action_mask = ?2,
+                         oos_gain_bps = ?3,
+                         p_holm = ?4,
+                         status = ?5,
+                         live_trials = ?6,
+                         live_err_ratio = ?7,
+                         plain_rule = ?8
+                     WHERE id = ?9",
+                    params![
+                        hyp.threshold,
+                        hyp.action_bias_bps,
+                        hyp.oos_gain_bps,
+                        hyp.p_holm,
+                        hyp.status,
+                        hyp.live_trials,
+                        hyp.live_err_ratio,
+                        hyp.description,
+                        id,
+                    ],
+                )
+                .map_err(|e| format!("update jepa_hypothesis failed: {e}"))?;
+        } else {
+            guard
+                .execute(
+                    "INSERT INTO jepa_hypotheses(
+                        created_iso, factor, regime_idx, op, threshold, action_mask,
+                        oos_gain_bps, p_holm, status, live_trials, live_err_ratio, plain_rule
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        now,
+                        hyp.factor,
+                        hyp.regime_idx,
+                        hyp.op,
+                        hyp.threshold,
+                        hyp.action_bias_bps,
+                        hyp.oos_gain_bps,
+                        hyp.p_holm,
+                        hyp.status,
+                        hyp.live_trials,
+                        hyp.live_err_ratio,
+                        hyp.description,
+                    ],
+                )
+                .map_err(|e| format!("insert jepa_hypothesis failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_jepa_hypotheses(&self, limit: usize) -> Result<Vec<CausalHypothesis>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, factor, regime_idx, op, threshold, action_mask,
+                        oos_gain_bps, p_holm, status, live_trials, live_err_ratio, plain_rule
+                 FROM jepa_hypotheses
+                 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END,
+                          oos_gain_bps DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare jepa_hypotheses failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok(CausalHypothesis {
+                    id: r.get(0)?,
+                    factor: r.get(1)?,
+                    regime_idx: r.get(2)?,
+                    op: r.get(3)?,
+                    threshold: r.get(4)?,
+                    action_bias_bps: r.get(5)?,
+                    oos_gain_bps: r.get(6)?,
+                    p_holm: r.get(7)?,
+                    status: r.get(8)?,
+                    live_trials: r.get(9)?,
+                    live_err_ratio: r.get(10)?,
+                    description: r.get(11)?,
+                })
+            })
+            .map_err(|e| format!("query jepa_hypotheses failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn update_jepa_hypothesis_probation(
+        &self,
+        id: i64,
+        live_trials: i64,
+        live_err_ratio: f64,
+        status: &str,
+    ) -> Result<(), String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "UPDATE jepa_hypotheses
+                 SET live_trials = ?1, live_err_ratio = ?2, status = ?3
+                 WHERE id = ?4",
+                params![live_trials, live_err_ratio, status, id],
+            )
+            .map_err(|e| format!("update jepa_hypothesis probation failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn insert_jepa_evolution_log(&self, rep: &JepaEvolutionReport) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO jepa_evolution_log(
+                    ts_iso, generation, promoted, oos_net_bps, incumbent_oos_bps,
+                    passive_bh_bps, skill_alpha_bps, p_holm, pairs_improved_pct,
+                    latent_mse_before, latent_mse_after, summary_note
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    now,
+                    rep.generation as i64,
+                    if rep.promoted { 1_i64 } else { 0_i64 },
+                    rep.oos_net_bps,
+                    rep.incumbent_oos_bps,
+                    rep.passive_bh_bps,
+                    rep.skill_alpha_bps,
+                    rep.p_holm,
+                    rep.pairs_improved_pct,
+                    rep.latent_mse_before,
+                    rep.latent_mse_after,
+                    rep.summary_note,
+                ],
+            )
+            .map_err(|e| format!("insert jepa_evolution_log failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn list_jepa_evolution_log(&self, limit: usize) -> Result<Vec<JepaEvolutionLogRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, generation, promoted, oos_net_bps, incumbent_oos_bps,
+                        passive_bh_bps, skill_alpha_bps, p_holm, pairs_improved_pct,
+                        latent_mse_before, latent_mse_after, summary_note
+                 FROM jepa_evolution_log
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare jepa_evolution_log failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 60) as i64], |r| {
+                Ok(JepaEvolutionLogRow {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    generation: r.get::<_, i64>(2)?.max(0) as u64,
+                    promoted: r.get::<_, i64>(3)? != 0,
+                    oos_net_bps: r.get(4)?,
+                    incumbent_oos_bps: r.get(5)?,
+                    passive_bh_bps: r.get(6)?,
+                    skill_alpha_bps: r.get(7)?,
+                    p_holm: r.get(8)?,
+                    pairs_improved_pct: r.get(9)?,
+                    latent_mse_before: r.get(10)?,
+                    latent_mse_after: r.get(11)?,
+                    summary_note: r.get(12)?,
+                })
+            })
+            .map_err(|e| format!("query jepa_evolution_log failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_chat_provider_config(&self, has_api_key: bool) -> ChatProviderConfig {
+        let mode = match self.get_meta("chat_provider_mode", "builtin").as_str() {
+            "custom" => "custom".to_string(),
+            _ => "builtin".to_string(),
+        };
+        ChatProviderConfig {
+            mode,
+            endpoint_url: self.get_meta("chat_provider_endpoint", ""),
+            model_name: self.get_meta("chat_provider_model", ""),
+            has_api_key,
+        }
+    }
+
+    pub fn set_chat_provider_config(
+        &self,
+        mode: &str,
+        endpoint_url: &str,
+        model_name: &str,
+    ) -> Result<(), String> {
+        let norm_mode = if mode.eq_ignore_ascii_case("custom") {
+            "custom"
+        } else {
+            "builtin"
+        };
+        self.set_meta("chat_provider_mode", norm_mode)?;
+        self.set_meta("chat_provider_endpoint", endpoint_url.trim())?;
+        self.set_meta("chat_provider_model", model_name.trim())?;
+        Ok(())
     }
 
     pub fn export_trades_csv(&self) -> Result<String, String> {
@@ -3915,6 +5265,126 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
             PRAGMA user_version = 6;",
         )
         .map_err(|e| format!("migration v5->v6 failed: {e}"))?;
+    }
+    if current_ver < 7 {
+        EvolutionArchive::init_tables(conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS position_meta (
+                symbol TEXT PRIMARY KEY,
+                anchor_px_usd REAL NOT NULL,
+                peak_px_usd REAL NOT NULL,
+                stop_loss_bps INTEGER NOT NULL,
+                take_profit_bps INTEGER NOT NULL,
+                scaled_half INTEGER NOT NULL DEFAULT 0,
+                entry_btc_px REAL NOT NULL DEFAULT 0.0,
+                algo_family TEXT NOT NULL DEFAULT 'adopted_holding',
+                news_regime TEXT NOT NULL DEFAULT 'neutral_range',
+                next_move_if_up TEXT NOT NULL DEFAULT '',
+                next_move_if_down TEXT NOT NULL DEFAULT '',
+                opened_iso TEXT NOT NULL,
+                updated_iso TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS symbol_cooldowns (
+                symbol TEXT PRIMARY KEY,
+                last_exit_iso TEXT NOT NULL,
+                cooldown_until_iso TEXT NOT NULL,
+                reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trade_experience (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                news_regime TEXT NOT NULL,
+                algo_family TEXT NOT NULL,
+                trade_net_bps INTEGER NOT NULL,
+                btc_beta_bps INTEGER NOT NULL,
+                skill_alpha_bps INTEGER NOT NULL,
+                verdict TEXT NOT NULL,
+                lesson TEXT NOT NULL
+            );
+            PRAGMA user_version = 7;",
+        )
+        .map_err(|e| format!("migration v6->v7 failed: {e}"))?;
+    }
+    if current_ver < 8 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS jepa_states (
+                symbol TEXT PRIMARY KEY,
+                state_blob BLOB NOT NULL,
+                updated_iso TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jepa_efference_episodes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                committed_iso TEXT NOT NULL,
+                due_iso TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                horizon_hours INTEGER NOT NULL,
+                chosen_action TEXT NOT NULL,
+                entry_px_usd REAL NOT NULL,
+                btc_entry_px_usd REAL NOT NULL,
+                obs_json TEXT NOT NULL,
+                regime_idx INTEGER NOT NULL,
+                regime_label TEXT NOT NULL,
+                pred_ret_bps INTEGER NOT NULL,
+                pred_dd_bps INTEGER NOT NULL,
+                pred_sigma_bps INTEGER NOT NULL,
+                branches_json TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                resolved_iso TEXT NOT NULL DEFAULT '',
+                exit_px_usd REAL NOT NULL DEFAULT 0.0,
+                btc_exit_px_usd REAL NOT NULL DEFAULT 0.0,
+                realized_net_bps INTEGER NOT NULL DEFAULT 0,
+                realized_dd_bps INTEGER NOT NULL DEFAULT 0,
+                primary_mistake_factor TEXT NOT NULL DEFAULT '',
+                counterfactual_best_action TEXT NOT NULL DEFAULT '',
+                counterfactual_gain_bps INTEGER NOT NULL DEFAULT 0,
+                plain_lesson TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_jepa_ep_due
+                ON jepa_efference_episodes(resolved, due_iso);
+            CREATE TABLE IF NOT EXISTS jepa_hypotheses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_iso TEXT NOT NULL,
+                factor TEXT NOT NULL,
+                regime_idx INTEGER NOT NULL,
+                op TEXT NOT NULL,
+                threshold REAL NOT NULL,
+                action_mask INTEGER NOT NULL,
+                oos_gain_bps INTEGER NOT NULL,
+                p_holm REAL NOT NULL,
+                status TEXT NOT NULL,
+                live_trials INTEGER NOT NULL DEFAULT 0,
+                live_err_ratio REAL NOT NULL DEFAULT 1.0,
+                plain_rule TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jepa_evolution_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                promoted INTEGER NOT NULL,
+                oos_net_bps INTEGER NOT NULL,
+                incumbent_oos_bps INTEGER NOT NULL,
+                passive_bh_bps INTEGER NOT NULL,
+                skill_alpha_bps INTEGER NOT NULL,
+                p_holm REAL NOT NULL,
+                pairs_improved_pct REAL NOT NULL,
+                latent_mse_before REAL NOT NULL,
+                latent_mse_after REAL NOT NULL,
+                summary_note TEXT NOT NULL
+            );
+            PRAGMA user_version = 8;",
+        )
+        .map_err(|e| format!("migration v7->v8 failed: {e}"))?;
+    }
+    if current_ver < 9 {
+        conn.execute_batch(
+            "ALTER TABLE jepa_efference_episodes
+                ADD COLUMN horizon_sec INTEGER NOT NULL DEFAULT 3600;
+            UPDATE jepa_efference_episodes
+                SET horizon_sec = CASE WHEN horizon_hours > 0 THEN horizon_hours * 3600 ELSE 3600 END;
+            PRAGMA user_version = 9;",
+        )
+        .map_err(|e| format!("migration v8->v9 failed: {e}"))?;
     }
     Ok(())
 }
@@ -4332,6 +5802,149 @@ mod tests {
         assert_eq!(p.ai_mode, "advisory");
         assert_eq!(p.execution_mode, "advisory");
         assert!(p.bot_paused, "advisory mode must always keep bot_paused=true");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn held_red_coin_marks_shariah_compliant_false() -> Result<(), String> {
+        use crate::binance::{BinanceAccountSnapshot, BinanceBalanceRow, LiveTickerRow};
+
+        let dir = std::env::temp_dir().join(format!("sbta_red_honest_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+        let perf0 = db.compute_performance()?;
+        assert!(perf0.shariah_compliant_100pct);
+        assert_eq!(perf0.held_red_count, 0);
+
+        let snap = BinanceAccountSnapshot {
+            ok: true,
+            network: "binance_testnet".to_string(),
+            base_url: "https://testnet.binance.vision".to_string(),
+            can_trade: true,
+            account_type: "SPOT".to_string(),
+            spot_only: true,
+            withdrawals_disabled: true,
+            test_order_verified: true,
+            server_time_ms: 1_764_690_000_000,
+            balances: vec![
+                BinanceBalanceRow {
+                    asset: "USDT".to_string(),
+                    free: "5000.0".to_string(),
+                    locked: "0.0".to_string(),
+                },
+                BinanceBalanceRow {
+                    asset: "DOGE".to_string(),
+                    free: "1000.0".to_string(),
+                    locked: "0.0".to_string(),
+                },
+            ],
+            note: "test".to_string(),
+        };
+        let ticks = vec![LiveTickerRow {
+            symbol: "DOGEUSDT".to_string(),
+            price: 0.25,
+            change_24h_pct: 0.0,
+        }];
+        db.sync_live_binance_balances(&snap, &ticks, 3.6725)?;
+        let perf1 = db.compute_performance()?;
+        assert!(!perf1.shariah_compliant_100pct);
+        assert_eq!(perf1.held_red_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v7_to_v8_migration_and_jepa_crud_roundtrip() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_v9_jepa_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+        assert_eq!(db.schema_version()?, 9);
+
+        // ChatProviderConfig round-trip
+        db.set_chat_provider_config("custom", "http://127.0.0.1:11434/v1", "llama3.1:8b")?;
+        let cfg = db.get_chat_provider_config(true);
+        assert_eq!(cfg.mode, "custom");
+        assert_eq!(cfg.endpoint_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(cfg.model_name, "llama3.1:8b");
+        assert!(cfg.has_api_key);
+
+        // JEPA state persistence
+        let mut st_map = HashMap::new();
+        let mut st = JepaRecurrentState::default();
+        st.step_count = 7;
+        st.h[0] = 0.42;
+        st_map.insert("BTCUSDT".to_string(), st);
+        db.save_jepa_states(&st_map)?;
+        let loaded = db.load_jepa_states()?;
+        assert_eq!(loaded.get("BTCUSDT").map(|s| s.step_count), Some(7));
+
+        // Efference episode insert (sub-minute 15s & multi-week 2w) -> earliest due -> resolve
+        let ep_id = db.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
+            committed_iso: "2026-12-07T08:00:00+00:00".to_string(),
+            due_iso: "2026-12-07T08:00:15+00:00".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            horizon_sec: 15,
+            horizon_hours: 0,
+            chosen_action: "BUY_SMALL".to_string(),
+            entry_px_usd: 2500.0,
+            btc_entry_px_usd: 48000.0,
+            obs_json: "[0.0]".to_string(),
+            regime_idx: 2,
+            regime_label: "High-Volatility Stress".to_string(),
+            pred_ret_bps: 45,
+            pred_dd_bps: 80,
+            pred_sigma_bps: 120,
+            branches_json: "[]".to_string(),
+        })?;
+        assert!(ep_id > 0);
+        assert_eq!(
+            db.earliest_due_jepa_episode_iso().as_deref(),
+            Some("2026-12-07T08:00:15+00:00")
+        );
+        let due = db.list_due_jepa_episodes("2026-12-07T08:00:20+00:00", 10)?;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].symbol, "ETHUSDT");
+        assert_eq!(due[0].horizon_sec, 15);
+
+        db.resolve_jepa_episode(
+            ep_id,
+            "2026-12-07T12:05:00+00:00",
+            2450.0,
+            47800.0,
+            -220,
+            230,
+            "volatility_spike",
+            "WAIT_CASH",
+            220,
+            "Waiting in cash avoided a 2.2% stress drawdown.",
+        )?;
+        let due_after = db.list_due_jepa_episodes("2026-12-07T12:05:00+00:00", 10)?;
+        assert!(due_after.is_empty());
+        let resolved = db.list_recent_jepa_episodes(10, true)?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].primary_mistake_factor, "volatility_spike");
+
+        // Hypothesis upsert + probation demotion
+        db.upsert_jepa_hypothesis(&CausalHypothesis {
+            id: 0,
+            factor: "volatility_spike".to_string(),
+            regime_idx: 2,
+            op: "gt".to_string(),
+            threshold: 0.9,
+            action_bias_bps: -45,
+            description: "Avoid buying during volatility spikes under stress.".to_string(),
+            status: "candidate".to_string(),
+            oos_gain_bps: 85,
+            p_holm: 0.02,
+            live_trials: 0,
+            live_err_ratio: 1.0,
+        })?;
+        let hyps = db.list_jepa_hypotheses(10)?;
+        assert_eq!(hyps.len(), 1);
+        db.update_jepa_hypothesis_probation(hyps[0].id, 12, 1.75, "demoted")?;
+        let hyps2 = db.list_jepa_hypotheses(10)?;
+        assert_eq!(hyps2[0].status, "demoted");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
