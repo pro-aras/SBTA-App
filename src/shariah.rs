@@ -16,6 +16,9 @@ pub const HAWL_LUNAR_DAYS: u32 = 354;
 
 const HARD_BLOCKED_BASES: &[&str] = &[
     "SUI", "XPL", "DOGE", "SHIB", "PEPE", "FLOKI", "LUNA", "LUNC", "FTT", "TRX",
+    "1000CAT", "1000CHEEMS", "1MBABYDOGE", "BABYDOGE", "BONK", "WIF", "BOME",
+    "MEME", "TURBO", "NEIRO", "HMSTR", "PNUT", "MOG", "BRETT",
+    "TMFB", "JPMB", "NFLXB", "TTWOB",
 ];
 
 #[derive(Debug, Clone, Deserialize)]

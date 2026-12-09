@@ -8,6 +8,10 @@ use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, verify_binance_account,
 };
 use crate::brain::{BrainEngine, NewsFeedResponse};
+use crate::ip_monitor::{
+    check_and_notify_ip_change, detect_public_ipv4, format_ip_alert_message,
+    read_ip_monitor_status, send_telegram_message, verify_telegram_bot_and_chat,
+};
 use crate::ledger::{
     ComplianceFlipRequest, HarnessLayoutConfig, LedgerDb, LedgerEntryRequest, TakeoverRequest,
     UpdateProfileRequest,
@@ -90,12 +94,14 @@ pub struct AppState {
     pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
     pub engine_cycle_gate: Arc<AsyncMutex<()>>,
+    pub exchange_sync_lock: Arc<AsyncMutex<()>>,
     pub auto_sync_status: Mutex<AutoSyncStatus>,
 }
 
 impl AppState {
     pub fn new(port: u16, vault: VaultManager, ledger: LedgerDb) -> Arc<Self> {
         sync_installed_binary_version(&ledger);
+        let _ = ledger.repair_false_testnet_gap_alerts();
         let prof = ledger.get_profile().unwrap_or_default();
         let last_sync = ledger.get_meta("last_exchange_sync_iso", "");
         let has_key = has_matching_binance_key(&vault, &prof.account_environment);
@@ -131,6 +137,7 @@ impl AppState {
             system_guard,
             ws_tx,
             engine_cycle_gate: Arc::new(AsyncMutex::new(())),
+            exchange_sync_lock: Arc::new(AsyncMutex::new(())),
             auto_sync_status: Mutex::new(init_sync),
         })
     }
@@ -384,6 +391,7 @@ impl AppState {
             },
             "zakat": stmt.zakat,
             "spot_engine": spot_engine,
+            "ip_monitor": read_ip_monitor_status(&self.ledger, &self.vault),
             "system_reliability": self.system_guard.status()
         }))
     }
@@ -453,44 +461,68 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     );
                     continue;
                 };
-                match verify_binance_account(&ak, &sk, is_testnet).await {
-                    Ok(snap) => {
-                        let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
-                        let fx = st_sync.brain.get_fx_rates(false).await;
-                        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-                        match st_sync
-                            .ledger
-                            .sync_live_binance_balances(&snap, &tickers, usd_to_aed)
-                        {
-                            Ok((pos_n, _eq_usd)) => {
-                                let now_iso = Utc::now().to_rfc3339();
-                                st_sync.record_auto_sync(
-                                    true,
-                                    &env_str,
-                                    "synced",
-                                    &format!("Auto-synced {pos_n} active Spot holdings cleanly."),
-                                    Some(&now_iso),
-                                );
-                                st_sync.broadcast_event(json!({
-                                    "type": "state_changed",
-                                    "reason": "binance_auto_sync",
-                                    "ts_iso": now_iso
-                                }));
-                            }
-                            Err(e) => {
-                                st_sync.record_auto_sync(
-                                    true,
-                                    &env_str,
-                                    "error",
-                                    &format!("Balance reconciliation warning: {e}"),
-                                    None,
-                                );
+                {
+                    let _sync_guard = st_sync.exchange_sync_lock.lock().await;
+                    match verify_binance_account(&ak, &sk, is_testnet).await {
+                        Ok(snap) => {
+                            let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
+                            let fx = st_sync.brain.get_fx_rates(false).await;
+                            let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+                            match st_sync
+                                .ledger
+                                .sync_live_binance_balances(&snap, &tickers, usd_to_aed)
+                            {
+                                Ok((pos_n, _eq_usd)) => {
+                                    let now_iso = Utc::now().to_rfc3339();
+                                    st_sync.record_auto_sync(
+                                        true,
+                                        &env_str,
+                                        "synced",
+                                        &format!("Auto-synced {pos_n} active Spot holdings cleanly."),
+                                        Some(&now_iso),
+                                    );
+                                    st_sync.broadcast_event(json!({
+                                        "type": "state_changed",
+                                        "reason": "binance_auto_sync",
+                                        "ts_iso": now_iso
+                                    }));
+                                }
+                                Err(e) => {
+                                    st_sync.record_auto_sync(
+                                        true,
+                                        &env_str,
+                                        "error",
+                                        &format!("Balance reconciliation warning: {e}"),
+                                        None,
+                                    );
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        let clean_err = format_binance_user_error(&e, is_testnet);
-                        st_sync.record_auto_sync(true, &env_str, "error", &clean_err, None);
+                        Err(e) => {
+                            let mut clean_err = format_binance_user_error(&e, is_testnet);
+                            let low_e = e.to_ascii_lowercase();
+                            if low_e.contains("-2015") || low_e.contains("invalid api-key, ip") {
+                                let ip_out = check_and_notify_ip_change(
+                                    &st_sync.ledger,
+                                    &st_sync.vault,
+                                    true,
+                                    false,
+                                )
+                                .await;
+                                if !ip_out.status.current_ip.is_empty() {
+                                    clean_err = format!(
+                                        "{clean_err} Current public IP: {}.",
+                                        ip_out.status.current_ip
+                                    );
+                                }
+                                st_sync.broadcast_event(json!({
+                                    "type": "state_changed",
+                                    "reason": "ip_monitor_binance_2015",
+                                    "ts_iso": Utc::now().to_rfc3339()
+                                }));
+                            }
+                            st_sync.record_auto_sync(true, &env_str, "error", &clean_err, None);
+                        }
                     }
                 }
                 // Recalibrate Autonomous Aras AI on first tick and every 5 minutes (every 5th 60s tick)
@@ -672,10 +704,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() else {
                     continue;
                 };
+                let _sync_guard = st_engine.exchange_sync_lock.lock().await;
                 if SpotEngine::run_cycle(&st_engine.ledger, &st_engine.vault, &st_engine.brain)
                     .await
                     .is_ok()
                 {
+                    drop(_sync_guard);
                     let auto_cal =
                         resolve_current_calibration(&st_engine.ledger, &st_engine.vault);
                     st_engine.brain.sync_aras_operational_memory(
@@ -692,6 +726,66 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 }
             }
         });
+
+        // Automatic daily 4-source Shariah screening refresh (checks at 20s after boot, then hourly)
+        #[cfg(not(test))]
+        {
+            let st_shariah = Arc::clone(&state);
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(3600));
+                loop {
+                    ticker.tick().await;
+                    let stale = match st_shariah.ledger.get_shariah_audit() {
+                        Ok(a) => chrono::DateTime::parse_from_rfc3339(&a.last_audit_iso)
+                            .map(|dt| {
+                                Utc::now()
+                                    .signed_duration_since(dt.with_timezone(&Utc))
+                                    .num_seconds()
+                                    >= 86_400
+                            })
+                            .unwrap_or(true),
+                        Err(_) => true,
+                    };
+                    if stale {
+                        let live_rep = fetch_live_shariah_sources().await;
+                        let res = if live_rep.sc_malaysia_ok || live_rep.sharifbot_ok {
+                            st_shariah
+                                .ledger
+                                .upsert_live_shariah_rows(&live_rep.rows, &live_rep.notes)
+                        } else {
+                            st_shariah.ledger.run_four_source_audit()
+                        };
+                        if res.is_ok() {
+                            st_shariah.broadcast_event(json!({
+                                "type": "state_changed",
+                                "reason": "shariah_audit_daily",
+                                "ts_iso": Utc::now().to_rfc3339()
+                            }));
+                        }
+                    }
+                }
+            });
+
+            // Built-in Public IPv4 Watch & Telegram IP Change Notifier (first check at 8s, then every 120s)
+            let st_ip = Arc::clone(&state);
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+                let mut ticker = tokio::time::interval_at(start, std::time::Duration::from_secs(120));
+                loop {
+                    ticker.tick().await;
+                    let out =
+                        check_and_notify_ip_change(&st_ip.ledger, &st_ip.vault, false, false).await;
+                    if out.ip_changed {
+                        st_ip.broadcast_event(json!({
+                            "type": "state_changed",
+                            "reason": "public_ip_changed",
+                            "ts_iso": Utc::now().to_rfc3339()
+                        }));
+                    }
+                }
+            });
+        }
     }
     Router::new()
         .route("/", get(serve_index))
@@ -761,6 +855,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/jepa/evolve", post(api_jepa_evolve))
         .route("/api/system/reliability", get(api_system_reliability))
         .route("/api/system/network-refresh", post(api_system_network_refresh))
+        .route("/api/ip-monitor/status", get(api_ip_monitor_status))
+        .route("/api/ip-monitor/check", post(api_ip_monitor_check))
+        .route("/api/ip-monitor/preferences", post(api_ip_monitor_preferences))
+        .route("/api/ip-monitor/acknowledge", post(api_ip_monitor_acknowledge))
+        .route(
+            "/api/ip-monitor/telegram/save",
+            post(api_ip_monitor_telegram_save),
+        )
+        .route(
+            "/api/ip-monitor/telegram/test",
+            post(api_ip_monitor_telegram_test),
+        )
+        .route("/api/ip-monitor/telegram", delete(api_ip_monitor_telegram_delete))
         .route("/api/news", get(api_news_get))
         .route("/api/news/config", post(api_news_config))
         .route("/api/news/refresh", post(api_news_refresh))
@@ -2468,6 +2575,7 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
         }
     };
     let (ak, sk, is_testnet) = creds;
+    let _sync_guard = st.exchange_sync_lock.lock().await;
     match verify_binance_account(&ak, &sk, is_testnet).await {
         Ok(snap) => {
             let tickers = fetch_tickers_for_snapshot(&snap, is_testnet).await;
@@ -2793,6 +2901,7 @@ async fn api_vault_store(
             // Immediately sync verified live balances into the ledger so Step 4 shows real holdings & budgets!
             let mut synced_snap_view: Option<AccountSnapshotView> = None;
             if let Some(ref binance_snap) = res.binance_account {
+                let _sync_guard = st.exchange_sync_lock.lock().await;
                 let tickers = fetch_tickers_for_snapshot(binance_snap, is_testnet_prov).await;
                 let fx = st.brain.get_fx_rates(false).await;
                 let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
@@ -3600,6 +3709,7 @@ async fn api_engine_cycle(State(st): State<Arc<AppState>>) -> Response {
             .into_response();
     }
     let _guard = st.engine_cycle_gate.lock().await;
+    let _sync_guard = st.exchange_sync_lock.lock().await;
     match SpotEngine::run_cycle(&st.ledger, &st.vault, &st.brain).await {
         Ok(status) => {
             let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
@@ -3712,6 +3822,7 @@ async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
             .into_response();
     }
     let _guard = st.engine_cycle_gate.lock().await;
+    let _sync_guard = st.exchange_sync_lock.lock().await;
     let fx = st.brain.cached_fx_or_default();
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
     match SpotEngine::unwind_all_red_holdings(&st.ledger, &st.vault, &st.brain).await {
@@ -3751,6 +3862,369 @@ async fn api_system_reliability(State(st): State<Arc<AppState>>) -> Response {
         "system_reliability": st.system_guard.status()
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct IpMonitorPrefReq {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct TelegramSaveReq {
+    bot_token: String,
+    #[serde(default)]
+    chat_id: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    send_confirmation: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Default)]
+struct TelegramTestReq {
+    #[serde(default)]
+    mode: String,
+}
+
+async fn api_ip_monitor_status(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "ok": true,
+        "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+    }))
+    .into_response()
+}
+
+async fn api_ip_monitor_check(State(st): State<Arc<AppState>>) -> Response {
+    let outcome = check_and_notify_ip_change(&st.ledger, &st.vault, false, false).await;
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "ip_monitor_check",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    Json(json!({
+        "ok": outcome.ok,
+        "ip_changed": outcome.ip_changed,
+        "alert_sent": outcome.alert_sent,
+        "message_id": outcome.message_id,
+        "detail": outcome.detail,
+        "ip_monitor": outcome.status
+    }))
+    .into_response()
+}
+
+async fn api_ip_monitor_preferences(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<IpMonitorPrefReq>,
+) -> Response {
+    let _ = st
+        .ledger
+        .set_meta("ip_monitor_enabled", if req.enabled { "1" } else { "0" });
+    let status = read_ip_monitor_status(&st.ledger, &st.vault);
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "ip_monitor_prefs",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    Json(json!({ "ok": true, "ip_monitor": status })).into_response()
+}
+
+async fn api_ip_monitor_acknowledge(State(st): State<Arc<AppState>>) -> Response {
+    let cur_ip = st.ledger.get_meta("ip_monitor_current_ip", "");
+    if !cur_ip.is_empty() {
+        let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &cur_ip);
+    }
+    let _ = st.ledger.set_meta("ip_monitor_needs_binance_update", "0");
+    let status = read_ip_monitor_status(&st.ledger, &st.vault);
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "ip_monitor_acknowledged",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+    Json(json!({
+        "ok": true,
+        "detail": "Marked current public IP as updated in Binance API Management.",
+        "ip_monitor": status
+    }))
+    .into_response()
+}
+
+async fn api_ip_monitor_telegram_save(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<TelegramSaveReq>,
+) -> Response {
+    let ver = match verify_telegram_bot_and_chat(&req.bot_token, &req.chat_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let handle = match st.vault.store_telegram_credentials(
+        &req.bot_token,
+        &ver.resolved_chat_id,
+        Some(&format!("Telegram Alerts ({})", ver.bot_username)),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let _ = st
+        .ledger
+        .set_meta("ip_monitor_enabled", if req.enabled { "1" } else { "0" });
+    let _ = st
+        .ledger
+        .set_meta("ip_monitor_bot_username", &ver.bot_username);
+    let _ = st.ledger.set_meta("ip_monitor_last_error", "");
+
+    // Ensure baseline public IP is populated immediately
+    let detected_ip = match detect_public_ipv4().await {
+        Ok(ip) => {
+            let now_iso = Utc::now().to_rfc3339();
+            let _ = st.ledger.set_meta("ip_monitor_current_ip", &ip);
+            let _ = st.ledger.set_meta("ip_monitor_last_check_iso", &now_iso);
+            if st.ledger.get_meta("ip_monitor_whitelisted_ip", "").is_empty() {
+                let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &ip);
+            }
+            ip
+        }
+        Err(_) => st.ledger.get_meta("ip_monitor_current_ip", ""),
+    };
+
+    let mut confirm_sent = false;
+    let mut confirm_msg_id = None;
+    let mut confirm_err = String::new();
+    if req.send_confirmation {
+        let now_iso = Utc::now().to_rfc3339();
+        let utc_human = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        let ip_line = if detected_ip.is_empty() {
+            "Pending check".to_string()
+        } else {
+            detected_ip.clone()
+        };
+        let msg = format!(
+            "SBTA Telegram IP Watch Connected\n\nBot: {}\nCurrent Public IP: {}\nConnected (UTC): {}\n\nSBTA will alert you here immediately with your new IP if your public IP address ever changes.",
+            ver.bot_username, ip_line, utc_human
+        );
+        match send_telegram_message(&req.bot_token, &ver.resolved_chat_id, &msg).await {
+            Ok(mid) => {
+                confirm_sent = true;
+                confirm_msg_id = Some(mid);
+                let _ = st.ledger.set_meta("ip_monitor_last_telegram_iso", &now_iso);
+                let _ = st.ledger.set_meta("ip_monitor_last_telegram_status", "sent");
+            }
+            Err(e) => {
+                confirm_err = e.clone();
+                let _ = st
+                    .ledger
+                    .set_meta("ip_monitor_last_telegram_status", &format!("error: {e}"));
+                let _ = st.ledger.set_meta("ip_monitor_last_error", &e);
+            }
+        }
+    }
+
+    let status = read_ip_monitor_status(&st.ledger, &st.vault);
+    st.broadcast_event(json!({
+        "type": "state_changed",
+        "reason": "ip_monitor_telegram_saved",
+        "ts_iso": Utc::now().to_rfc3339()
+    }));
+
+    Json(json!({
+        "ok": true,
+        "handle": handle,
+        "bot_username": ver.bot_username,
+        "confirmation_sent": confirm_sent,
+        "message_id": confirm_msg_id,
+        "warning": confirm_err,
+        "ip_monitor": status
+    }))
+    .into_response()
+}
+
+async fn api_ip_monitor_telegram_test(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<TelegramTestReq>>,
+) -> Response {
+    let mode = body
+        .map(|b| b.0.mode.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let Ok(Some((tok, cid, _))) = st.vault.get_telegram_credentials() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Connect your Telegram Bot Token and Chat ID first.",
+                "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+            })),
+        )
+            .into_response();
+    };
+
+    if mode == "simulate_ip_change" {
+        // Real end-to-end transition test: temporarily seed a synthetic RFC 5737 TEST-NET-2
+        // baseline IP, run the real `check_and_notify_ip_change` detector against this PC's
+        // live outbound public IP so the real change-detection -> ledger -> Telegram alert
+        // pipeline executes end-to-end, then restore clean whitelisted state afterward!
+        let orig_prev = st.ledger.get_meta("ip_monitor_previous_ip", "");
+        let orig_wl = st.ledger.get_meta("ip_monitor_whitelisted_ip", "");
+        let orig_needs = st.ledger.get_meta("ip_monitor_needs_binance_update", "0");
+        let _ = st.ledger.set_meta("ip_monitor_current_ip", "198.51.100.24");
+        let _ = st.ledger.set_meta("ip_monitor_last_alerted_ip", "");
+
+        let out = check_and_notify_ip_change(&st.ledger, &st.vault, false, true).await;
+
+        // Restore clean steady-state baseline with real detected IP
+        if !out.status.current_ip.is_empty() {
+            let _ = st
+                .ledger
+                .set_meta("ip_monitor_whitelisted_ip", &if orig_wl.is_empty() {
+                    out.status.current_ip.clone()
+                } else {
+                    orig_wl
+                });
+        }
+        let _ = st.ledger.set_meta("ip_monitor_previous_ip", &orig_prev);
+        let _ = st
+            .ledger
+            .set_meta("ip_monitor_needs_binance_update", &orig_needs);
+
+        let final_status = read_ip_monitor_status(&st.ledger, &st.vault);
+        st.broadcast_event(json!({
+            "type": "state_changed",
+            "reason": "ip_monitor_pipeline_test",
+            "ts_iso": Utc::now().to_rfc3339()
+        }));
+        return Json(json!({
+            "ok": out.ok && out.alert_sent,
+            "mode": "simulate_ip_change",
+            "simulated_previous_ip": "198.51.100.24",
+            "detected_new_ip": final_status.current_ip,
+            "ip_changed": out.ip_changed,
+            "alert_sent": out.alert_sent,
+            "message_id": out.message_id,
+            "detail": out.detail,
+            "ip_monitor": final_status
+        }))
+        .into_response();
+    }
+
+    // Standard test ping with real live public IP
+    let detected_ip = match detect_public_ipv4().await {
+        Ok(ip) => {
+            let now_iso = Utc::now().to_rfc3339();
+            let _ = st.ledger.set_meta("ip_monitor_current_ip", &ip);
+            let _ = st.ledger.set_meta("ip_monitor_last_check_iso", &now_iso);
+            if st.ledger.get_meta("ip_monitor_whitelisted_ip", "").is_empty() {
+                let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &ip);
+            }
+            ip
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let prof = st.ledger.get_profile().unwrap_or_default();
+    let env_label = if prof.account_environment == "live" {
+        "Binance Official Spot"
+    } else {
+        "Binance Testnet"
+    };
+    let prev_ip = st.ledger.get_meta("ip_monitor_whitelisted_ip", "");
+    let now_iso = Utc::now().to_rfc3339();
+    let utc_human = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+    let msg = format_ip_alert_message(&prev_ip, &detected_ip, env_label, &utc_human, true, false);
+    match send_telegram_message(&tok, &cid, &msg).await {
+        Ok(mid) => {
+            let _ = st.ledger.set_meta("ip_monitor_last_telegram_iso", &now_iso);
+            let _ = st.ledger.set_meta("ip_monitor_last_telegram_status", "sent");
+            let _ = st.ledger.set_meta("ip_monitor_last_error", "");
+            let status = read_ip_monitor_status(&st.ledger, &st.vault);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "ip_monitor_test_sent",
+                "ts_iso": now_iso
+            }));
+            Json(json!({
+                "ok": true,
+                "mode": "test",
+                "detected_ip": detected_ip,
+                "alert_sent": true,
+                "message_id": mid,
+                "detail": format!("Test IP alert delivered to Telegram with your live public IP ({detected_ip})."),
+                "ip_monitor": status
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let _ = st
+                .ledger
+                .set_meta("ip_monitor_last_telegram_status", &format!("error: {err}"));
+            let _ = st.ledger.set_meta("ip_monitor_last_error", &err);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn api_ip_monitor_telegram_delete(State(st): State<Arc<AppState>>) -> Response {
+    match st.vault.clear_telegram_credentials() {
+        Ok(removed) => {
+            let _ = st.ledger.set_meta("ip_monitor_bot_username", "");
+            let _ = st.ledger.set_meta("ip_monitor_last_telegram_status", "not_sent");
+            let status = read_ip_monitor_status(&st.ledger, &st.vault);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "ip_monitor_telegram_deleted",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            Json(json!({
+                "ok": true,
+                "removed": removed,
+                "ip_monitor": status
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_system_network_refresh(State(st): State<Arc<AppState>>) -> Response {
@@ -4013,7 +4487,7 @@ mod tests {
         assert!(csv_body.starts_with("id,timestamp_utc,layer,type,symbol"));
 
         // 8. API Key Activation Guardrails, CMM + JEPA Trained Embedded Weights & BYO Chat Provider
-        assert_eq!(health["db_schema_version"], 9);
+        assert_eq!(health["db_schema_version"], crate::ledger::TARGET_SCHEMA_VERSION);
         let cmm_resp: Value = client
             .get(format!("{base}/api/cmm/status"))
             .send()

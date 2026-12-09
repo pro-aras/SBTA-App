@@ -957,7 +957,10 @@ impl SpotEngine {
         let excluded_set: HashSet<String> = excluded_list.into_iter().collect();
 
         let news = brain.get_live_news_feed(ledger, false).await;
-        let btc_1h = fetch_spot_klines_1h("BTCUSDT", 720, is_testnet).await;
+        let _ = is_testnet;
+        // Always source 720h walk-forward research candles from Mainnet public Spot OHLCV
+        // (matching `run_jepa_shadow_improvement`), because Testnet klines reset frequently.
+        let btc_1h = fetch_spot_klines_1h_paginated("BTCUSDT", 720).await;
         let cmm_trained = brain.cmm_status(ledger).trained;
 
         let mut bundles: Vec<CoinMarketBundle> = Vec::new();
@@ -968,7 +971,7 @@ impl SpotEngine {
             let bars_1h = if sym == "BTCUSDT" {
                 btc_1h.clone()
             } else {
-                fetch_spot_klines_1h(sym, 720, is_testnet).await
+                fetch_spot_klines_1h_paginated(sym, 720).await
             };
             if bars_1h.len() < MIN_REAL_BARS_FOR_WF {
                 continue;
@@ -1445,10 +1448,18 @@ impl SpotEngine {
                 .filter(|p| {
                     let sym_u = p.symbol.to_ascii_uppercase();
                     let val_usd = (p.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+                    let is_green = p.halal_status.eq_ignore_ascii_case("GREEN");
+                    let sbta_opened = ledger
+                        .get_position_meta(&sym_u)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.algo_family != "adopted_holding")
+                        .unwrap_or(false);
                     p.qty_sats > 0
                         && val_usd >= 15.0
                         && !red_set.contains(&sym_u)
                         && !p.halal_status.eq_ignore_ascii_case("RED")
+                        && (is_green || sbta_opened)
                 })
                 .collect();
             managed_candidates.sort_by(|a, b| {
@@ -1752,9 +1763,18 @@ impl SpotEngine {
                     }
                 }
 
-                // Deterministic profit scale-out at halfway target (only in profit)
+                let true_avg_basis_usd = if pos.avg_basis_subfils > 0 {
+                    (pos.avg_basis_subfils as f64) / (usd_to_aed * 10_000.0)
+                } else {
+                    0.0
+                };
+                let true_basis_profitable =
+                    true_avg_basis_usd <= 0.0 || cur_px >= true_avg_basis_usd * 1.003;
+
+                // Deterministic profit scale-out at halfway target (ONLY when genuinely above true cost basis + fees!)
                 if trim_plan.is_none()
                     && !meta.scaled_half
+                    && true_basis_profitable
                     && gross_bps >= (meta.take_profit_bps * 55) / 100
                     && gross_bps >= 80
                 {
@@ -1833,11 +1853,12 @@ impl SpotEngine {
                 let _ = ledger.upsert_position_meta(&meta);
 
                 let hit_stop = gross_bps <= -meta.stop_loss_bps;
-                let hit_tp = gross_bps >= meta.take_profit_bps;
+                let hit_tp = true_basis_profitable && gross_bps >= meta.take_profit_bps;
+                let safe_evo_early_exit = true_basis_profitable && evo_early_exit;
                 if hit_stop
                     || hit_tp
                     || news_exit
-                    || evo_early_exit
+                    || safe_evo_early_exit
                     || ai_force_exit_reason.is_some()
                 {
                     let exit_reason = if news_exit {
@@ -1845,7 +1866,7 @@ impl SpotEngine {
                             .to_string()
                     } else if let Some(rsn) = ai_force_exit_reason {
                         rsn
-                    } else if evo_early_exit {
+                    } else if safe_evo_early_exit {
                         "Evolved exit rule locked in gains as momentum cooled.".to_string()
                     } else if hit_tp {
                         "Full take-profit target reached net of Binance Spot fees.".to_string()

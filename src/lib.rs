@@ -8,6 +8,7 @@ pub mod brain;
 pub mod cmm;
 pub mod fact_math_guard;
 pub mod harness;
+pub mod ip_monitor;
 pub mod jepa_core;
 pub mod ledger;
 pub mod live_feeds;

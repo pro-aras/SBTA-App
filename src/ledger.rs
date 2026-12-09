@@ -11,7 +11,7 @@ use crate::money::{
     parse_aed_to_subfils, parse_qty_to_sats, SATS_PER_UNIT,
 };
 use crate::shariah::{
-    compute_zakat, default_four_source_seed, evaluate_pre_trade_veto, normalize_symbol,
+    base_asset, compute_zakat, default_four_source_seed, evaluate_pre_trade_veto, normalize_symbol,
     HalalTokenRow, PreTradeVetoRequest, PreTradeVetoResult, SeedAuditRow, UnwindEvent,
     ZakatSummary, HAWL_LUNAR_DAYS,
 };
@@ -23,7 +23,88 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 9;
+pub const TARGET_SCHEMA_VERSION: i32 = 10;
+const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingFlowCandidate {
+    network: String,
+    sign: i8,
+    usd: f64,
+    first_seen_iso: String,
+}
+
+fn adjust_raw_exchange_balance_locked(
+    tx: &rusqlite::Transaction<'_>,
+    base_asset_name: &str,
+    base_delta_sats: i64,
+    cash_delta_usd: f64,
+    now_iso: &str,
+) {
+    let active_net: String = tx
+        .query_row(
+            "SELECT v FROM app_meta WHERE k = 'active_exchange_network'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if active_net.is_empty() {
+        return;
+    }
+    let seeded_cnt: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM exchange_raw_balances WHERE network = ?1",
+            params![active_net],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if seeded_cnt == 0 {
+        return;
+    }
+    let asset_u = base_asset_name.trim().to_ascii_uppercase();
+    if !asset_u.is_empty() && base_delta_sats != 0 {
+        let cur: i64 = tx
+            .query_row(
+                "SELECT qty_sats FROM exchange_raw_balances WHERE network = ?1 AND asset = ?2",
+                params![active_net, asset_u],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let next = cur.saturating_add(base_delta_sats).max(0);
+        let _ = tx.execute(
+            "INSERT INTO exchange_raw_balances(network, asset, qty_sats, updated_iso)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(network, asset) DO UPDATE SET qty_sats = excluded.qty_sats, updated_iso = excluded.updated_iso",
+            params![active_net, asset_u, next, now_iso],
+        );
+    }
+    let cash_delta_sats = (cash_delta_usd * SATS_PER_UNIT as f64).round() as i64;
+    if cash_delta_sats != 0 {
+        let cur_cash: i64 = tx
+            .query_row(
+                "SELECT qty_sats FROM exchange_raw_balances WHERE network = ?1 AND asset = ?2",
+                params![active_net, RAW_CASH_ASSET_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let next_cash = cur_cash.saturating_add(cash_delta_sats).max(0);
+        let _ = tx.execute(
+            "INSERT INTO exchange_raw_balances(network, asset, qty_sats, updated_iso)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(network, asset) DO UPDATE SET qty_sats = excluded.qty_sats, updated_iso = excluded.updated_iso",
+            params![active_net, RAW_CASH_ASSET_KEY, next_cash, now_iso],
+        );
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatProviderConfig {
@@ -2648,6 +2729,30 @@ impl LedgerDb {
             .max(0) as usize
     }
 
+    pub fn insert_simple_notification(
+        &self,
+        kind: &str,
+        severity: &str,
+        title: &str,
+        message: &str,
+    ) -> Result<i64, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        guard
+            .execute(
+                "INSERT INTO notifications(
+                    kind, severity, title, message, amount_usd, amount_subfils,
+                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0)",
+                params![kind, severity, title, message, now],
+            )
+            .map_err(|e| format!("insert notification failed: {e}"))?;
+        Ok(guard.last_insert_rowid())
+    }
+
     pub fn mark_notifications_read(&self, id: Option<i64>, all: bool) -> Result<usize, String> {
         let guard = self
             .conn
@@ -3332,38 +3437,6 @@ impl LedgerDb {
             3.6725
         };
 
-        let mut cash_usd = 0.0_f64;
-        let mut synced_positions: Vec<(String, i64, i64, i64, f64)> = Vec::new();
-        let mut total_pos_usd = 0.0_f64;
-
-        for b in &snap.balances {
-            let asset = b.asset.trim().to_ascii_uppercase();
-            let qty = b.free.parse::<f64>().unwrap_or(0.0) + b.locked.parse::<f64>().unwrap_or(0.0);
-            if !qty.is_finite() || qty <= 0.0 {
-                continue;
-            }
-            if matches!(asset.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
-                cash_usd += qty;
-                continue;
-            }
-            let sym = format!("{asset}USDT");
-            if let Some(&px_usd) = price_map.get(&sym) {
-                if px_usd > 0.0 {
-                    let pos_usd = qty * px_usd;
-                    if pos_usd < 0.50 {
-                        continue; // skip exchange dust
-                    }
-                    total_pos_usd += pos_usd;
-                    let qty_sats = (qty * SATS_PER_UNIT as f64).round() as i64;
-                    let px_subfils = (px_usd * fx * 10_000.0).round() as i64;
-                    let mkt_subfils = mul_qty_price_subfils(qty_sats, px_subfils);
-                    synced_positions.push((sym, qty_sats, mkt_subfils, px_subfils, px_usd));
-                }
-            }
-        }
-
-        let cash_subfils = (cash_usd * fx * 10_000.0).round() as i64;
-        let total_equity_usd = cash_usd + total_pos_usd;
         let now = Utc::now().to_rfc3339();
 
         let mut guard = self
@@ -3374,8 +3447,6 @@ impl LedgerDb {
             .transaction()
             .map_err(|e| format!("binance sync tx failed: {e}"))?;
 
-        // Read prior exchange network, account config, and existing position cost basis so we
-        // NEVER wipe real P&L to $0.00 or misclassify external deposits/faucet top-ups as return.
         let prev_network: String = tx
             .query_row(
                 "SELECT v FROM app_meta WHERE k = 'active_exchange_network'",
@@ -3387,7 +3458,7 @@ impl LedgerDb {
             .flatten()
             .unwrap_or_default();
 
-        let (prev_init, prev_start_subfils, prev_cash_subfils): (bool, i64, i64) = tx
+        let (prev_init, prev_start_subfils, _prev_cash_subfils): (bool, i64, i64) = tx
             .query_row(
                 "SELECT initialized, starting_capital_subfils, cash_balance_subfils
                  FROM account_config WHERE id = 1",
@@ -3421,20 +3492,89 @@ impl LedgerDb {
 
         let same_network = prev_init && !prev_network.is_empty() && prev_network == snap.network;
 
+        let mut prev_raw_assets: HashMap<String, i64> = HashMap::new();
+        if same_network {
+            let mut rs = tx
+                .prepare("SELECT asset, qty_sats FROM exchange_raw_balances WHERE network = ?1")
+                .map_err(|e| format!("read prior raw balances failed: {e}"))?;
+            let rows = rs
+                .query_map(params![snap.network], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| format!("query prior raw balances failed: {e}"))?;
+            for row in rows.flatten() {
+                prev_raw_assets.insert(row.0, row.1);
+            }
+        }
+
+        let mut cash_usd = 0.0_f64;
+        let mut cur_raw_assets: HashMap<String, i64> = HashMap::new();
+        let mut held_assets_all: HashSet<String> = HashSet::new();
+        let mut synced_positions: Vec<(String, i64, i64, i64, f64)> = Vec::new();
+        let mut total_pos_usd = 0.0_f64;
+
+        for b in &snap.balances {
+            let asset = b.asset.trim().to_ascii_uppercase();
+            let qty = b.free.parse::<f64>().unwrap_or(0.0) + b.locked.parse::<f64>().unwrap_or(0.0);
+            if !qty.is_finite() || qty <= 0.0 {
+                continue;
+            }
+            if matches!(asset.as_str(), "USDT" | "USDC" | "FDUSD" | "BUSD" | "USD") {
+                cash_usd += qty;
+                continue;
+            }
+            let qty_sats = (qty * SATS_PER_UNIT as f64).round() as i64;
+            if qty_sats <= 0 {
+                continue;
+            }
+            held_assets_all.insert(asset.clone());
+            *cur_raw_assets.entry(asset.clone()).or_insert(0) += qty_sats;
+
+            let sym = format!("{asset}USDT");
+            let prev_entry = prev_positions.get(&sym).copied();
+            let px_usd_opt = price_map
+                .get(&sym)
+                .copied()
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or_else(|| {
+                    prev_entry
+                        .map(|(_, _, old_px_sub)| (old_px_sub as f64) / (fx * 10_000.0))
+                        .filter(|p| p.is_finite() && *p > 0.0)
+                });
+            if let Some(px_usd) = px_usd_opt {
+                let pos_usd = qty * px_usd;
+                let dust_floor = if prev_entry.is_some() { 0.15 } else { 0.50 };
+                if pos_usd < dust_floor {
+                    continue;
+                }
+                total_pos_usd += pos_usd;
+                let px_subfils = (px_usd * fx * 10_000.0).round() as i64;
+                let mkt_subfils = mul_qty_price_subfils(qty_sats, px_subfils);
+                synced_positions.push((sym, qty_sats, mkt_subfils, px_subfils, px_usd));
+            }
+        }
+        let cur_cash_sats = (cash_usd * SATS_PER_UNIT as f64).round() as i64;
+        cur_raw_assets.insert(RAW_CASH_ASSET_KEY.to_string(), cur_cash_sats);
+
+        let cash_subfils = (cash_usd * fx * 10_000.0).round() as i64;
+        let total_equity_usd = cash_usd + total_pos_usd;
+
         if !same_network && !prev_network.is_empty() && prev_network != snap.network {
-            // Switching between Testnet and Live Spot: isolate history cleanly
             let _ = tx.execute("DELETE FROM equity_snapshots", []);
+            let _ = tx.execute(
+                "DELETE FROM exchange_raw_balances WHERE network = ?1",
+                params![snap.network],
+            );
+            let _ = tx.execute(
+                "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
+                [],
+            );
         }
 
         tx.execute("DELETE FROM positions", [])
             .map_err(|e| format!("clear positions failed: {e}"))?;
 
-        let mut seen_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut net_flow_subfils: i64 = if same_network {
-            cash_subfils.saturating_sub(prev_cash_subfils)
-        } else {
-            0
-        };
+        let mut seen_syms: HashSet<String> = HashSet::new();
         let mut total_basis_subfils = 0_i64;
 
         for (sym, qty_sats, mkt_subfils, px_subfils, _px_usd) in &synced_positions {
@@ -3446,19 +3586,13 @@ impl LedgerDb {
                     } else if *qty_sats > old_qty {
                         let delta_q = qty_sats.saturating_sub(old_qty);
                         let delta_v = mul_qty_price_subfils(delta_q, *px_subfils);
-                        net_flow_subfils = net_flow_subfils.saturating_add(delta_v);
                         old_cost.saturating_add(delta_v)
                     } else if old_qty > 0 {
-                        let delta_q = old_qty.saturating_sub(*qty_sats);
-                        let delta_v = mul_qty_price_subfils(delta_q, *px_subfils);
-                        net_flow_subfils = net_flow_subfils.saturating_sub(delta_v);
                         ((old_cost as i128 * *qty_sats as i128) / (old_qty as i128)) as i64
                     } else {
-                        net_flow_subfils = net_flow_subfils.saturating_add(*mkt_subfils);
                         *mkt_subfils
                     }
                 } else {
-                    net_flow_subfils = net_flow_subfils.saturating_add(*mkt_subfils);
                     *mkt_subfils
                 }
             } else {
@@ -3506,14 +3640,9 @@ impl LedgerDb {
         }
 
         if same_network {
-            for (old_sym, (old_qty, _old_cost, old_px)) in &prev_positions {
-                if !seen_syms.contains(old_sym) && *old_qty > 0 {
-                    let ref_px = price_map
-                        .get(old_sym)
-                        .map(|&p| (p * fx * 10_000.0).round() as i64)
-                        .unwrap_or(*old_px);
-                    let removed_v = mul_qty_price_subfils(*old_qty, ref_px);
-                    net_flow_subfils = net_flow_subfils.saturating_sub(removed_v);
+            for (old_sym, (old_qty, _old_cost, _old_px)) in &prev_positions {
+                let asset_base = base_asset(old_sym);
+                if !seen_syms.contains(old_sym) && !held_assets_all.contains(&asset_base) && *old_qty > 0 {
                     let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![old_sym]);
                 }
             }
@@ -3521,11 +3650,140 @@ impl LedgerDb {
             let _ = tx.execute("DELETE FROM position_meta", []);
         }
 
-        let net_flow_usd = if same_network {
-            (net_flow_subfils as f64) / (fx * 10_000.0)
+        let mut raw_net_flow_usd = 0.0_f64;
+        if same_network && !prev_raw_assets.is_empty() {
+            let prev_cash_sats = *prev_raw_assets.get(RAW_CASH_ASSET_KEY).unwrap_or(&0);
+            let delta_cash_usd =
+                ((cur_cash_sats.saturating_sub(prev_cash_sats)) as f64) / (SATS_PER_UNIT as f64);
+
+            let mut all_asset_keys: HashSet<&String> = HashSet::new();
+            for k in cur_raw_assets.keys() {
+                if k != RAW_CASH_ASSET_KEY {
+                    all_asset_keys.insert(k);
+                }
+            }
+            for k in prev_raw_assets.keys() {
+                if k != RAW_CASH_ASSET_KEY {
+                    all_asset_keys.insert(k);
+                }
+            }
+
+            let mut sum_coin_delta_usd = 0.0_f64;
+            for asset in all_asset_keys {
+                let cur_q = *cur_raw_assets.get(asset).unwrap_or(&0);
+                let prev_q = *prev_raw_assets.get(asset).unwrap_or(&0);
+                let dq = cur_q.saturating_sub(prev_q);
+                if dq == 0 {
+                    continue;
+                }
+                let sym = format!("{asset}USDT");
+                let px_usd = price_map
+                    .get(&sym)
+                    .copied()
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .or_else(|| {
+                        prev_positions
+                            .get(&sym)
+                            .map(|(_, _, old_px_sub)| (*old_px_sub as f64) / (fx * 10_000.0))
+                            .filter(|p| p.is_finite() && *p > 0.0)
+                    })
+                    .unwrap_or(0.0);
+                if px_usd > 0.0 {
+                    sum_coin_delta_usd += ((dq as f64) / (SATS_PER_UNIT as f64)) * px_usd;
+                }
+            }
+
+            let is_internal_trade = delta_cash_usd != 0.0
+                && sum_coin_delta_usd != 0.0
+                && (delta_cash_usd * sum_coin_delta_usd) < 0.0
+                && (delta_cash_usd + sum_coin_delta_usd).abs()
+                    <= 0.035 * delta_cash_usd.abs().max(sum_coin_delta_usd.abs()) + 1.50;
+
+            if !is_internal_trade {
+                raw_net_flow_usd = delta_cash_usd + sum_coin_delta_usd;
+            }
+        }
+
+        let mut confirmed_flow_usd = 0.0_f64;
+        let mut awaiting_flow_confirmation = false;
+        let mut should_commit_raw_balances = true;
+
+        if same_network && !prev_raw_assets.is_empty() && raw_net_flow_usd.abs() >= 1.00 {
+            let cur_sign: i8 = if raw_net_flow_usd < 0.0 { -1 } else { 1 };
+            let prev_cand: Option<PendingFlowCandidate> = tx
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = 'pending_flow_candidate_json'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<PendingFlowCandidate>(&s).ok());
+
+            if let Some(c) = prev_cand {
+                if c.network == snap.network && c.sign == cur_sign {
+                    confirmed_flow_usd = raw_net_flow_usd;
+                    let _ = tx.execute(
+                        "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
+                        [],
+                    );
+                } else {
+                    let next_cand = PendingFlowCandidate {
+                        network: snap.network.clone(),
+                        sign: cur_sign,
+                        usd: (raw_net_flow_usd * 100.0).round() / 100.0,
+                        first_seen_iso: now.clone(),
+                    };
+                    if let Ok(js) = serde_json::to_string(&next_cand) {
+                        let _ = tx.execute(
+                            "INSERT INTO app_meta(k, v) VALUES('pending_flow_candidate_json', ?1)
+                             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            params![js],
+                        );
+                    }
+                    awaiting_flow_confirmation = true;
+                    should_commit_raw_balances = false;
+                }
+            } else {
+                let next_cand = PendingFlowCandidate {
+                    network: snap.network.clone(),
+                    sign: cur_sign,
+                    usd: (raw_net_flow_usd * 100.0).round() / 100.0,
+                    first_seen_iso: now.clone(),
+                };
+                if let Ok(js) = serde_json::to_string(&next_cand) {
+                    let _ = tx.execute(
+                        "INSERT INTO app_meta(k, v) VALUES('pending_flow_candidate_json', ?1)
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        params![js],
+                    );
+                }
+                awaiting_flow_confirmation = true;
+                should_commit_raw_balances = false;
+            }
         } else {
-            0.0
-        };
+            let _ = tx.execute(
+                "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
+                [],
+            );
+        }
+
+        if should_commit_raw_balances {
+            let _ = tx.execute(
+                "DELETE FROM exchange_raw_balances WHERE network = ?1",
+                params![snap.network],
+            );
+            for (asset, qty_sats) in &cur_raw_assets {
+                let _ = tx.execute(
+                    "INSERT INTO exchange_raw_balances(network, asset, qty_sats, updated_iso)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![snap.network, asset, qty_sats, now],
+                );
+            }
+        }
+
+        let confirmed_flow_subfils = (confirmed_flow_usd * fx * 10_000.0).round() as i64;
 
         let mut starting_cap = if same_network {
             prev_start_subfils
@@ -3547,9 +3805,6 @@ impl LedgerDb {
                 [],
             );
         } else {
-            // Compute exact accounting identity gap so discrepancy_subfils == 0 always holds:
-            // gap = (cash + total_basis - purification_owed)
-            //     - (starting_cap + net_deposits + realized_trading_pnl - card_outflows - pending_outflow + pending_inflow + dust_sweeps)
             let prev_purif: i64 = tx
                 .query_row(
                     "SELECT purification_owed_subfils FROM account_config WHERE id = 1",
@@ -3612,11 +3867,10 @@ impl LedgerDb {
                 .saturating_sub(prev_purif);
             let exact_gap = lhs_after.saturating_sub(rhs_before);
 
-            if net_flow_usd.abs() >= 1.00 {
-                // Isolate genuine external outflows/inflows >= $1.00 into suspense buckets
-                let abs_sub = net_flow_subfils.abs();
-                let abs_usd = (net_flow_usd.abs() * 100.0).round() / 100.0;
-                let residual_gap = if net_flow_subfils < 0 {
+            if confirmed_flow_usd.abs() >= 1.00 {
+                let abs_sub = confirmed_flow_subfils.abs();
+                let abs_usd = (confirmed_flow_usd.abs() * 100.0).round() / 100.0;
+                let residual_gap = if confirmed_flow_subfils < 0 {
                     let next_out = cur_out.saturating_add(abs_sub);
                     let _ = tx.execute(
                         "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', ?1)
@@ -3657,7 +3911,6 @@ impl LedgerDb {
                     starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
                 }
             } else if exact_gap != 0 {
-                // Sub-dollar rounding, dust, or legacy basis drift: reconcile cleanly to exact 0.0000
                 starting_cap = prev_start_subfils.saturating_add(exact_gap).max(0);
             }
         }
@@ -3671,7 +3924,7 @@ impl LedgerDb {
         )
         .map_err(|e| format!("update account_config on live sync: {e}"))?;
 
-        if total_equity_usd > 0.0 {
+        if total_equity_usd > 0.0 && !awaiting_flow_confirmation {
             let last_snap: Option<(String, f64)> = tx
                 .query_row(
                     "SELECT ts_iso, equity_usd FROM equity_snapshots ORDER BY id DESC LIMIT 1",
@@ -3688,14 +3941,16 @@ impl LedgerDb {
                         .ok()
                         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
                         .unwrap_or(999);
-                    secs >= 60 || (total_equity_usd - prev_eq).abs() >= 0.50 || net_flow_usd.abs() >= 1.0
+                    secs >= 60
+                        || (total_equity_usd - prev_eq).abs() >= 0.50
+                        || confirmed_flow_usd.abs() >= 1.0
                 }
             };
             if should_insert {
                 let _ = tx.execute(
                     "INSERT INTO equity_snapshots(ts_iso, equity_usd, btc_price_usd, net_flow_usd)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![now, total_equity_usd, btc_usd, net_flow_usd],
+                    params![now, total_equity_usd, btc_usd, confirmed_flow_usd],
                 );
             }
         }
@@ -3713,6 +3968,139 @@ impl LedgerDb {
 
         tx.commit().map_err(|e| format!("commit sync tx failed: {e}"))?;
         Ok((synced_positions.len(), total_equity_usd))
+    }
+
+    /// Idempotent startup cleanup for legacy false-positive Testnet balance-gap alerts caused by
+    /// FX drift or transient missing-ticker drops prior to quantity-exact raw balance tracking.
+    pub fn repair_false_testnet_gap_alerts(&self) -> Result<usize, String> {
+        let bak_path = self.db_path.with_file_name("ledger.sqlite3.pre-gap-fix.bak");
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+
+        let already_done: String = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'repaired_legacy_testnet_gap_alerts_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if already_done == "1" {
+            return Ok(0);
+        }
+
+        let active_net: String = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'active_exchange_network'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let outflows_cnt: i64 = guard
+            .query_row("SELECT COUNT(*) FROM outflow_reviews", [], |r| r.get(0))
+            .unwrap_or(0);
+        let unresolved_cnt: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM notifications
+                 WHERE kind IN ('balance_mismatch_outflow', 'balance_mismatch_inflow')
+                   AND resolved = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        if active_net != "binance_testnet" || outflows_cnt > 0 || unresolved_cnt == 0 {
+            let _ = guard.execute(
+                "INSERT INTO app_meta(k, v) VALUES('repaired_legacy_testnet_gap_alerts_v1', '1')
+                 ON CONFLICT(k) DO UPDATE SET v = '1'",
+                [],
+            );
+            return Ok(0);
+        }
+
+        if !bak_path.exists() && self.db_path.exists() {
+            let _ = fs::copy(&self.db_path, &bak_path);
+        }
+
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("gap repair tx failed: {e}"))?;
+
+        let cur_out: i64 = tx
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let cur_in: i64 = tx
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+
+        let cleared = tx
+            .execute(
+                "UPDATE notifications
+                 SET resolved = 1,
+                     read = 1,
+                     requires_prompt = 0,
+                     resolution_kind = 'auto_reconciled_sync_glitch',
+                     resolution_note = 'Cleared legacy FX/ticker-drop sync glitch after upgrade to quantity-exact reconciliation.'
+                 WHERE kind IN ('balance_mismatch_outflow', 'balance_mismatch_inflow')
+                   AND resolved = 0",
+                [],
+            )
+            .map_err(|e| format!("clear false mismatch notifications failed: {e}"))?;
+
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', '0')
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            [],
+        );
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', '0')
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            [],
+        );
+        let net_suspense = cur_in.saturating_sub(cur_out);
+        if net_suspense != 0 {
+            let _ = tx.execute(
+                "UPDATE account_config
+                 SET starting_capital_subfils = MAX(0, starting_capital_subfils + ?1)
+                 WHERE id = 1",
+                params![net_suspense],
+            );
+        }
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('repaired_legacy_testnet_gap_alerts_v1', '1')
+             ON CONFLICT(k) DO UPDATE SET v = '1'",
+            [],
+        );
+        let _ = tx.execute(
+            "DELETE FROM user_memories WHERE key = 'aras_pending_balance_gap'",
+            [],
+        );
+
+        tx.commit().map_err(|e| format!("gap repair commit failed: {e}"))?;
+        Ok(cleared)
     }
 
     pub fn compute_performance(&self) -> Result<PerformanceSummary, String> {
@@ -4231,6 +4619,7 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+        adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), qty_sats, -spent_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(LedgerEntryView {
@@ -4333,6 +4722,7 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+        adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), -qty_sold, net_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(LedgerEntryView {
@@ -4460,6 +4850,7 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+        adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), -qty_sats, net_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(UnwindEvent {
@@ -5386,6 +5777,19 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v8->v9 failed: {e}"))?;
     }
+    if current_ver < 10 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS exchange_raw_balances (
+                network TEXT NOT NULL,
+                asset TEXT NOT NULL,
+                qty_sats INTEGER NOT NULL,
+                updated_iso TEXT NOT NULL,
+                PRIMARY KEY (network, asset)
+            );
+            PRAGMA user_version = 10;",
+        )
+        .map_err(|e| format!("migration v9->v10 failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -5719,7 +6123,12 @@ mod tests {
         let perf2 = db.compute_performance()?;
         assert!((perf2.twr_pct - 4.2857).abs() < 0.05, "got twr={}", perf2.twr_pct);
 
-        // Sync 3: External faucet drops +$50,000 MOCKUSDT while BTC stays $63,000 -> TWR MUST NOT SPIKE!
+        // Sync 3 (2-sync confirmation): External faucet drops +$50,000 MOCKUSDT while BTC stays $63,000 -> TWR MUST NOT SPIKE!
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "10000.0"), ("MOCK", "50000.0")]),
+            &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
+            3.6725,
+        )?;
         db.sync_live_binance_balances(
             &mk_snap(vec![("BTC", "1.0"), ("USDT", "10000.0"), ("MOCK", "50000.0")]),
             &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
@@ -5735,9 +6144,14 @@ mod tests {
         let st3 = db.compute_statement()?;
         assert_eq!(st3.reconciliation.discrepancy_subfils, 0);
 
-        // Sync 4: Unexplained $250 cash spend outside SBTA -> isolates in suspense, creates notification,
+        // Sync 4 (2-sync confirmation): Unexplained $250 cash spend outside SBTA -> isolates in suspense, creates notification,
         // keeps Trading P&L untouched and discrepancy == 0.0000; resolving as personal_card_spend clears suspense cleanly!
         let pnl_before_spend = st3.reconciliation.trading_pnl_subfils;
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("BTC", "1.0"), ("USDT", "9750.0"), ("MOCK", "50000.0")]),
+            &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
+            3.6725,
+        )?;
         db.sync_live_binance_balances(
             &mk_snap(vec![("BTC", "1.0"), ("USDT", "9750.0"), ("MOCK", "50000.0")]),
             &[mk_tick("BTCUSDT", 63_000.0), mk_tick("MOCKUSDT", 1.0)],
@@ -5771,6 +6185,92 @@ mod tests {
         assert_eq!(st5.reconciliation.discrepancy_subfils, 0);
         assert_eq!(st5.reconciliation.trading_pnl_subfils, pnl_before_spend);
         assert!(st5.reconciliation.card_personal_outflows_subfils > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn quantity_exact_sync_blocks_false_fx_missing_ticker_dust_and_single_tick_glitch_alerts() -> Result<(), String> {
+        use crate::binance::{BinanceAccountSnapshot, BinanceBalanceRow, LiveTickerRow};
+
+        let dir = std::env::temp_dir().join(format!("sbta_no_false_gap_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        let mk_snap = |bals: Vec<(&str, &str)>| BinanceAccountSnapshot {
+            ok: true,
+            network: "binance_testnet".to_string(),
+            base_url: "https://testnet.binance.vision".to_string(),
+            can_trade: true,
+            account_type: "SPOT".to_string(),
+            is_spot_account: true,
+            spot_only: true,
+            withdrawals_disabled: true,
+            test_order_verified: true,
+            server_time_ms: 1_764_690_000_000,
+            balances: bals
+                .into_iter()
+                .map(|(a, f)| BinanceBalanceRow {
+                    asset: a.to_string(),
+                    free: f.to_string(),
+                    locked: "0.0".to_string(),
+                })
+                .collect(),
+            note: "test".to_string(),
+        };
+        let mk_tick = |sym: &str, px: f64| LiveTickerRow {
+            symbol: sym.to_string(),
+            price: px,
+            change_24h_pct: 0.0,
+        };
+
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "303077.90"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
+            3.6725,
+        )?;
+
+        // FX rate ticks must produce zero gap alerts
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "303077.90"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
+            3.6733,
+        )?;
+        assert!(db.list_notifications(10)?.is_empty(), "FX drift must NEVER trigger gap alert");
+
+        // Missing ticker + dust dip must preserve positions & trigger zero alerts
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "303077.90"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("SMALLUSDT", 0.046)],
+            3.6725,
+        )?;
+        assert_eq!(db.list_positions()?.len(), 2, "Missing ticker & dust dip must keep both held non-cash positions");
+        assert!(db.list_notifications(10)?.is_empty(), "Missing ticker/dust must NEVER trigger gap alert");
+
+        // 1-tick transient drop that self-recovers next tick must produce zero alerts
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "302990.25"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
+            3.6725,
+        )?;
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "303077.90"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
+            3.6725,
+        )?;
+        assert!(db.list_notifications(10)?.is_empty(), "1-tick transient drop must self-cancel");
+        let (po, pi) = db.get_pending_unclassified_usd(3.6725);
+        assert_eq!(po, 0.0);
+        assert_eq!(pi, 0.0);
+
+        // Internal Spot buy fill (cash -$1000, BTC +$996) must not trigger external gap
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "302077.90"), ("BTC", "0.0166"), ("LINK", "100.0"), ("SMALL", "10.0")]),
+            &[mk_tick("BTCUSDT", 60_000.0), mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
+            3.6725,
+        )?;
+        assert!(db.list_notifications(10)?.is_empty(), "Internal Spot fill must NEVER trigger external gap");
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -5861,7 +6361,7 @@ mod tests {
     fn v7_to_v8_migration_and_jepa_crud_roundtrip() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("sbta_v9_jepa_{}", rand::random::<u64>()));
         let db = LedgerDb::open(&dir)?;
-        assert_eq!(db.schema_version()?, 9);
+        assert_eq!(db.schema_version()?, TARGET_SCHEMA_VERSION);
 
         // ChatProviderConfig round-trip
         db.set_chat_provider_config("custom", "http://127.0.0.1:11434/v1", "llama3.1:8b")?;

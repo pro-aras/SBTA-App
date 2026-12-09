@@ -688,6 +688,26 @@ impl BrainEngine {
             let _ = ledger.delete_user_memory("aras_pending_balance_gap");
         }
 
+        // Public IP watch & Telegram alert status memory (non-secret status only!)
+        let ip_st = crate::ip_monitor::read_ip_monitor_status(ledger, vault);
+        if !ip_st.current_ip.is_empty() || ip_st.telegram_connected {
+            let ip_note = format!(
+                "Binance IP Watch: current public IP {}, whitelisted baseline {}, needs Binance update={}, Telegram alerts {} (enabled={}).",
+                if ip_st.current_ip.is_empty() { "checking" } else { &ip_st.current_ip },
+                if ip_st.whitelisted_ip.is_empty() { "unset" } else { &ip_st.whitelisted_ip },
+                ip_st.needs_binance_update,
+                if ip_st.telegram_connected { "connected" } else { "not connected" },
+                ip_st.enabled
+            );
+            let _ = ledger.upsert_user_memory(
+                "aras_binance_ip_watch",
+                "account",
+                &ip_note,
+                "system_sync",
+                0.96,
+            );
+        }
+
         let account_status = if !has_key {
             "No verified Binance API key connected (Explore Mode).".to_string()
         } else if cal.account_snapshot.total_usd > 0.0 {

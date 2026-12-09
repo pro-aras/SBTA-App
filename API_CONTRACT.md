@@ -611,3 +611,28 @@ Places Spot market sell orders on the connected Binance account to unwind held S
   - `{ "type": "compliance_flip", "symbol": "ETHUSDT", "outcome": "impure_gain_purified", "purification_routed_aed": "400.0000", "ts_iso": "..." }`
 - **Client -> Server JSON frames**:
   - `{ "type": "ping" }` -> server replies `{ "type": "pong", "ts_iso": "..." }`.
+
+---
+
+## 13. Built-In Public IP Watch & Telegram Alert Pipeline
+
+### `GET /api/ip-monitor/status`
+Returns the `IpMonitorStatus` object (also included under `ip_monitor` in `GET /api/state`): `enabled`, `current_ip`, `whitelisted_ip`, `previous_ip`, `needs_binance_update`, `last_check_iso`, `last_change_iso`, `telegram_connected`, `telegram_bot_username`, `telegram_token_hint` (masked `****XXXX`, never raw token), `telegram_chat_hint`, `last_telegram_iso`, `last_telegram_status`, and `last_error`.
+
+### `POST /api/ip-monitor/check`
+Runs an immediate multi-source quorum public IPv4 check (4 independent endpoints, requiring 2 agreeing sources). If a confirmed IP change occurred, persists the new IP, creates an in-app notification, and sends a Telegram alert naming the exact new IP when Telegram is connected.
+
+### `POST /api/ip-monitor/preferences`
+Request: `{ "enabled": true }`. Enables or pauses automatic IP change alerts.
+
+### `POST /api/ip-monitor/acknowledge`
+Marks `current_ip` as the user's updated Binance trusted IP baseline (`needs_binance_update = false`).
+
+### `POST /api/ip-monitor/telegram/save`
+Request: `{ "bot_token": "...", "chat_id": "...", "enabled": true, "send_confirmation": true }`. Validates the bot via Telegram `getMe`, rejects accidental bot-self chat IDs (`bot_id == chat_id`), encrypts credentials in the local AES-256-GCM vault (`telegram_bot`), and optionally sends a connection confirmation message.
+
+### `POST /api/ip-monitor/telegram/test`
+Request: `{ "mode": "test" | "simulate_ip_change" }`. Detects this computer's live public IPv4 and delivers a verified Telegram IP alert (`simulate_ip_change` exercises the full change-detection transition pipeline from a temporary synthetic prior IP to the real live IP, then restores clean baseline state).
+
+### `DELETE /api/ip-monitor/telegram`
+Deletes the stored encrypted Telegram alert credentials from the local vault.

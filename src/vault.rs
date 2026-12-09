@@ -768,6 +768,83 @@ impl VaultManager {
         Ok(removed)
     }
 
+    /// Encrypts and stores Telegram Bot Token + Chat ID inside the air-gapped local AES-256-GCM vault.
+    pub fn store_telegram_credentials(
+        &self,
+        bot_token: &str,
+        chat_id: &str,
+        label: Option<&str>,
+    ) -> Result<VaultHandlePublic, String> {
+        let clean_tok = bot_token.trim();
+        let clean_chat = chat_id.trim();
+        if clean_tok.len() < 20 || !clean_tok.contains(':') {
+            return Err("Telegram bot token format is invalid.".to_string());
+        }
+        if clean_chat.is_empty() {
+            return Err("Telegram chat ID is required.".to_string());
+        }
+        let mut payload = self.load_payload()?;
+        payload.records.retain(|r| r.handle.provider != "telegram_bot");
+        payload.seq += 1;
+        let handle = VaultHandlePublic {
+            id: format!("vlt_telegram_bot_{:02}", payload.seq),
+            provider: "telegram_bot".to_string(),
+            label: label
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Telegram Alert Bot")
+                .to_string(),
+            spot_only: true,
+            withdrawals_disabled: true,
+            verified_mode: "telegram_bot_api_verified".to_string(),
+            verified_at_iso: Utc::now().to_rfc3339(),
+            status: "ACTIVE_AIRGAPPED".to_string(),
+            masked_hint: mask_secret_tail(clean_tok),
+        };
+        payload.records.push(StoredSecretRecord {
+            handle: handle.clone(),
+            api_key: clean_tok.to_string(),
+            api_secret: Some(clean_chat.to_string()),
+        });
+        self.save_payload(&payload)?;
+        Ok(handle)
+    }
+
+    /// Transiently decrypts `(bot_token, chat_id, masked_hint)` inside Rust memory for outbound alerts.
+    pub fn get_telegram_credentials(&self) -> Result<Option<(String, String, String)>, String> {
+        let payload = self.load_payload()?;
+        for rec in payload.records.iter().rev() {
+            if rec.handle.provider == "telegram_bot"
+                && rec.handle.status == "ACTIVE_AIRGAPPED"
+                && !rec.api_key.trim().is_empty()
+            {
+                if let Some(ref cid) = rec.api_secret {
+                    if !cid.trim().is_empty() {
+                        return Ok(Some((
+                            rec.api_key.clone(),
+                            cid.clone(),
+                            rec.handle.masked_hint.clone(),
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn clear_telegram_credentials(&self) -> Result<bool, String> {
+        let mut payload = self.load_payload()?;
+        let before = payload.records.len();
+        payload
+            .records
+            .retain(|r| r.handle.provider != "telegram_bot");
+        let removed = payload.records.len() != before;
+        if removed {
+            self.save_payload(&payload)?;
+        }
+        Ok(removed)
+    }
+
     /// Pre-AI Regex + Shannon-Entropy Secret Interceptor.
     /// Runs STRICTLY BEFORE SQLite chat persistence or LLM prompt building.
     pub async fn intercept_and_store_secrets(&self, raw_input: &str) -> Result<InterceptResult, String> {
@@ -1005,6 +1082,7 @@ fn normalize_provider(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "binance_testnet" | "testnet" => "binance_testnet".to_string(),
         "binance" | "binance_spot" => "binance".to_string(),
+        "telegram" | "telegram_bot" => "telegram_bot".to_string(),
         "news" | "news_api" | "newsapi" => "news_api".to_string(),
         "google" | "google_sheets" | "sheets" => "google_sheets".to_string(),
         _ => "generic".to_string(),
@@ -1051,6 +1129,7 @@ fn detect_secret_candidates(input: &str) -> Vec<SecretCandidate> {
         (r"\bya29\.[0-9A-Za-z\-_\.]{24,}\b", "google_sheets", "Google OAuth Token"),
         (r"\bGOCSPX-[0-9A-Za-z\-_]{20,}\b", "google_sheets", "Google Sheets Client Secret"),
         (r"\bgh[pousr]_[A-Za-z0-9]{24,}\b", "generic", "Access Token"),
+        (r"\b\d{8,12}:[A-Za-z0-9_\-]{30,45}\b", "telegram_bot", "Telegram Bot Token"),
     ];
     for (pat, prov, lbl) in prefix_patterns {
         if let Ok(re) = Regex::new(pat) {

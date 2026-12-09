@@ -5559,6 +5559,66 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="row-list" id="vaultHandlesList"></div>
             </div>
+
+            <div class="divider-top" id="ipWatchSection">
+              <div class="card-head">
+                <div>
+                  <h3 class="card-title">Binance IP Watch &amp; Telegram Alerts</h3>
+                  <p class="card-meta body-copy-sm" style="margin-top:4px;">Dynamic home internet can change your public IP and pause restricted Binance keys. SBTA checks your outbound IP automatically and alerts you on Telegram with your new IP.</p>
+                </div>
+                <span class="pill pill-neutral" id="ipWatchStatusPill">Checking IP</span>
+              </div>
+
+              <div class="list-row" style="margin-top:10px;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+                <div class="list-row-main">
+                  <div class="list-row-title">Current Public IP: <span class="mono" id="ipWatchCurrentVal">Checking...</span></div>
+                  <div class="list-row-sub" id="ipWatchMetaSub">Automatic multi-source check runs every 2 minutes.</div>
+                </div>
+                <div class="list-row-right" style="flex-wrap:wrap;gap:8px;">
+                  <button type="button" class="btn btn-sm" id="ipWatchCopyBtn">Copy IP</button>
+                  <button type="button" class="btn btn-sm" id="ipWatchCheckBtn">Check IP Now</button>
+                  <button type="button" class="btn btn-sm btn-primary" id="ipWatchAckBtn" hidden>Mark Updated on Binance</button>
+                </div>
+              </div>
+
+              <div class="list-row" style="margin-top:8px;">
+                <div class="list-row-main">
+                  <div class="list-row-title">Automatic IP Change Alerts</div>
+                  <div class="list-row-sub">Send a Telegram alert with your new IP immediately if your internet address changes or Binance reports an IP restriction error.</div>
+                </div>
+                <label class="switch" aria-label="Toggle automatic IP change alerts">
+                  <input type="checkbox" id="ipWatchEnabledToggle" checked>
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="grid-2" style="margin-top:14px;">
+                <div class="field">
+                  <label for="tgBotTokenInput">Telegram Bot Token</label>
+                  <div class="input-secret-wrap">
+                    <input class="input mono" id="tgBotTokenInput" data-cred-input type="password" autocomplete="off" placeholder="Paste bot token from @BotFather">
+                    <button type="button" class="secret-eye-btn" data-toggle-secret="tgBotTokenInput" aria-label="Show Telegram bot token" aria-pressed="false" title="Show or hide token">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="tgChatIdInput">Telegram Chat ID</label>
+                  <input class="input mono" id="tgChatIdInput" autocomplete="off" placeholder="Your Telegram numeric Chat ID (optional if you tapped Start)">
+                </div>
+              </div>
+              <div class="row-between" style="flex-wrap:wrap;gap:10px;margin-top:8px;">
+                <span class="card-meta" id="ipWatchTelegramSub">Open your bot in Telegram, tap Start, then paste your bot token and personal Chat ID. Stored encrypted on this computer.</span>
+                <div class="head-actions" style="flex-wrap:wrap;gap:8px;">
+                  <button type="button" class="btn btn-sm" id="tgTestAlertBtn" disabled>Send Test IP Alert</button>
+                  <button type="button" class="btn btn-sm btn-danger hold-btn" id="tgDisconnectBtn" hidden>
+                    <span class="hold-fill"></span>
+                    <span class="hold-btn-label">Hold to Disconnect</span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-primary" id="tgConnectSaveBtn">Connect Telegram</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Account Tab 3: Dashboard Layout -->
@@ -9690,6 +9750,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         if ($('#exProvider')) $('#exProvider').value = envProv;
       }
       renderVaultHandles();
+      renderIpMonitorPanel();
     }
     if (tab === 'layout') renderLayoutEditor();
     if (tab === 'updates') loadUpdatesStatus();
@@ -9816,6 +9877,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderSystemReliability();
       renderAiSetupAndMemory();
       renderVaultHandles();
+      renderIpMonitorPanel();
       renderLayoutEditor();
       return;
     }
@@ -9842,6 +9904,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     renderSystemReliability();
     renderAiSetupAndMemory();
     renderVaultHandles();
+    renderIpMonitorPanel();
     renderLayoutEditor();
   }
 
@@ -10608,7 +10671,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   }
 
   function renderVaultHandles() {
-    const handles = (app.state && app.state.vault && app.state.vault.handles) || [];
+    const handles = ((app.state && app.state.vault && app.state.vault.handles) || [])
+      .filter(h => h.provider !== 'telegram_bot');
     const list = $('#vaultHandlesList');
     if (!handles.length) {
       list.innerHTML = '<div class="empty-state"><p>No exchange API keys stored yet. Add a Binance Testnet key first to practice safely.</p></div>';
@@ -10740,6 +10804,201 @@ html[data-theme="light"] .mismatch-prompt-banner {
       btn.textContent = prevLbl;
     }
   });
+
+  function renderIpMonitorPanel() {
+    const ipm = app.state && app.state.ip_monitor;
+    const pill = $('#ipWatchStatusPill');
+    const curVal = $('#ipWatchCurrentVal');
+    const metaSub = $('#ipWatchMetaSub');
+    const ackBtn = $('#ipWatchAckBtn');
+    const toggle = $('#ipWatchEnabledToggle');
+    const tgSub = $('#ipWatchTelegramSub');
+    const testBtn = $('#tgTestAlertBtn');
+    const discBtn = $('#tgDisconnectBtn');
+    const saveBtn = $('#tgConnectSaveBtn');
+    if (!pill || !curVal) return;
+
+    if (!ipm) {
+      pill.className = 'pill pill-neutral';
+      pill.textContent = 'Checking IP';
+      curVal.textContent = 'Pending check...';
+      return;
+    }
+
+    curVal.textContent = ipm.current_ip || 'Not checked yet';
+    if (toggle) toggle.checked = Boolean(ipm.enabled);
+
+    if (ipm.needs_binance_update) {
+      pill.className = 'pill pill-warn';
+      pill.textContent = 'IP Changed · Update Binance';
+    } else if (ipm.telegram_connected && ipm.current_ip) {
+      pill.className = 'pill pill-pos';
+      pill.textContent = 'IP Stable · Telegram Ready';
+    } else if (ipm.current_ip) {
+      pill.className = 'pill pill-pos';
+      pill.textContent = 'IP Stable';
+    } else {
+      pill.className = 'pill pill-neutral';
+      pill.textContent = 'Checking IP';
+    }
+
+    const parts = [];
+    if (ipm.whitelisted_ip) parts.push(`Binance baseline: ${ipm.whitelisted_ip}`);
+    if (ipm.last_check_iso) parts.push(`Last checked ${fmtLocalTime(ipm.last_check_iso)}`);
+    if (ipm.last_change_iso) parts.push(`Changed ${fmtLocalTime(ipm.last_change_iso)}`);
+    if (ipm.last_error) parts.push(cleanText(ipm.last_error));
+    if (metaSub) metaSub.textContent = parts.length ? parts.join(' · ') : 'Automatic multi-source check runs every 2 minutes.';
+
+    if (ackBtn) ackBtn.hidden = !ipm.needs_binance_update;
+    if (testBtn) testBtn.disabled = !ipm.telegram_connected;
+    if (discBtn) discBtn.hidden = !ipm.telegram_connected;
+    if (saveBtn) saveBtn.textContent = ipm.telegram_connected ? 'Update Telegram' : 'Connect Telegram';
+
+    if (tgSub) {
+      if (ipm.telegram_connected) {
+        const tgParts = [
+          `Connected (${ipm.telegram_bot_username || 'Telegram Bot'}, token ${ipm.telegram_token_hint || '****'}, chat ${ipm.telegram_chat_hint || '****'})`
+        ];
+        if (ipm.last_telegram_iso) {
+          const stLabel = ipm.last_telegram_status === 'sent' ? 'Last alert sent' : 'Last attempt';
+          tgParts.push(`${stLabel} ${fmtLocalTime(ipm.last_telegram_iso)}`);
+        }
+        tgSub.textContent = tgParts.join(' · ');
+      } else {
+        tgSub.textContent = 'Open your bot in Telegram, tap Start, then paste your bot token and personal Chat ID. Stored encrypted on this computer.';
+      }
+    }
+  }
+
+  $('#ipWatchCopyBtn')?.addEventListener('click', async () => {
+    const ip = app.state && app.state.ip_monitor && app.state.ip_monitor.current_ip;
+    if (!ip) {
+      showToast('No public IP detected yet. Click Check IP Now first.', 'warn');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(ip);
+      showToast(`Copied public IP ${ip}`, 'pos');
+    } catch {
+      showToast(`Your public IP is ${ip}`, 'pos');
+    }
+  });
+
+  $('#ipWatchCheckBtn')?.addEventListener('click', async () => {
+    const btn = $('#ipWatchCheckBtn');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+    try {
+      const res = await apiJson('/api/ip-monitor/check', { method: 'POST', body: '{}' });
+      await loadState();
+      renderIpMonitorPanel();
+      showToast(res.detail || 'Public IP check completed', res.ip_changed ? 'warn' : 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
+  $('#ipWatchAckBtn')?.addEventListener('click', async () => {
+    try {
+      const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST', body: '{}' });
+      await loadState();
+      renderIpMonitorPanel();
+      showToast(res.detail || 'Marked current public IP as updated on Binance', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  });
+
+  $('#ipWatchEnabledToggle')?.addEventListener('change', async (ev) => {
+    try {
+      await apiJson('/api/ip-monitor/preferences', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: Boolean(ev.target.checked) })
+      });
+      await loadState();
+      renderIpMonitorPanel();
+      showToast(ev.target.checked ? 'Automatic IP change alerts enabled' : 'Automatic IP change alerts paused', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  });
+
+  $('#tgConnectSaveBtn')?.addEventListener('click', async () => {
+    const token = sanitizeCredInput($('#tgBotTokenInput').value);
+    const chatId = ($('#tgChatIdInput').value || '').trim();
+    if (token.length < 20 || !token.includes(':')) {
+      showToast('Enter a valid Telegram Bot Token from @BotFather', 'warn');
+      return;
+    }
+    const btn = $('#tgConnectSaveBtn');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Verifying...';
+    try {
+      const res = await apiJson('/api/ip-monitor/telegram/save', {
+        method: 'POST',
+        body: JSON.stringify({
+          bot_token: token,
+          chat_id: chatId,
+          enabled: Boolean($('#ipWatchEnabledToggle')?.checked ?? true),
+          send_confirmation: true
+        })
+      });
+      $('#tgBotTokenInput').value = '';
+      $('#tgChatIdInput').value = '';
+      await loadState();
+      renderIpMonitorPanel();
+      showToast(
+        res.confirmation_sent
+          ? `Telegram connected (${res.bot_username || 'Bot'}) and confirmation sent`
+          : `Telegram connected (${res.bot_username || 'Bot'})`,
+        'pos'
+      );
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
+  $('#tgTestAlertBtn')?.addEventListener('click', async () => {
+    const btn = $('#tgTestAlertBtn');
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Sending Test...';
+    try {
+      const res = await apiJson('/api/ip-monitor/telegram/test', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'test' })
+      });
+      await loadState();
+      renderIpMonitorPanel();
+      showToast(res.detail || 'Test IP alert sent to Telegram', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  });
+
+  if ($('#tgDisconnectBtn')) {
+    attachPressAndHold($('#tgDisconnectBtn'), async () => {
+      try {
+        await apiJson('/api/ip-monitor/telegram', { method: 'DELETE' });
+        await loadState();
+        renderIpMonitorPanel();
+        showToast('Telegram alert connection removed', 'warn');
+      } catch (e) {
+        showToast(e.message, 'neg');
+      }
+    });
+  }
 
   // Declarative Dashboard Layout Editor
   let draftLayout = null;

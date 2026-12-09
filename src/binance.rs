@@ -450,33 +450,80 @@ pub async fn fetch_live_tickers(symbols: &[&str], use_testnet: bool) -> Vec<Live
         _ => false,
     };
 
-    if batch_ok && !out.is_empty() {
+    if batch_ok && out.len() >= want.len() {
         out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
         return out;
     }
 
-    // Fallback for small lists only (never loop 500x sequentially!)
-    for sym in symbols.iter().take(12) {
-        let one_url = format!("{primary}/api/v3/ticker/24hr?symbol={}", sym.to_ascii_uppercase());
-        if let Ok(resp) = http.get(&one_url).send().await {
+    // Full-universe lightweight `/api/v3/ticker/price` fallback for any symbols omitted by
+    // `/api/v3/ticker/24hr` (prevents Testnet 24hr timeouts from dropping held positions!).
+    let mut seen: std::collections::HashSet<String> =
+        out.iter().map(|r| r.symbol.clone()).collect();
+    let price_venues: &[&str] = if use_testnet {
+        &[TESTNET_BASE, MAINNET_BASE]
+    } else {
+        &[MAINNET_BASE]
+    };
+    for &venue in price_venues {
+        if seen.len() >= want.len() {
+            break;
+        }
+        let price_url = format!("{venue}/api/v3/ticker/price");
+        if let Ok(resp) = http.get(&price_url).send().await {
             if resp.status().is_success() {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    let price = v
-                        .get("lastPrice")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    let pct = v
-                        .get("priceChangePercent")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(0.0);
-                    if price > 0.0 {
-                        out.push(LiveTickerRow {
-                            symbol: (*sym).to_ascii_uppercase(),
-                            price,
-                            change_24h_pct: pct,
-                        });
+                if let Ok(arr) = resp.json::<Vec<serde_json::Value>>().await {
+                    for v in arr {
+                        let sym = v
+                            .get("symbol")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_uppercase();
+                        if !want.contains(&sym) || seen.contains(&sym) {
+                            continue;
+                        }
+                        let price = v
+                            .get("price")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if price > 0.0 && price.is_finite() {
+                            seen.insert(sym.clone());
+                            out.push(LiveTickerRow {
+                                symbol: sym,
+                                price,
+                                change_24h_pct: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Small-list per-symbol fallback only if batch endpoints both returned nothing
+    if out.is_empty() {
+        for sym in symbols.iter().take(12) {
+            let one_url = format!("{primary}/api/v3/ticker/24hr?symbol={}", sym.to_ascii_uppercase());
+            if let Ok(resp) = http.get(&one_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        let price = v
+                            .get("lastPrice")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        let pct = v
+                            .get("priceChangePercent")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        if price > 0.0 {
+                            out.push(LiveTickerRow {
+                                symbol: (*sym).to_ascii_uppercase(),
+                                price,
+                                change_24h_pct: pct,
+                            });
+                        }
                     }
                 }
             }
