@@ -23,8 +23,8 @@ use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest};
 use crate::system_guard::SystemGuard;
 use crate::spot_engine::SpotEngine;
 use crate::updater::{
-    apply_verified_update, check_live_release_manifest, get_update_status,
-    sync_installed_binary_version, ApplyUpdateRequest, APP_VERSION,
+    apply_verified_update, check_live_release_manifest, get_update_status, install_staged_update,
+    start_update_download, sync_installed_binary_version, ApplyUpdateRequest, APP_VERSION,
 };
 use crate::vault::{
     format_binance_user_error, sanitize_api_credential, split_pasted_key_and_secret,
@@ -89,8 +89,8 @@ pub struct ActiveSpotPositionView {
 pub struct AppState {
     pub port: u16,
     pub started_at: Instant,
-    pub vault: VaultManager,
-    pub ledger: LedgerDb,
+    pub vault: Arc<VaultManager>,
+    pub ledger: Arc<LedgerDb>,
     pub brain: BrainEngine,
     pub system_guard: SystemGuard,
     pub ws_tx: broadcast::Sender<String>,
@@ -101,6 +101,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(port: u16, vault: VaultManager, ledger: LedgerDb) -> Arc<Self> {
+        let vault = Arc::new(vault);
+        let ledger = Arc::new(ledger);
         sync_installed_binary_version(&ledger);
         let _ = ledger.repair_false_testnet_gap_alerts();
         let prof = ledger.get_profile().unwrap_or_default();
@@ -131,8 +133,32 @@ impl AppState {
         };
         let brain = BrainEngine::new();
         let saved_model_id = ledger.get_meta("active_local_model_id", "");
-        if !saved_model_id.trim().is_empty() {
-            brain.hydrate_active_model_id(&saved_model_id);
+        let saved_model_trim = saved_model_id.trim();
+        let is_legacy_picker_id = matches!(
+            saved_model_trim,
+            "nanbeige-4.3-3b" | "nanbeige-4.3-3b-hq" | "qwen3-4b"
+        );
+        if is_legacy_picker_id
+            && brain
+                .list_local_models()
+                .models
+                .iter()
+                .any(|m| m.id == "aras-ai-4b" && m.installed)
+        {
+            let _ = ledger.set_meta("active_local_model_id", "aras-ai-4b");
+            brain.hydrate_active_model_id("aras-ai-4b");
+        } else if !saved_model_trim.is_empty() {
+            brain.hydrate_active_model_id(saved_model_trim);
+        }
+        let last_loaded_model = ledger.get_meta("engine_last_model_loaded", "");
+        let last_loaded_low = last_loaded_model.to_ascii_lowercase();
+        if last_loaded_low.contains("nanbeige")
+            || last_loaded_low.contains("qwen")
+            || last_loaded_low.contains("gguf")
+            || last_loaded_low.contains("3b")
+            || last_loaded_low.contains("4b")
+        {
+            let _ = ledger.set_meta("engine_last_model_loaded", "Aras AI");
         }
         brain.refresh_live_context(&ledger, &vault, "startup");
         Arc::new(Self {
@@ -152,6 +178,21 @@ impl AppState {
     pub fn refresh_ecosystem(&self, reason: &str) {
         self.brain
             .refresh_live_context(&self.ledger, &self.vault, reason);
+        #[cfg(not(test))]
+        {
+            let ws_tx = self.ws_tx.clone();
+            let on_updated: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Ok(txt) = serde_json::to_string(&json!({
+                    "type": "state_changed",
+                    "reason": "aras_ambient_pulse",
+                    "ts_iso": Utc::now().to_rfc3339()
+                })) {
+                    let _ = ws_tx.send(txt);
+                }
+            });
+            self.brain
+                .trigger_ambient_refresh(&self.ledger, &self.vault, reason, Some(on_updated));
+        }
     }
 
     fn record_auto_sync(&self, enabled: bool, env: &str, result: &str, detail: &str, ts_utc: Option<&str>) {
@@ -292,6 +333,12 @@ impl AppState {
         let unread_notifications_count = self.ledger.unread_notifications_count();
         let (pending_unclassified_outflow_usd, pending_unclassified_inflow_usd) =
             self.ledger.get_pending_unclassified_usd(usd_to_aed);
+        let executed_trades = self.ledger.list_executed_spot_trades(30).unwrap_or_default();
+        let trades_summary = self
+            .ledger
+            .compute_spot_trades_summary(usd_to_aed)
+            .unwrap_or_default();
+        let aras_ambient = self.brain.latest_ambient_pulse(&self.ledger, &self.vault);
 
         let auto_sync_status = {
             let mut snap = self
@@ -385,6 +432,9 @@ impl AppState {
             "reconciliation_discrepancy_aed": stmt.reconciliation.discrepancy_aed,
             "positions": positions,
             "decisions": decisions,
+            "executed_trades": executed_trades,
+            "trades_summary": trades_summary,
+            "aras_ambient": aras_ambient,
             "outflows": outflows,
             "performance": perf,
             "vault": vault_st,
@@ -563,15 +613,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }
         });
 
-        // Pre-warm Aras AI live greeting cache right after startup so Overview displays it immediately.
-        let st_brief = Arc::clone(&state);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            let _ = st_brief
-                .brain
-                .generate_live_briefing(&st_brief.ledger, &st_brief.vault, false)
-                .await;
-        });
+        // Pre-warm Aras AI ambient intelligence cleanly on startup right after the 6s initial balance sync.
+        #[cfg(not(test))]
+        {
+            let st_brief = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                st_brief.refresh_ecosystem("startup_ambient");
+            });
+        }
 
         // Unified single-package experience: if the bundled local inference engine is present
         // without the local model weights (e.g. fresh macOS/Linux install or offline Windows install),
@@ -654,6 +704,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     )
                     .await;
                     if resolved > 0 {
+                        st_engine.refresh_ecosystem("jepa_post_mortem");
                         st_engine.broadcast_event(json!({
                             "type": "state_changed",
                             "reason": "jepa_post_mortem",
@@ -775,6 +826,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                             st_shariah.ledger.run_four_source_audit()
                         };
                         if res.is_ok() {
+                            st_shariah.refresh_ecosystem("shariah_audit_daily");
                             st_shariah.broadcast_event(json!({
                                 "type": "state_changed",
                                 "reason": "shariah_audit_daily",
@@ -830,6 +882,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/tickers", get(api_public_tickers))
         .route("/api/coin/:symbol/chart", get(api_coin_chart))
         .route("/api/decisions", get(api_decisions_get))
+        .route("/api/trades", get(api_trades_get))
         .route("/api/performance", get(api_performance_get))
         .route("/api/outflows", get(api_outflows_get))
         .route("/api/outflows/:id/confirm", post(api_outflow_confirm))
@@ -875,6 +928,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/chat/provider/test", post(api_chat_provider_test))
         .route("/api/aras/briefing", get(api_aras_briefing))
+        .route("/api/aras/coin-brief/:symbol", get(api_aras_coin_brief))
         .route("/api/cmm/status", get(api_cmm_status))
         .route("/api/jepa/status", get(api_jepa_status))
         .route("/api/jepa/evolve", post(api_jepa_evolve))
@@ -904,6 +958,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/shariah/unwind-red", post(api_shariah_unwind_red))
         .route("/api/updates/status", get(api_updates_status))
         .route("/api/updates/check", post(api_updates_check))
+        .route("/api/updates/download", post(api_updates_download))
+        .route("/api/updates/install", post(api_updates_install))
         .route("/api/updates/apply", post(api_updates_apply))
         .route("/ws", get(ws_handler))
         .with_state(state)
@@ -1151,6 +1207,7 @@ async fn api_coins_pin(
             let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("coin_pinned");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "coin_pinned",
@@ -1202,6 +1259,7 @@ async fn api_coins_exclude(
             let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("coin_excluded");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "coin_excluded",
@@ -1237,6 +1295,7 @@ async fn api_coins_restore(
             let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("coin_restored");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "coin_restored",
@@ -1289,6 +1348,64 @@ async fn api_aras_briefing(
     Json(b).into_response()
 }
 
+async fn api_aras_coin_brief(
+    State(st): State<Arc<AppState>>,
+    Path(symbol): Path<String>,
+) -> Response {
+    let sym = crate::shariah::normalize_symbol(&symbol);
+    if sym.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "symbol is required" })),
+        )
+            .into_response();
+    }
+    let brief = st
+        .brain
+        .get_or_synthesize_coin_brief(&sym, &st.ledger, &st.vault)
+        .await;
+    Json(json!({
+        "ok": true,
+        "symbol": brief.symbol,
+        "updated_iso": brief.updated_iso,
+        "generated_by_llm": brief.generated_by_llm,
+        "verdict_label": brief.verdict_label,
+        "thesis": brief.thesis,
+        "risk_watch": brief.risk_watch
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct TradesQuery {
+    limit: Option<usize>,
+}
+
+async fn api_trades_get(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<TradesQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let fx = st.brain.cached_fx_or_default();
+    let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+    match (
+        st.ledger.list_executed_spot_trades(limit),
+        st.ledger.compute_spot_trades_summary(usd_to_aed),
+    ) {
+        (Ok(trades), Ok(summary)) => Json(json!({
+            "ok": true,
+            "trades": trades,
+            "summary": summary
+        }))
+        .into_response(),
+        (Err(e), _) | (_, Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_cmm_status(State(st): State<Arc<AppState>>) -> Response {
     let status = st.brain.cmm_status(&st.ledger);
     Json(json!({ "ok": true, "cmm": status })).into_response()
@@ -1305,6 +1422,7 @@ async fn api_jepa_evolve(State(st): State<Arc<AppState>>) -> Response {
         Ok(report) => {
             let jepa = SpotEngine::jepa_status(&st.ledger, &st.brain);
             st.brain.invalidate_briefing_cache();
+            st.refresh_ecosystem("jepa_evolution");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "jepa_evolution",
@@ -2259,6 +2377,7 @@ async fn api_shariah_audit_run(State(st): State<Arc<AppState>>) -> Response {
                 "HALAL_PASS",
                 120,
             );
+            st.refresh_ecosystem("shariah_audit");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "shariah_audit",
@@ -2294,6 +2413,7 @@ async fn api_compliance_flip(
 ) -> Response {
     match st.ledger.execute_compliance_flip(&req) {
         Ok(ev) => {
+            st.refresh_ecosystem("shariah_compliance_flip");
             st.broadcast_event(json!({
                 "type": "compliance_flip",
                 "symbol": ev.symbol,
@@ -3632,11 +3752,15 @@ async fn api_news_config(
             .into_response();
     }
     let _ = st.ledger.set_meta("news_custom_minutes", &mins.to_string());
-    Json(st.brain.get_live_news_feed(&st.ledger, true).await).into_response()
+    let feed = st.brain.get_live_news_feed(&st.ledger, true).await;
+    st.refresh_ecosystem("news_config");
+    Json(feed).into_response()
 }
 
 async fn api_news_refresh(State(st): State<Arc<AppState>>) -> Json<NewsFeedResponse> {
-    Json(st.brain.get_live_news_feed(&st.ledger, true).await)
+    let feed = st.brain.get_live_news_feed(&st.ledger, true).await;
+    st.refresh_ecosystem("news_refresh");
+    Json(feed)
 }
 
 async fn api_sleep_status(State(st): State<Arc<AppState>>) -> Response {
@@ -3706,6 +3830,63 @@ async fn api_updates_check(State(st): State<Arc<AppState>>) -> Response {
         Ok(u) => Json(u).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_updates_download(State(st): State<Arc<AppState>>) -> Response {
+    match start_update_download(Arc::clone(&st.ledger), Arc::clone(&st.vault)) {
+        Ok(u) => {
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "update_download_started",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            Json(u).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InstallUpdateReq {
+    #[serde(default = "default_relaunch_true")]
+    relaunch: bool,
+}
+
+fn default_relaunch_true() -> bool {
+    true
+}
+
+async fn api_updates_install(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<InstallUpdateReq>>,
+) -> Response {
+    let should_relaunch = body.map(|Json(r)| r.relaunch).unwrap_or(true);
+    match install_staged_update(&st.ledger, &st.vault) {
+        Ok(res) => {
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "update_installed",
+                "relaunch_required": res.relaunch_required,
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            #[cfg(not(test))]
+            if res.ok && res.relaunch_required && should_relaunch {
+                crate::updater::schedule_self_relaunch_after_install();
+            }
+            #[cfg(test)]
+            let _ = should_relaunch;
+            Json(res).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": e})),
         )
             .into_response(),
@@ -5309,6 +5490,155 @@ mod tests {
         std::env::remove_var("SBTA_BINANCE_MAINNET_BASE");
         mock_tn_srv.abort();
         mock_live_srv.abort();
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_trades_ambient_state_and_updater_endpoints_wire_cleanly() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "sbta_server_ambient_trades_{}",
+            rand::random::<u64>()
+        ));
+        let vault = VaultManager::open_at(dir.clone())?;
+        let ledger = LedgerDb::open(&dir)?;
+        ledger.set_meta("engine_last_model_loaded", "Nanbeige 4.3 · 3B Reasoning")?;
+        ledger.set_meta("active_local_model_id", "nanbeige-4.3-3b")?;
+        ledger.apply_takeover(&TakeoverRequest {
+            base_currency: "AED".to_string(),
+            cash_balance_aed: Some("50000.0000".to_string()),
+            cash_balance_subfils: None,
+            nisab_standard: "silver_595g".to_string(),
+            hawl_day: 1,
+            positions: Vec::new(),
+        })?;
+        ledger.record_executed_spot_buy(
+            "SOLUSDT",
+            10.0,
+            1500.0,
+            0.0,
+            150.0,
+            3.6725,
+            250,
+            500,
+            "JEPA starter buy. (Order #7001)",
+        )?;
+        ledger.record_executed_spot_sell(
+            "SOLUSDT",
+            10.0,
+            1650.0,
+            0.0,
+            165.0,
+            3.6725,
+            "Take-profit hit. (Order #7002)",
+        )?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let state = AppState::new(port, vault, ledger);
+        assert_eq!(
+            state.ledger.get_meta("engine_last_model_loaded", ""),
+            "Aras AI"
+        );
+        if state
+            .brain
+            .list_local_models()
+            .models
+            .iter()
+            .any(|m| m.id == "aras-ai-4b" && m.installed)
+        {
+            assert_eq!(
+                state.ledger.get_meta("active_local_model_id", ""),
+                "aras-ai-4b"
+            );
+        }
+        let app = build_router(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let base = format!("http://127.0.0.1:{port}");
+
+        // 1. /api/trades returns both fills + exact realized summary
+        let tr: Value = client
+            .get(format!("{base}/api/trades?limit=25"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(tr["ok"], true);
+        assert_eq!(tr["trades"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(tr["trades"][0]["side"], "SELL");
+        assert_eq!(tr["trades"][0]["realized_pnl_bps"], 1000);
+        assert_eq!(tr["trades"][1]["side"], "BUY");
+        assert_eq!(tr["summary"]["total_trades"], 2);
+        assert_eq!(tr["summary"]["buy_count"], 1);
+        assert_eq!(tr["summary"]["sell_count"], 1);
+        assert!((tr["summary"]["realized_pnl_usd"].as_f64().unwrap_or(0.0) - 150.0).abs() < 0.05);
+
+        // 2. /api/state contains executed_trades, trades_summary, aras_ambient, and exact 0.0000 discrepancy
+        let st: Value = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["reconciliation_discrepancy_aed"], "0.0000");
+        assert_eq!(st["executed_trades"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(st["trades_summary"]["total_trades"], 2);
+        assert!(st["aras_ambient"]["overview_headline"]
+            .as_str()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false));
+        assert!(st["aras_ambient"]["trades_insight"].is_string());
+        assert!(st["aras_ambient"]["screening_insight"].is_string());
+        assert!(st["aras_ambient"]["performance_critique"].is_string());
+        assert!(st["aras_ambient"]["activity_insight"].is_string());
+        assert!(st["aras_ambient"]["statement_insight"].is_string());
+        assert!(st["aras_ambient"]["account_insight"].is_string());
+
+        // 3. /api/updates/status has all new download/install fields; download/install fail closed when unstaged
+        let upd: Value = client
+            .get(format!("{base}/api/updates/status"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(upd["ok"], true);
+        assert_eq!(upd["downloading"], false);
+        assert_eq!(upd["ready_to_install"], false);
+        assert!(upd["install_mode"].is_string());
+        assert!(upd["download_progress_pct"].is_number());
+
+        let dl_fail = client
+            .post(format!("{base}/api/updates/download"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(dl_fail.status().as_u16(), 400);
+
+        let inst_fail = client
+            .post(format!("{base}/api/updates/install"))
+            .json(&json!({ "relaunch": false }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(inst_fail.status().as_u16(), 400);
+
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
         Ok(())

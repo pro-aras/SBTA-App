@@ -43,7 +43,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
@@ -225,8 +225,52 @@ struct CachedBriefing {
     fetched_at: Instant,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArasAmbientPulse {
+    pub seq: u64,
+    pub updated_iso: String,
+    pub generated_by_llm: bool,
+    pub latency_ms: f64,
+    pub state_posture: String,
+    pub overview_headline: String,
+    pub overview_reasoning: String,
+    pub trades_insight: String,
+    pub screening_insight: String,
+    pub performance_critique: String,
+    pub activity_insight: String,
+    pub statement_insight: String,
+    pub account_insight: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArasCoinBrief {
+    pub symbol: String,
+    pub updated_iso: String,
+    pub generated_by_llm: bool,
+    pub verdict_label: String,
+    pub thesis: String,
+    pub risk_watch: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAmbientPulse {
+    pulse: ArasAmbientPulse,
+    fingerprint: String,
+    updated_at: Instant,
+}
+
+struct AmbientInFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AmbientInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 pub struct BrainEngine {
-    harness: QwenHarness,
+    harness: Arc<QwenHarness>,
     http: reqwest::Client,
     cmm: Mutex<CmmEngine>,
     cmm_hydrated: AtomicBool,
@@ -238,6 +282,10 @@ pub struct BrainEngine {
     cached_news: Mutex<Option<CachedNews>>,
     cached_fx: Mutex<Option<CachedFx>>,
     cached_briefing: Mutex<Option<CachedBriefing>>,
+    ambient_pulse: Arc<Mutex<Option<CachedAmbientPulse>>>,
+    ambient_refresh_in_flight: Arc<AtomicBool>,
+    ambient_seq: Arc<AtomicU64>,
+    coin_brief_cache: Mutex<HashMap<String, (Instant, ArasCoinBrief)>>,
     live_ctx_seq: AtomicU64,
     live_ctx_tx: watch::Sender<Arc<LiveBrainContext>>,
 }
@@ -253,7 +301,7 @@ impl BrainEngine {
         let http = b.build().unwrap_or_else(|_| reqwest::Client::new());
         let (live_ctx_tx, _) = watch::channel(Arc::new(LiveBrainContext::default()));
         Self {
-            harness: QwenHarness::new(),
+            harness: Arc::new(QwenHarness::new()),
             http,
             cmm: Mutex::new(CmmEngine::load_default()),
             cmm_hydrated: AtomicBool::new(false),
@@ -265,6 +313,10 @@ impl BrainEngine {
             cached_news: Mutex::new(None),
             cached_fx: Mutex::new(None),
             cached_briefing: Mutex::new(None),
+            ambient_pulse: Arc::new(Mutex::new(None)),
+            ambient_refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            ambient_seq: Arc::new(AtomicU64::new(0)),
+            coin_brief_cache: Mutex::new(HashMap::new()),
             live_ctx_seq: AtomicU64::new(0),
             live_ctx_tx,
         }
@@ -559,6 +611,348 @@ impl BrainEngine {
         }
     }
 
+    /// 0ms instant RAM read returning the latest cached on-device Aras AI ambient intelligence
+    /// pulse, or a crisp state-derived warm-up pulse grounded strictly in real live numbers.
+    pub fn latest_ambient_pulse(&self, ledger: &LedgerDb, vault: &VaultManager) -> ArasAmbientPulse {
+        if let Ok(guard) = self.ambient_pulse.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.pulse.clone();
+            }
+        }
+        let cur = self.live_context();
+        let snap = if cur.seq > 0 {
+            cur
+        } else {
+            Arc::new(self.build_live_context_snapshot(
+                0,
+                &Utc::now().to_rfc3339(),
+                "ambient_warmup",
+                ledger,
+                vault,
+            ))
+        };
+        let fx = self.cached_fx_or_default();
+        build_deterministic_ambient_pulse(&snap, &fx)
+    }
+
+    /// Non-blocking background synthesis of Aras AI ambient intelligence across every SBTA screen.
+    /// Skips cleanly if state fingerprint is unchanged within 300s or a refresh is already running.
+    pub fn trigger_ambient_refresh(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        reason: &str,
+        on_updated: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        let cur = self.live_context();
+        let snap = if cur.seq > 0 {
+            cur
+        } else {
+            Arc::new(self.build_live_context_snapshot(
+                0,
+                &Utc::now().to_rfc3339(),
+                reason,
+                ledger,
+                vault,
+            ))
+        };
+        let fingerprint = compute_ambient_fingerprint(&snap);
+        if let Ok(guard) = self.ambient_pulse.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.pulse.generated_by_llm
+                    && cached.fingerprint == fingerprint
+                    && cached.updated_at.elapsed() < Duration::from_secs(300)
+                {
+                    return;
+                }
+            }
+        }
+
+        if QwenHarness::resolve_infer_binary().is_none()
+            || self.harness.resolve_active_model_path().is_none()
+        {
+            return;
+        }
+
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        if self
+            .ambient_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let fx = self.cached_fx_or_default();
+        let (compact_state, audit_context, has_live_prices) =
+            build_ambient_compact_brief(&snap, &fx, reason);
+        let fallback_pulse = build_deterministic_ambient_pulse(&snap, &fx);
+
+        let harness = Arc::clone(&self.harness);
+        let ambient_pulse = Arc::clone(&self.ambient_pulse);
+        let in_flight = Arc::clone(&self.ambient_refresh_in_flight);
+        let ambient_seq = Arc::clone(&self.ambient_seq);
+
+        rt.spawn(async move {
+            let _guard = AmbientInFlightGuard { flag: in_flight };
+            let Ok((raw_json, comp)) = harness
+                .synthesize_ambient_pulse_json(AMBIENT_PULSE_SYSTEM_PROMPT, &compact_state)
+                .await
+            else {
+                return;
+            };
+
+            let mut grounded_ok: usize = 0;
+            let pick = |candidate: &str, fallback: &str, ok_counter: &mut usize| -> String {
+                let cleaned = clean_ambient_prose(candidate);
+                if cleaned.is_empty() {
+                    return fallback.to_string();
+                }
+                let audit = audit_reply_grounding(&cleaned, &audit_context, has_live_prices);
+                if audit.grounded {
+                    *ok_counter += 1;
+                    cleaned
+                } else {
+                    fallback.to_string()
+                }
+            };
+
+            let state_posture = pick(
+                &raw_json.state_posture,
+                &fallback_pulse.state_posture,
+                &mut grounded_ok,
+            );
+            let overview_headline = pick(
+                &raw_json.overview_headline,
+                &fallback_pulse.overview_headline,
+                &mut grounded_ok,
+            );
+            let overview_reasoning = pick(
+                &raw_json.overview_reasoning,
+                &fallback_pulse.overview_reasoning,
+                &mut grounded_ok,
+            );
+            let trades_insight = pick(
+                &raw_json.trades_insight,
+                &fallback_pulse.trades_insight,
+                &mut grounded_ok,
+            );
+            let screening_insight = pick(
+                &raw_json.screening_insight,
+                &fallback_pulse.screening_insight,
+                &mut grounded_ok,
+            );
+            let performance_critique = pick(
+                &raw_json.performance_critique,
+                &fallback_pulse.performance_critique,
+                &mut grounded_ok,
+            );
+            let activity_insight = pick(
+                &raw_json.activity_insight,
+                &fallback_pulse.activity_insight,
+                &mut grounded_ok,
+            );
+            let statement_insight = pick(
+                &raw_json.statement_insight,
+                &fallback_pulse.statement_insight,
+                &mut grounded_ok,
+            );
+            let account_insight = pick(
+                &raw_json.account_insight,
+                &fallback_pulse.account_insight,
+                &mut grounded_ok,
+            );
+
+            if grounded_ok < 3 {
+                return;
+            }
+
+            let seq = ambient_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let pulse = ArasAmbientPulse {
+                seq,
+                updated_iso: Utc::now().to_rfc3339(),
+                generated_by_llm: true,
+                latency_ms: (comp.total_ms * 10.0).round() / 10.0,
+                state_posture,
+                overview_headline,
+                overview_reasoning,
+                trades_insight,
+                screening_insight,
+                performance_critique,
+                activity_insight,
+                statement_insight,
+                account_insight,
+            };
+
+            if let Ok(mut guard) = ambient_pulse.lock() {
+                *guard = Some(CachedAmbientPulse {
+                    pulse,
+                    fingerprint,
+                    updated_at: Instant::now(),
+                });
+            }
+            if let Some(cb) = on_updated {
+                cb();
+            }
+        });
+    }
+
+    /// Returns a 5-minute RAM-cached coin thesis or synthesizes one interactively via Aras AI
+    /// grounded strictly in Shariah audit, held position, JEPA counterfactuals, CMM, and news.
+    pub async fn get_or_synthesize_coin_brief(
+        &self,
+        symbol: &str,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+    ) -> ArasCoinBrief {
+        let raw_sym = symbol.trim().to_ascii_uppercase();
+        let sym = if raw_sym.is_empty() {
+            "BTCUSDT".to_string()
+        } else if raw_sym.ends_with("USDT") {
+            raw_sym
+        } else {
+            format!("{raw_sym}USDT")
+        };
+
+        if let Ok(cache) = self.coin_brief_cache.lock() {
+            if let Some((fetched_at, brief)) = cache.get(&sym) {
+                let ttl = if brief.generated_by_llm {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(20)
+                };
+                if fetched_at.elapsed() < ttl {
+                    return brief.clone();
+                }
+            }
+        }
+
+        // Snapshot all coin-specific state synchronously BEFORE any async inference call.
+        let cur = self.live_context();
+        let snap = if cur.seq > 0 {
+            cur
+        } else {
+            Arc::new(self.build_live_context_snapshot(
+                0,
+                &Utc::now().to_rfc3339(),
+                "coin_brief",
+                ledger,
+                vault,
+            ))
+        };
+        let fx = self.cached_fx_or_default();
+        let cur_code = if snap.display_currency.is_empty() {
+            "USD"
+        } else {
+            snap.display_currency.as_str()
+        };
+        let disp_rate = *fx.rates.get(cur_code).unwrap_or(&1.0);
+
+        let token_audit = ledger.get_shariah_audit().ok().and_then(|au| {
+            au.tokens
+                .into_iter()
+                .find(|t| t.symbol.eq_ignore_ascii_case(&sym))
+        });
+        let pos = snap.positions.iter().find(|p| p.symbol == sym).cloned();
+        let jdec = snap
+            .jepa_decisions
+            .get(&sym)
+            .cloned()
+            .or_else(|| self.latest_jepa_decisions().get(&sym).cloned());
+        let cmm_sig = snap
+            .cmm_signals
+            .get(&sym)
+            .cloned()
+            .or_else(|| self.latest_cmm_signals(ledger).get(&sym).cloned());
+        let block_reason = snap.cycle_blocks.get(&sym).cloned();
+
+        let base = sym.trim_end_matches("USDT").to_ascii_lowercase();
+        let coin_name_low = token_audit
+            .as_ref()
+            .map(|t| t.name.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let coin_news: Vec<String> = self
+            .cached_news
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|c| {
+                    c.items
+                        .iter()
+                        .filter(|it| news_matches_coin(it, &base, &coin_name_low))
+                        .take(2)
+                        .map(|it| {
+                            let title: String = it.title.trim().chars().take(72).collect();
+                            format!("[{}] {}", it.sentiment, title)
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        let (compact_coin_state, coin_audit_context, fallback) = build_coin_brief_inputs(
+            &sym,
+            &snap,
+            cur_code,
+            disp_rate,
+            token_audit.as_ref(),
+            pos.as_ref(),
+            jdec.as_ref(),
+            cmm_sig.as_ref(),
+            block_reason.as_deref(),
+            &coin_news,
+        );
+
+        let mut result = fallback.clone();
+        if QwenHarness::resolve_infer_binary().is_some()
+            && self.harness.resolve_active_model_path().is_some()
+        {
+            if let Ok((parsed, _comp)) = self
+                .harness
+                .synthesize_coin_brief_json(COIN_BRIEF_SYSTEM_PROMPT, &compact_coin_state)
+                .await
+            {
+                let has_live_prices = pos.is_some();
+                let verdict_clean = clean_ambient_prose(&parsed.verdict_label);
+                let thesis_clean = clean_ambient_prose(&parsed.thesis);
+                let risk_clean = clean_ambient_prose(&parsed.risk_watch);
+
+                let thesis_ok = !thesis_clean.is_empty()
+                    && audit_reply_grounding(&thesis_clean, &coin_audit_context, has_live_prices)
+                        .grounded;
+                let risk_ok = !risk_clean.is_empty()
+                    && audit_reply_grounding(&risk_clean, &coin_audit_context, has_live_prices)
+                        .grounded;
+
+                if thesis_ok && risk_ok {
+                    result = ArasCoinBrief {
+                        symbol: sym.clone(),
+                        updated_iso: Utc::now().to_rfc3339(),
+                        generated_by_llm: true,
+                        verdict_label: if verdict_clean.is_empty() {
+                            fallback.verdict_label.clone()
+                        } else {
+                            verdict_clean
+                        },
+                        thesis: thesis_clean,
+                        risk_watch: risk_clean,
+                    };
+                }
+            }
+        }
+
+        if let Ok(mut cache) = self.coin_brief_cache.lock() {
+            if cache.len() >= 64 {
+                cache.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(300));
+            }
+            cache.insert(sym, (Instant::now(), result.clone()));
+        }
+        result
+    }
+
     pub fn model_setup_status(&self) -> ModelSetupStatus {
         self.harness.model_setup_status()
     }
@@ -578,6 +972,12 @@ impl BrainEngine {
     ) -> Result<HarnessModelCatalogResponse, String> {
         let cat = self.harness.switch_active_model(ledger, target_id).await?;
         self.invalidate_briefing_cache();
+        if let Ok(mut g) = self.ambient_pulse.lock() {
+            *g = None;
+        }
+        if let Ok(mut c) = self.coin_brief_cache.lock() {
+            c.clear();
+        }
         Ok(cat)
     }
 
@@ -3485,6 +3885,740 @@ fn relevance_score(c: &Citation, terms: &[String]) -> i64 {
     score
 }
 
+const AMBIENT_PULSE_SYSTEM_PROMPT: &str = "You are Aras AI inside SBTA (1x Halal Spot). Write 5 concise, natural plain-English lines grounded only in the facts below (POSTURE = 2-3 calm words matching cash reserve; HEADLINE, REASONING, TRADES, PERFORMANCE = 1 short complete sentence of 6-9 words each). Zero markdown, zero asterisks, zero em-dashes, zero model names.\nOutput ONLY these 5 lines:\nPOSTURE:\nHEADLINE:\nREASONING:\nTRADES:\nPERFORMANCE:";
+
+const COIN_BRIEF_SYSTEM_PROMPT: &str = "You are Aras AI inside SBTA (1x Halal Spot). Output ONLY compact JSON with keys \"verdict_label\", \"thesis\", \"risk_watch\" (1 short plain-English sentence per field, exact facts only, never invent prices, RED coins blocked from buys, no markdown, no asterisks, no em-dashes, no model names).";
+
+struct AmbientCleanRegexes {
+    gguf_file: Option<Regex>,
+    aras_slug: Option<Regex>,
+    model_brand: Option<Regex>,
+    engine_terms: Option<Regex>,
+    size_tags: Option<Regex>,
+    dup_aras: Option<Regex>,
+    empty_parens: Option<Regex>,
+}
+
+fn ambient_clean_regexes() -> &'static AmbientCleanRegexes {
+    static RE: OnceLock<AmbientCleanRegexes> = OnceLock::new();
+    RE.get_or_init(|| AmbientCleanRegexes {
+        gguf_file: Regex::new(r"(?i)[\w./-]*\.gguf\b").ok(),
+        aras_slug: Regex::new(r"(?i)\baras-ai(?:-[\w]+)+\b").ok(),
+        model_brand: Regex::new(r"(?i)\b(?:nanbeige|qwen)(?:\s+\d+(?:\.\d+)*)?[\w.-]*").ok(),
+        engine_terms: Regex::new(r"(?i)(?:llama\.cpp|llama-server|sbta-infer|\bgguf\b|\bq4_k_m\b|\bq6_k\b|\bq5_1\b)").ok(),
+        size_tags: Regex::new(r"(?i)\b(?:3b|4b)\b").ok(),
+        dup_aras: Regex::new(r"(?i)\baras\s+ai(?:\s+aras\s+ai)+\b").ok(),
+        empty_parens: Regex::new(r"\(\s*\)").ok(),
+    })
+}
+
+/// Formats a USD amount converted into the user's display currency with clean negative-sign
+/// placement (`-$56,132.86`, `-AED 1,234.50`) and thousands grouping.
+fn format_currency_clean(usd: f64, cur: &str, rate: f64) -> String {
+    let val = usd * rate;
+    let neg = val < -0.005;
+    let abs_v = val.abs();
+    let raw = format!("{abs_v:.2}");
+    let (int_part, frac_part) = raw.split_once('.').unwrap_or((&raw, "00"));
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let grouped: String = grouped.chars().rev().collect();
+    let sign = if neg { "-" } else { "" };
+    if cur == "USD" || cur == "USDT" {
+        format!("{sign}${grouped}.{frac_part}")
+    } else {
+        format!("{sign}{cur} {grouped}.{frac_part}")
+    }
+}
+
+/// Converts raw internal action/strategy codes into clean human-readable English phrases.
+fn humanize_engine_tokens(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for (code, label) in [
+        ("WAIT_CASH", "Wait in cash"),
+        ("GUARD_PLACED", "Guard placed"),
+        ("BUY_SPOT", "Spot buy"),
+        ("EXIT_SPOT", "Spot exit"),
+        ("TRIM_SPOT", "Spot trim"),
+        ("SPOT_BUY", "Spot buy"),
+        ("SPOT_SELL", "Spot sell"),
+        ("SPOT_TRIM", "Spot trim"),
+        ("SPOT_EXIT", "Spot exit"),
+        ("TRAIL_TIGHT", "Tighten stop"),
+        ("SHARIAH_UNWIND", "Shariah unwind"),
+        ("HALAL_PASS", "Halal verified"),
+        ("UPDATE_BINANCE_NEEDED", "Binance IP update needed"),
+        ("ema_ribbon_breakout", "EMA ribbon breakout"),
+        ("vwap_spot_pullback", "VWAP pullback"),
+        ("donchian_trend_follow", "Donchian trend"),
+        ("atr_mean_reversion", "ATR mean reversion"),
+        ("vol_squeeze_long", "Volatility squeeze"),
+        ("adopted_holding", "existing holding"),
+        ("silver_595g", "Silver Nisab"),
+        ("gold_85g", "Gold Nisab"),
+    ] {
+        if s.contains(code) {
+            s = s.replace(code, label);
+        }
+    }
+    s
+}
+
+/// Sanitizes model prose for ambient UI cards: strips `<think>` blocks, markdown (`**`, `*`,
+/// `#`, `` ` ``), em-dashes (`—`), raw engine codes (`WAIT_CASH`, `GUARD_PLACED`), and any raw
+/// model/engine names (`Nanbeige`, `Qwen`, `GGUF`, `llama.cpp`, `sbta-infer`, `3B`, `4B`).
+pub fn clean_ambient_prose(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(close_idx) = s.find("</think>") {
+        if !s[..close_idx].contains("<think>") {
+            s.drain(..close_idx + "</think>".len());
+        }
+    }
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, " ");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+
+    s = humanize_engine_tokens(&s)
+        .replace("```json", " ")
+        .replace("```JSON", " ")
+        .replace("```", " ")
+        .replace("$-", "-$")
+        .replace('—', ", ")
+        .replace('–', ", ");
+    s.retain(|ch| ch != '*' && ch != '#' && ch != '`');
+
+    let re = ambient_clean_regexes();
+    if let Some(ref r) = re.gguf_file {
+        s = r.replace_all(&s, "").into_owned();
+    }
+    if let Some(ref r) = re.aras_slug {
+        s = r.replace_all(&s, "Aras AI").into_owned();
+    }
+    if let Some(ref r) = re.model_brand {
+        s = r.replace_all(&s, "Aras AI").into_owned();
+    }
+    if let Some(ref r) = re.engine_terms {
+        s = r.replace_all(&s, "").into_owned();
+    }
+    if let Some(ref r) = re.size_tags {
+        s = r.replace_all(&s, "").into_owned();
+    }
+    if let Some(ref r) = re.dup_aras {
+        s = r.replace_all(&s, "Aras AI").into_owned();
+    }
+    if let Some(ref r) = re.empty_parens {
+        s = r.replace_all(&s, "").into_owned();
+    }
+
+    let mut norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for pfx in [
+        "stance:",
+        "posture:",
+        "state_posture:",
+        "headline:",
+        "overview:",
+        "reasoning:",
+        "trades:",
+        "screening:",
+        "performance:",
+        "activity:",
+        "statement:",
+        "account:",
+    ] {
+        if norm.to_ascii_lowercase().starts_with(pfx) {
+            norm = norm[pfx.len()..].trim().to_string();
+            break;
+        }
+    }
+    for (pat, rep) in [
+        (" ,", ","),
+        (" .", "."),
+        (" ;", ";"),
+        (" :", ":"),
+        (", ,", ","),
+        (",,", ","),
+        (".,", "."),
+    ] {
+        while norm.contains(pat) {
+            norm = norm.replace(pat, rep);
+        }
+    }
+    norm.trim().trim_matches(',').trim().to_string()
+}
+
+/// Deterministic state fingerprint used to skip redundant LLM ambient refreshes when live
+/// portfolio/regime/compliance/settings state has not materially changed.
+pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
+    let eq_bucket = (snap.equity_usd / 10.0).round() as i64;
+    let cash_bucket = (snap.free_cash_usd / 10.0).round() as i64;
+    let open_pnl_usd: f64 = snap
+        .positions
+        .iter()
+        .map(|p| {
+            let denom = 1.0 + (p.unrealized_pnl_pct / 100.0);
+            if denom.abs() > 1e-6 {
+                p.value_usd - (p.value_usd / denom)
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    let open_pnl_sign: i8 = if open_pnl_usd > 0.50 {
+        1
+    } else if open_pnl_usd < -0.50 {
+        -1
+    } else {
+        0
+    };
+    let spot_pnl_sign: i8 = if snap.spot_pnl_usd > 0.50 {
+        1
+    } else if snap.spot_pnl_usd < -0.50 {
+        -1
+    } else {
+        0
+    };
+    format!(
+        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|tred={}|dred={}|ipupd={}|mode={}|paused={}|key={}|env={}|cur={}",
+        eq_bucket,
+        cash_bucket,
+        snap.positions.len(),
+        open_pnl_sign,
+        spot_pnl_sign,
+        snap.regime_label,
+        snap.jepa_episodes_resolved,
+        snap.tradable_held_red_count,
+        snap.quarantined_or_dust_red_count,
+        snap.ip_needs_binance_update,
+        snap.ai_mode,
+        snap.bot_paused,
+        snap.has_matching_key,
+        snap.account_environment,
+        snap.display_currency,
+    )
+}
+
+fn build_ambient_compact_brief(
+    snap: &LiveBrainContext,
+    fx: &FxRatesSnapshot,
+    _reason: &str,
+) -> (String, String, bool) {
+    let cur = if snap.display_currency.is_empty() {
+        "USD"
+    } else {
+        snap.display_currency.as_str()
+    };
+    let rate = *fx.rates.get(cur).unwrap_or(&1.0);
+    let fmt_cur = |usd: f64| -> String { format_currency_clean(usd, cur, rate) };
+    let cash_pct = if snap.equity_usd > 0.01 {
+        ((snap.free_cash_usd / snap.equity_usd) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let regime_clean = if snap.regime_label.trim().is_empty() {
+        "Calibrating"
+    } else {
+        snap.regime_label.as_str()
+    };
+    let lead_pos = snap
+        .positions
+        .first()
+        .map(|p| format!("{} {:+.1}% {}", p.symbol, p.unrealized_pnl_pct, p.halal_status))
+        .unwrap_or_else(|| "no open holdings".to_string());
+    let dec_snip: String = snap
+        .recent_decisions
+        .first()
+        .map(|s| clean_ambient_prose(s).chars().take(42).collect())
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| "standing by".to_string());
+
+    // Compact natural-English state brief (~85 tokens) paired with static 5-slot prompt (~75 tokens)
+    // so total prefill + 5-sentence executive decode finishes cleanly in <9s on CPU with zero truncation.
+    let compact_state = format!(
+        "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, 20bp fee hurdle, {} tradable RED.\nIntelligence: {} regime, JEPA Gen {} ({}/{} resolved episodes, {:.0}bp RMSE), CMM tracking {} coins. Last: {}.",
+        if snap.account_environment == "live" { "Live Spot" } else { "Testnet" },
+        snap.ai_mode,
+        if snap.bot_paused { "paused" } else { "active" },
+        cash_pct,
+        snap.positions.len(),
+        lead_pos,
+        snap.active_max_coin_pct,
+        snap.active_reserve_floor_pct,
+        snap.tradable_held_red_count,
+        regime_clean,
+        snap.jepa_generation,
+        snap.jepa_episodes_resolved,
+        snap.jepa_episodes_total,
+        snap.jepa_live_rmse_bps,
+        snap.cmm_tracked_symbols,
+        dec_snip
+    );
+
+    // Rich numeric grounding envelope supporting exact and nearest-unit formatting in display or USD.
+    let mut audit_tokens: Vec<String> = vec![
+        compact_state.clone(),
+        format!(
+            "Equity {} FreeCash {} SpotPnL {} Outflows {} Zakat {} Purif {}",
+            fmt_cur(snap.equity_usd),
+            fmt_cur(snap.free_cash_usd),
+            fmt_cur(snap.spot_pnl_usd),
+            fmt_cur(snap.card_outflows_usd),
+            fmt_cur(snap.zakat_due_usd),
+            fmt_cur(snap.purification_owed_usd),
+        ),
+    ];
+    for usd in [
+        snap.equity_usd,
+        snap.free_cash_usd,
+        snap.spot_pnl_usd,
+        snap.card_outflows_usd,
+        snap.zakat_due_usd,
+        snap.purification_owed_usd,
+    ] {
+        let disp = usd * rate;
+        audit_tokens.push(format!(
+            "${:.2} ${:.0} {cur} {:.2} {cur} {:.0}",
+            usd.abs(),
+            usd.abs().round(),
+            disp.abs(),
+            disp.abs().round()
+        ));
+    }
+    for p in snap.positions.iter().take(6) {
+        let disp_v = p.value_usd * rate;
+        audit_tokens.push(format!(
+            "${:.2} ${:.0} ${:.4} {cur} {:.2} {cur} {:.0}",
+            p.value_usd,
+            p.value_usd.round(),
+            p.price_usd,
+            disp_v,
+            disp_v.round()
+        ));
+    }
+    let audit_context = audit_tokens.join(" ");
+    let has_live_prices = snap.equity_usd > 0.0 || !snap.positions.is_empty();
+    (compact_state, audit_context, has_live_prices)
+}
+
+fn build_deterministic_ambient_pulse(
+    snap: &LiveBrainContext,
+    fx: &FxRatesSnapshot,
+) -> ArasAmbientPulse {
+    let cur = if snap.display_currency.is_empty() {
+        "USD"
+    } else {
+        snap.display_currency.as_str()
+    };
+    let rate = *fx.rates.get(cur).unwrap_or(&1.0);
+    let fmt_cur = |usd: f64| -> String { format_currency_clean(usd, cur, rate) };
+    let cash_pct = if snap.equity_usd > 0.01 {
+        ((snap.free_cash_usd / snap.equity_usd) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let reg_low = snap.regime_label.to_ascii_lowercase();
+    let regime_clean = if snap.regime_label.trim().is_empty() {
+        "Calibrating"
+    } else {
+        snap.regime_label.as_str()
+    };
+
+    let state_posture = if !snap.has_matching_key {
+        "Explore Mode"
+    } else if snap.tradable_held_red_count > 0 {
+        "Compliance Alert"
+    } else if snap.ip_needs_binance_update {
+        "IP Update Needed"
+    } else if snap.bot_paused {
+        "Paused Guard"
+    } else if snap.ai_mode == "advisory" {
+        "Monitoring Only"
+    } else if reg_low.contains("stress") || reg_low.contains("shock") {
+        "Defensive Cash"
+    } else if reg_low.contains("trend") && !snap.positions.is_empty() {
+        "Selective Spot"
+    } else {
+        "Disciplined Watch"
+    };
+
+    let overview_headline = if !snap.has_matching_key {
+        "Explore Mode active with zero live orders and Shariah guards ready.".to_string()
+    } else {
+        format!(
+            "{} equity in {} with {:.0}% free cash reserve.",
+            fmt_cur(snap.equity_usd),
+            regime_clean,
+            cash_pct
+        )
+    };
+
+    let overview_reasoning = if !snap.has_matching_key {
+        format!(
+            "Connect a read-and-spot Binance API key to activate live 1x Halal Spot tracking across {} mode.",
+            snap.ai_mode
+        )
+    } else {
+        format!(
+            "Holding {} Spot positions (Pure Spot P&L {}) under {:.0}% max coin cap and {:.0}% cash reserve floor.",
+            snap.positions.len(),
+            fmt_cur(snap.spot_pnl_usd),
+            snap.active_max_coin_pct,
+            snap.active_reserve_floor_pct
+        )
+    };
+
+    let trades_insight = if snap.positions.is_empty() {
+        format!(
+            "Zero open Spot positions right now while {} regime requires positive edge net of 20 bps fees.",
+            regime_clean
+        )
+    } else {
+        let lead = snap
+            .positions
+            .first()
+            .map(|p| format!("{} ({:+.1}%)", p.symbol, p.unrealized_pnl_pct))
+            .unwrap_or_default();
+        format!(
+            "Managing {} active 1x Spot holdings led by {} with Pure Spot P&L at {}.",
+            snap.positions.len(),
+            lead,
+            fmt_cur(snap.spot_pnl_usd)
+        )
+    };
+
+    let screening_insight = if snap.tradable_held_red_count > 0 {
+        format!(
+            "{} tradable RED holding detected; Shariah protection blocks new buys and queues compliant unwind.",
+            snap.tradable_held_red_count
+        )
+    } else if snap.quarantined_or_dust_red_count > 0 {
+        format!(
+            "Zero tradable RED exposure; {} non-tradable dust RED residue remains isolated outside trading.",
+            snap.quarantined_or_dust_red_count
+        )
+    } else {
+        "Zero RED holdings active; all Spot entries pass 4-source Shariah GREEN consensus first."
+            .to_string()
+    };
+
+    let performance_critique = format!(
+        "JEPA Gen {} resolved {}/{} episodes at {:.0} bps live RMSE with CMM tracking {} coins in {}.",
+        snap.jepa_generation,
+        snap.jepa_episodes_resolved,
+        snap.jepa_episodes_total,
+        snap.jepa_live_rmse_bps,
+        snap.cmm_tracked_symbols,
+        regime_clean
+    );
+
+    let activity_insight = if let Some(first_dec) = snap.recent_decisions.first() {
+        let clip: String = first_dec.trim().chars().take(68).collect();
+        format!(
+            "Latest cycle logged {} alongside {} sanitized News Radar items.",
+            clip,
+            snap.recent_news.len()
+        )
+    } else {
+        format!(
+            "Monitoring {} sanitized live news headlines in {} regime.",
+            snap.recent_news.len(),
+            regime_clean
+        )
+    };
+
+    let statement_insight = format!(
+        "Ledger reconciliation discrepancy is {} AED on Hawl day {}/354 with Zakat due {}.",
+        snap.discrepancy_aed,
+        snap.hawl_day,
+        fmt_cur(snap.zakat_due_usd)
+    );
+
+    let account_insight = if snap.ip_needs_binance_update {
+        format!(
+            "Public IP changed on {} ({}); update your Binance API whitelist to keep sync uninterrupted.",
+            if snap.account_environment == "live" { "Live Spot" } else { "Testnet" },
+            snap.ai_mode
+        )
+    } else {
+        format!(
+            "{} running {} ({}) with {:.1}% daily loss stop and stable IP Watch.",
+            if snap.account_environment == "live" { "Live Spot" } else { "Testnet" },
+            snap.ai_mode,
+            if snap.bot_paused { "paused" } else { "active" },
+            snap.active_daily_loss_stop_pct
+        )
+    };
+
+    ArasAmbientPulse {
+        seq: snap.seq,
+        updated_iso: if snap.updated_iso.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            snap.updated_iso.clone()
+        },
+        generated_by_llm: false,
+        latency_ms: 0.0,
+        state_posture: clean_ambient_prose(state_posture),
+        overview_headline: clean_ambient_prose(&overview_headline),
+        overview_reasoning: clean_ambient_prose(&overview_reasoning),
+        trades_insight: clean_ambient_prose(&trades_insight),
+        screening_insight: clean_ambient_prose(&screening_insight),
+        performance_critique: clean_ambient_prose(&performance_critique),
+        activity_insight: clean_ambient_prose(&activity_insight),
+        statement_insight: clean_ambient_prose(&statement_insight),
+        account_insight: clean_ambient_prose(&account_insight),
+    }
+}
+
+fn news_matches_coin(item: &NewsItem, base_low: &str, coin_name_low: &str) -> bool {
+    let text = format!("{} {}", item.title, item.summary).to_ascii_lowercase();
+    let has_word = |needle: &str| -> bool {
+        !needle.is_empty()
+            && text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| w == needle)
+    };
+    if has_word(base_low) {
+        return true;
+    }
+    if coin_name_low.len() >= 4 && text.contains(coin_name_low) {
+        return true;
+    }
+    match base_low {
+        "btc" => text.contains("bitcoin"),
+        "eth" => text.contains("ethereum"),
+        "sol" => text.contains("solana"),
+        "ada" => text.contains("cardano"),
+        "ar" => text.contains("arweave"),
+        "avax" => text.contains("avalanche"),
+        "link" => text.contains("chainlink"),
+        "dot" => text.contains("polkadot"),
+        "hbar" => text.contains("hedera"),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_coin_brief_inputs(
+    sym: &str,
+    snap: &LiveBrainContext,
+    cur_code: &str,
+    disp_rate: f64,
+    token_audit: Option<&crate::shariah::HalalTokenRow>,
+    pos: Option<&PositionDigest>,
+    jdec: Option<&CounterfactualDecision>,
+    cmm_sig: Option<&CmmStepSignal>,
+    block_reason: Option<&str>,
+    coin_news: &[String],
+) -> (String, String, ArasCoinBrief) {
+    let fmt_cur = |usd: f64| -> String { format_currency_clean(usd, cur_code, disp_rate) };
+
+    let mut lines: Vec<String> = Vec::with_capacity(7);
+    let consensus = token_audit
+        .map(|t| t.consensus.as_str())
+        .unwrap_or("UNSCREENED");
+    if let Some(t) = token_audit {
+        let rat: String = clean_ambient_prose(&t.rationale).chars().take(110).collect();
+        lines.push(format!(
+            "Coin: {} ({}) | Shariah={} (IFG={}, CryptoHalal={}, Musaffa={}, AAOIFI={}) | Audit: {}",
+            sym, t.name, t.consensus, t.ifg, t.cryptohalal, t.musaffa, t.aaoifi, rat
+        ));
+    } else {
+        lines.push(format!("Coin: {sym} | Shariah=UNSCREENED"));
+    }
+
+    let mut audit_tokens: Vec<String> = Vec::new();
+    if let Some(p) = pos {
+        let line = format!(
+            "Held: qty={} val={} (${:.2}) entry=${:.4} price=${:.4} uPnL={:+.2}% alloc={:.1}% SL={}bp TP={}bp",
+            p.qty_fmt,
+            fmt_cur(p.value_usd),
+            p.value_usd,
+            p.avg_entry_usd,
+            p.price_usd,
+            p.unrealized_pnl_pct,
+            p.alloc_pct,
+            p.stop_loss_bps,
+            p.take_profit_bps
+        );
+        audit_tokens.push(format!(
+            "${:.2} ${:.0} ${:.4} ${:.2} {cur_code} {:.2} {cur_code} {:.0}",
+            p.value_usd,
+            p.value_usd.round(),
+            p.avg_entry_usd,
+            p.price_usd,
+            p.value_usd * disp_rate,
+            (p.value_usd * disp_rate).round()
+        ));
+        lines.push(line);
+    } else {
+        lines.push("Held: none (not currently in portfolio)".to_string());
+    }
+
+    if let Some(j) = jdec {
+        let branches: Vec<String> = j
+            .branches
+            .iter()
+            .take(2)
+            .map(|b| {
+                format!(
+                    "{}:{}({:+}bp)",
+                    humanize_engine_tokens(&b.action),
+                    b.horizon_label,
+                    b.bellman_score_bps
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "JEPA: regime={} action={}({}) edge={:+}bp predNet={:+}bp ntz={} branches=[{}]",
+            snap.regime_label,
+            humanize_engine_tokens(j.chosen_action.code()),
+            j.chosen_horizon_label,
+            j.bellman_edge_bps,
+            j.pred_net_bps,
+            j.blocked_by_no_trade_zone,
+            branches.join(", ")
+        ));
+    } else {
+        lines.push(format!(
+            "JEPA: regime={} (no branch cached yet for {sym})",
+            snap.regime_label
+        ));
+    }
+
+    if let Some(c) = cmm_sig {
+        lines.push(format!(
+            "CMM: bull={:.0}% riskOff={:.0}% conviction={:+.2} sink={:.0}%",
+            c.bull_edge_prob * 100.0,
+            c.risk_off_score * 100.0,
+            c.conviction,
+            c.sink_attention_share * 100.0
+        ));
+    }
+    if let Some(blk) = block_reason {
+        let clip: String = clean_ambient_prose(blk).chars().take(90).collect();
+        lines.push(format!("EngineGate: {clip}"));
+    }
+    if !coin_news.is_empty() {
+        let clean_news: Vec<String> = coin_news.iter().map(|n| clean_ambient_prose(n)).collect();
+        lines.push(format!("CoinNews: {}", clean_news.join(" | ")));
+    } else {
+        lines.push("CoinNews: no coin-specific headlines in current News Radar window".to_string());
+    }
+
+    let compact_coin_state = lines.join("\n");
+    audit_tokens.push(compact_coin_state.clone());
+    let coin_audit_context = audit_tokens.join(" ");
+
+    let verdict_label = if consensus.eq_ignore_ascii_case("RED") {
+        "Shariah Blocked"
+    } else if let Some(p) = pos {
+        if p.unrealized_pnl_pct >= 0.0 {
+            "Held Halal Green"
+        } else {
+            "Held Under Watch"
+        }
+    } else if jdec
+        .map(|j| j.chosen_action.code().starts_with("BUY") && !j.blocked_by_no_trade_zone)
+        .unwrap_or(false)
+    {
+        "Halal Setup Active"
+    } else if consensus.eq_ignore_ascii_case("GREEN") {
+        "Halal Watchlist"
+    } else {
+        "Pending Screening"
+    };
+
+    let thesis = if consensus.eq_ignore_ascii_case("RED") {
+        let rat = token_audit
+            .map(|t| t.rationale.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("4-source Shariah consensus marks this asset non-compliant.");
+        format!(
+            "{sym} is marked RED by Shariah screening and blocked from Spot buys. {rat}"
+        )
+    } else if let Some(p) = pos {
+        let jepa_note = jdec
+            .map(|j| {
+                format!(
+                    " JEPA recommends {} ({:+} bps Bellman edge).",
+                    j.chosen_action.code(),
+                    j.bellman_edge_bps
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "Held 1x Halal Spot position in {sym} valued at {} ({:+.2}% unrealized P&L, {:.1}% allocation).{jepa_note}",
+            fmt_cur(p.value_usd),
+            p.unrealized_pnl_pct,
+            p.alloc_pct
+        )
+    } else {
+        let cmm_note = cmm_sig
+            .map(|c| {
+                format!(
+                    " CMM reads {:.0}% bullish probability and {:+.2} conviction.",
+                    c.bull_edge_prob * 100.0,
+                    c.conviction
+                )
+            })
+            .unwrap_or_default();
+        let jepa_note = jdec
+            .map(|j| {
+                format!(
+                    " JEPA action is {} ({:+} bps edge).",
+                    j.chosen_action.code(),
+                    j.bellman_edge_bps
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "{sym} carries {consensus} Shariah status and is not currently held in {} regime.{jepa_note}{cmm_note}",
+            snap.regime_label
+        )
+    };
+
+    let risk_watch = if let Some(blk) = block_reason {
+        format!("Active engine gate: {blk}")
+    } else if consensus.eq_ignore_ascii_case("RED") {
+        "Zero new buys permitted; any tradable RED balance routes through compliant unwind and purification.".to_string()
+    } else if let Some(c) = cmm_sig {
+        format!(
+            "Watch {:.0}% CMM risk-off pressure in {} regime; entries require edge above 20 bps round-trip fees.",
+            c.risk_off_score * 100.0,
+            snap.regime_label
+        )
+    } else if !coin_news.is_empty() {
+        format!("Monitor coin news catalyst: {}", coin_news[0])
+    } else {
+        format!(
+            "Monitor {} volatility and keep 1x Spot sizing within the {:.0}% max coin cap.",
+            snap.regime_label, snap.active_max_coin_pct
+        )
+    };
+
+    let fallback = ArasCoinBrief {
+        symbol: sym.to_string(),
+        updated_iso: Utc::now().to_rfc3339(),
+        generated_by_llm: false,
+        verdict_label: clean_ambient_prose(verdict_label),
+        thesis: clean_ambient_prose(&thesis),
+        risk_watch: clean_ambient_prose(&risk_watch),
+    };
+
+    (compact_coin_state, coin_audit_context, fallback)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3652,7 +4786,7 @@ mod tests {
             regime_label: "Trend Expansion".to_string(),
             regime_probs: [0.62, 0.21, 0.10, 0.07],
             recent_unwinds: vec!["DOGEUSDT (SOLD, proceeds 500.00 AED, purif 0.00 AED)".to_string()],
-            active_ai_model_title: "Nanbeige 4.3 · 3B Reasoning".to_string(),
+            active_ai_model_title: "Aras AI".to_string(),
             ..Default::default()
         };
         let mut snap2 = snap1.clone();
@@ -3709,6 +4843,166 @@ mod tests {
         assert!(last2.contains("12345.67"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_ambient_prose_strips_markdown_think_em_dashes_and_model_names() {
+        let raw = "<think>internal chain of thought</think>\n**Defensive Cash** — *Hold* `USDT` #1 using Nanbeige 4.3 3B, Qwen3-4B, aras-ai-4b-q4_k_m.gguf on llama.cpp / sbta-infer with 4B weights.";
+        let cleaned = clean_ambient_prose(raw);
+        assert!(!cleaned.contains("<think>"));
+        assert!(!cleaned.contains("internal chain"));
+        assert!(!cleaned.contains('*'));
+        assert!(!cleaned.contains('#'));
+        assert!(!cleaned.contains('`'));
+        assert!(!cleaned.contains('—'));
+        let low = cleaned.to_ascii_lowercase();
+        assert!(!low.contains("nanbeige"), "leaked nanbeige: {cleaned}");
+        assert!(!low.contains("qwen"), "leaked qwen: {cleaned}");
+        assert!(!low.contains("gguf"), "leaked gguf: {cleaned}");
+        assert!(!low.contains("llama.cpp"), "leaked llama.cpp: {cleaned}");
+        assert!(!low.contains("sbta-infer"), "leaked sbta-infer: {cleaned}");
+        assert!(!low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "3b" || w == "4b"), "leaked param size: {cleaned}");
+        assert!(cleaned.contains("Defensive Cash, Hold USDT 1"));
+
+        let orphan = "hidden reasoning</think> **Clean** Spot summary — zero leverage.";
+        assert_eq!(clean_ambient_prose(orphan), "Clean Spot summary, zero leverage.");
+
+        // Negative currency & raw snake_case / engine action humanization
+        assert_eq!(format_currency_clean(-56132.86, "USD", 1.0), "-$56,132.86");
+        assert_eq!(format_currency_clean(11480.2, "USD", 1.0), "$11,480.20");
+        assert_eq!(format_currency_clean(-100.0, "AED", 3.6725), "-AED 367.25");
+        let raw_codes = "Latest cycle logged WAIT_CASH and GUARD_PLACED with $-56132.86 PnL.";
+        let clean_codes = clean_ambient_prose(raw_codes);
+        assert!(clean_codes.contains("Wait in cash"), "got: {clean_codes}");
+        assert!(clean_codes.contains("Guard placed"), "got: {clean_codes}");
+        assert!(clean_codes.contains("-$56132.86"), "got: {clean_codes}");
+        assert!(!clean_codes.contains("WAIT_CASH"));
+        assert!(!clean_codes.contains("GUARD_PLACED"));
+        assert!(!clean_codes.contains("$-"));
+        assert_eq!(clean_ambient_prose("stance: Defensive Cash"), "Defensive Cash");
+        assert_eq!(clean_ambient_prose("HEADLINE: Strong cash reserve."), "Strong cash reserve.");
+    }
+
+    #[test]
+    fn ambient_fingerprint_stabilizes_small_jitters_and_reacts_to_real_changes() {
+        let mut s1 = LiveBrainContext {
+            equity_usd: 10_002.10,
+            free_cash_usd: 4_501.40,
+            spot_pnl_usd: 25.0,
+            regime_label: "Trend Expansion".to_string(),
+            jepa_episodes_resolved: 14,
+            tradable_held_red_count: 0,
+            quarantined_or_dust_red_count: 1,
+            ip_needs_binance_update: false,
+            ai_mode: "autonomous".to_string(),
+            bot_paused: false,
+            has_matching_key: true,
+            account_environment: "testnet".to_string(),
+            display_currency: "USD".to_string(),
+            ..Default::default()
+        };
+        let fp1 = compute_ambient_fingerprint(&s1);
+
+        // Small $2 jitter inside the same $10 bucket keeps fingerprint identical
+        s1.equity_usd = 10_004.20;
+        s1.free_cash_usd = 4_503.80;
+        let fp2 = compute_ambient_fingerprint(&s1);
+        assert_eq!(fp1, fp2, "sub-$10 jitter must not trigger redundant LLM refresh");
+
+        // Material equity jump (> $10 bucket) changes fingerprint
+        s1.equity_usd = 10_040.00;
+        let fp3 = compute_ambient_fingerprint(&s1);
+        assert_ne!(fp1, fp3, "material equity move must change fingerprint");
+
+        // Regime or episode change or IP flag or pause must change fingerprint
+        let mut s_reg = s1.clone();
+        s_reg.regime_label = "High-Volatility Stress".to_string();
+        assert_ne!(fp3, compute_ambient_fingerprint(&s_reg));
+
+        let mut s_ep = s1.clone();
+        s_ep.jepa_episodes_resolved = 15;
+        assert_ne!(fp3, compute_ambient_fingerprint(&s_ep));
+
+        let mut s_ip = s1.clone();
+        s_ip.ip_needs_binance_update = true;
+        assert_ne!(fp3, compute_ambient_fingerprint(&s_ip));
+
+        let mut s_pause = s1.clone();
+        s_pause.bot_paused = true;
+        assert_ne!(fp3, compute_ambient_fingerprint(&s_pause));
+    }
+
+    #[test]
+    fn latest_ambient_pulse_returns_grounded_clean_warmup_instantly() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbta_ambient_warmup_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ledger = LedgerDb::open(&dir.join("ledger.sqlite3")).expect("open ledger");
+        let vault = VaultManager::open_at(dir.join("vault")).expect("open vault");
+        let brain = BrainEngine::new();
+
+        let pulse = brain.latest_ambient_pulse(&ledger, &vault);
+        assert!(!pulse.generated_by_llm);
+        assert!(!pulse.state_posture.is_empty());
+        assert!(!pulse.overview_headline.is_empty());
+        assert!(!pulse.overview_reasoning.is_empty());
+        assert!(!pulse.trades_insight.is_empty());
+        assert!(!pulse.screening_insight.is_empty());
+        assert!(!pulse.performance_critique.is_empty());
+        assert!(!pulse.activity_insight.is_empty());
+        assert!(!pulse.statement_insight.is_empty());
+        assert!(!pulse.account_insight.is_empty());
+        for field in [
+            &pulse.state_posture,
+            &pulse.overview_headline,
+            &pulse.overview_reasoning,
+            &pulse.trades_insight,
+            &pulse.screening_insight,
+            &pulse.performance_critique,
+            &pulse.activity_insight,
+            &pulse.statement_insight,
+            &pulse.account_insight,
+        ] {
+            assert!(!field.contains('*'), "raw asterisk in {field}");
+            assert!(!field.contains('—'), "em-dash in {field}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coin_news_matcher_uses_word_boundaries_for_short_tickers() {
+        let mk = |title: &str, summary: &str| NewsItem {
+            id: "1".to_string(),
+            ts_iso: "2026-12-10T10:00:00Z".to_string(),
+            source: "CoinDesk".to_string(),
+            category: "market".to_string(),
+            title: title.to_string(),
+            summary: summary.to_string(),
+            url: String::new(),
+            sentiment: "neutral".to_string(),
+            sanitized: true,
+        };
+        // "market" and "dollar" contain "ar" as substring — must NOT match ARUSDT
+        assert!(!news_matches_coin(
+            &mk("Crypto market reacts to dollar strength", "Large volume shift"),
+            "ar",
+            "arweave"
+        ));
+        // Full coin name "Arweave" or whole-word ticker "AR" MUST match
+        assert!(news_matches_coin(
+            &mk("Arweave storage demand climbs", "Permanent data storage"),
+            "ar",
+            "arweave"
+        ));
+        assert!(news_matches_coin(
+            &mk("AR spot volume surges on Binance", "Spot liquidity"),
+            "ar",
+            "arweave"
+        ));
     }
 }
 

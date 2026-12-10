@@ -44,9 +44,9 @@
   /* Concentric corner radii */
   --r-xs: 8px;
   --r-sm: 10px;
-  --r-md: 14px;
+  --r-md: 12px;
   --r-lg: 20px;
-  --r-xl: 26px;
+  --r-xl: 24px;
   --r-onb: 28px;
   --r-pill: 999px;
 
@@ -75,9 +75,9 @@
   --c-btn-bg: #F5F5F7;
   --c-btn-ink: #08080B;
 
-  /* Semantic Ink Tokens (>= 5.5:1 on tinted pill surfaces) */
+  /* Semantic Ink Tokens (high-contrast emerald/crimson >= 5.5:1 on obsidian) */
   --c-pos: #34D399;
-  --c-neg: #FB8080;
+  --c-neg: #F87171;
   --c-warn: #FCD34D;
   --c-info: #7CB8FF;
 
@@ -95,18 +95,10 @@
   --ch-track: rgba(255, 255, 255, 0.09);
   --stroke: 1;
 
-  /* Chat Bubble Contrast Tokens */
-  --msg-user-bg: #F4F4F7;
-  --msg-user-ink: #09090B;
-  --msg-user-meta: rgba(9, 9, 11, 0.72);
-  --msg-assistant-bg: #16161C;
-
   /* Scrollbar Tokens (macOS overlay feel) */
   --scroll-thumb: rgba(255, 255, 255, 0.16);
   --scroll-thumb-hover: rgba(255, 255, 255, 0.32);
 
-  /* Focused Aras Prompt Ring (dark mode only soft halo) */
-  --ai-glow: 0 0 0 1px rgba(139, 92, 246, 0.36), 0 8px 26px -8px rgba(56, 189, 248, 0.22), 0 4px 18px -6px rgba(168, 85, 247, 0.18);
   --shadow-modal: 0 24px 70px rgba(0, 0, 0, 0.65);
   --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.35);
 }
@@ -150,9 +142,9 @@ html[data-theme="light"] {
   --c-btn-bg: #141418;
   --c-btn-ink: #FFFFFF;
 
-  /* Semantic Ink Tokens (strictly >= 5.5:1 on light tinted pills & white cards) */
-  --c-pos: #046C4E;
-  --c-neg: #B91C1C;
+  /* Semantic Ink Tokens (high-contrast emerald/crimson >= 5.4:1 on crisp light) */
+  --c-pos: #057A55;
+  --c-neg: #C81E1E;
   --c-warn: #92400E;
   --c-info: #1D4ED8;
 
@@ -170,17 +162,9 @@ html[data-theme="light"] {
   --ch-track: rgba(15, 23, 42, 0.09);
   --stroke: 1.55;
 
-  /* High-Contrast User & Assistant Chat Bubbles in Light Mode */
-  --msg-user-bg: #141418;
-  --msg-user-ink: #FFFFFF;
-  --msg-user-meta: rgba(255, 255, 255, 0.82);
-  --msg-assistant-bg: #F8F8FB;
-
   --scroll-thumb: rgba(15, 23, 42, 0.18);
   --scroll-thumb-hover: rgba(15, 23, 42, 0.34);
 
-  /* Zero colored bloom on light surfaces */
-  --ai-glow: 0 0 0 2px rgba(17, 17, 20, 0.16);
   --shadow-modal: 0 24px 60px rgba(15, 23, 42, 0.16);
   --shadow-popover: 0 14px 34px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.07);
 }
@@ -198,7 +182,8 @@ html[data-density="compact"] {
   html.theme-animating .sidebar,
   html.theme-animating .card,
   html.theme-animating .stat-tile,
-  html.theme-animating .aras-drawer,
+  html.theme-animating .aras-ambient-card,
+  html.theme-animating .aras-ambient-strip,
   html.theme-animating .modal-panel,
   html.theme-animating .onb-canvas-card,
   html.theme-animating .auto-guard-card,
@@ -595,28 +580,46 @@ html[data-theme="light"] .status-pause-glyph {
 }
 .theme-seg svg { width: 13px; height: 13px; flex-shrink: 0; }
 
-.aras-toggle-btn {
+/* Header Update Ready Pill (shown only when a verified update is available/staged) */
+.header-update-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   height: 32px;
   padding: 0 12px;
   border-radius: var(--r-pill);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-card);
-  color: var(--c-ink);
-  font-size: 12.5px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: var(--ico-sky-bg);
+  color: var(--c-info);
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: transform 140ms var(--press), background-color 160ms var(--e-std), color 160ms var(--e-std);
+  transition: transform 140ms var(--press), background-color 160ms var(--e-std), border-color 160ms var(--e-std);
 }
-.aras-toggle-btn:hover { background: var(--bg-hover); }
-.aras-toggle-btn:active { transform: translateY(1px) scale(.985); }
-.aras-toggle-btn[aria-expanded="true"] {
-  background: var(--c-btn-bg);
-  color: var(--c-btn-ink);
-  border-color: transparent;
+.header-update-pill::before {
+  content: "";
+  position: absolute;
+  inset: -6px -4px;
+}
+.header-update-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--c-ink);
+}
+.header-update-pill:active { transform: translateY(1px) scale(.985); }
+.header-update-pill.is-ready {
+  border-color: rgba(16, 185, 129, 0.36);
+  background: var(--ch-pos-soft);
+  color: var(--c-pos);
+}
+.header-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 
 .win-controls {
@@ -684,6 +687,8 @@ html.is-native .win-controls { display: inline-flex; }
   border-radius: var(--r-md);
   background: var(--bg-hover);
   box-shadow: var(--card-specular);
+  overflow: hidden;
+  background-clip: padding-box;
   pointer-events: none;
   z-index: 0;
   opacity: 0;
@@ -880,6 +885,8 @@ html.is-native .win-controls { display: inline-flex; }
   flex-direction: column;
   gap: 14px;
   min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
   transition: border-color 180ms var(--m3-effects);
 }
 
@@ -955,6 +962,8 @@ html.is-native .win-controls { display: inline-flex; }
   gap: 6px;
   height: 100%;
   min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
   transition: border-color 180ms var(--m3-effects);
 }
 .stat-tile:hover { border-color: var(--border-strong); }
@@ -1840,7 +1849,10 @@ html[data-theme="light"] .testnet-context-note {
 /* ======================== TABLES & SPARKLINES ======================== */
 .table-wrap {
   width: 100%;
+  border-radius: var(--r-md);
   overflow-x: auto;
+  overflow-y: hidden;
+  background-clip: padding-box;
 }
 
 table.data-table {
@@ -1874,8 +1886,26 @@ table.data-table {
 
 .text-right { text-align: right; }
 .text-center { text-align: center; }
-.pos { color: var(--c-pos); }
-.neg { color: var(--c-neg); }
+.pos,
+.data-table td.pos,
+.stat-value.pos,
+.evo-metric-v.pos,
+.hero-delta .pos,
+.trades-stat-val.pos,
+.pnl-pos {
+  color: var(--c-pos) !important;
+  font-weight: 600;
+}
+.neg,
+.data-table td.neg,
+.stat-value.neg,
+.evo-metric-v.neg,
+.hero-delta .neg,
+.trades-stat-val.neg,
+.pnl-neg {
+  color: var(--c-neg) !important;
+  font-weight: 600;
+}
 .warn { color: var(--c-warn); }
 .muted { color: var(--c-ink-3); }
 
@@ -1914,6 +1944,8 @@ table.data-table {
   border-radius: var(--r-md);
   background: var(--bg-elev);
   border: 1px solid var(--border);
+  overflow: hidden;
+  background-clip: padding-box;
 }
 @media (max-width: 1180px) {
   .consensus-strip {
@@ -1996,6 +2028,8 @@ table.data-table {
   background: var(--bg-elev);
   border: 1px solid var(--border);
   min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 
 #acc-tab-profile .motion-widget {
@@ -2275,221 +2309,353 @@ table.data-table {
 }
 .chart-tooltip.show { opacity: 1; }
 
-/* ======================== RIGHT COLLAPSIBLE ARAS AI DRAWER ======================== */
-.aras-drawer {
-  width: 356px;
-  flex-shrink: 0;
-  border-left: 1px solid var(--border);
-  background: var(--bg-elev);
+/* ======================== LIVING AMBIENT ARAS AI SURFACES ======================== */
+.aras-ambient-card {
+  position: relative;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  padding: 16px 20px;
+  box-shadow: var(--card-specular);
   display: flex;
   flex-direction: column;
-  height: 100%;
-  transition: width 240ms var(--e-std), opacity 200ms var(--e-std);
+  gap: 10px;
+  min-width: 0;
   overflow: hidden;
+  background-clip: padding-box;
 }
-.aras-drawer.collapsed {
-  width: 0;
-  border-left: none;
-  opacity: 0;
-  pointer-events: none;
-  visibility: hidden;
+.aras-ambient-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--ch-info);
+  opacity: 0.78;
 }
+.aras-ambient-card.tone-pos::before { background: var(--ch-pos); }
+.aras-ambient-card.tone-warn::before { background: var(--ch-warn); }
+.aras-ambient-card.tone-neg::before { background: var(--ch-neg); }
 
-.aras-head {
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
+.aras-ambient-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
-
-.aras-title-group {
-  display: flex;
+.aras-ambient-brand {
+  display: inline-flex;
   align-items: center;
   gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.aras-ambient-kicker {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--c-ink);
+}
+.aras-ambient-headline {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--c-ink);
+  line-height: 1.38;
+}
+.aras-ambient-body {
+  margin: 0;
+  font-size: 13px;
+  color: var(--c-ink-2);
+  line-height: 1.56;
+}
+.aras-prose strong {
+  color: var(--c-ink);
+  font-weight: 600;
 }
 
-.aras-orb {
-  width: 10px;
-  height: 10px;
+.aras-pulse-dot {
+  position: relative;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: linear-gradient(135deg, #38BDF8, #8B5CF6);
+  background: var(--ch-pos);
   flex-shrink: 0;
+  display: inline-block;
 }
-.aras-orb.streaming {
-  animation: orbPulse 1.1s var(--e-std) infinite;
-}
-@keyframes orbPulse {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.38); opacity: 0.55; }
+.aras-pulse-dot.tone-info { background: var(--ch-info); }
+.aras-pulse-dot.tone-warn { background: var(--ch-warn); }
+.aras-pulse-dot.tone-neg { background: var(--ch-neg); }
+@media (prefers-reduced-motion: no-preference) {
+  html[data-theme="dark"] .aras-pulse-dot::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    color: var(--ch-pos);
+    opacity: 0.55;
+    animation: activePulseRing 2.6s var(--e-in) infinite;
+  }
+  html[data-theme="dark"] .aras-pulse-dot.tone-info::after { color: var(--ch-info); }
+  html[data-theme="dark"] .aras-pulse-dot.tone-warn::after { color: var(--ch-warn); }
+  html[data-theme="dark"] .aras-pulse-dot.tone-neg::after { color: var(--ch-neg); }
 }
 
-.aras-name {
-  font-size: 14px;
+.aras-ambient-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 15px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background-clip: padding-box;
+  min-width: 0;
+}
+.aras-ambient-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.aras-ambient-strip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--c-ink);
 }
-.aras-sub {
-  font-size: 11.5px;
-  color: var(--c-ink-3);
-}
-
-.aras-messages {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.msg {
-  max-width: 92%;
-  padding: 10px 13px;
-  border-radius: 14px;
-  font-size: 13px;
-  line-height: 1.5;
-  word-break: break-word;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.msg-body {
-  white-space: pre-wrap;
-}
-.msg-user {
-  align-self: flex-end;
-  background: var(--msg-user-bg);
-  color: var(--msg-user-ink);
-  border-bottom-right-radius: 4px;
-}
-.msg-assistant {
-  align-self: flex-start;
-  background: var(--msg-assistant-bg);
-  border: 1px solid var(--border);
-  color: var(--c-ink);
-  border-bottom-left-radius: 4px;
-}
-.msg-meta {
-  font-size: 10.5px;
-  color: var(--c-ink-3);
-  margin-top: 2px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.msg-user .msg-meta {
-  color: var(--msg-user-meta);
-}
-
-.stream-thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.aras-ambient-strip-copy {
+  margin: 0;
   font-size: 12.5px;
   color: var(--c-ink-2);
-}
-.stream-cursor {
-  display: inline-block;
-  width: 6px;
-  height: 13px;
-  margin-left: 2px;
-  vertical-align: -2px;
-  border-radius: 2px;
-  background: var(--c-ink-2);
-  animation: blinkCursor 780ms steps(2) infinite;
-}
-@keyframes blinkCursor {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.15; }
+  line-height: 1.5;
 }
 
-.msg-cites {
-  margin-top: 6px;
-  padding-top: 7px;
-  border-top: 1px solid var(--border);
+.aras-coin-thesis {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 11.5px;
+  gap: 9px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
-
-.msg-undo-row {
-  margin-top: 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.aras-suggestions {
-  padding: 6px 14px 8px;
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
-}
-.aras-suggest-btn {
-  padding: 5px 10px;
-  border-radius: var(--r-pill);
+.aras-coin-risk {
+  padding: 9px 12px;
+  border-radius: var(--r-xs);
+  background: var(--bg-card);
   border: 1px solid var(--border);
-  background: var(--bg-card);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--c-ink-2);
-  transition: border-color 140ms var(--e-std), color 140ms var(--e-std), background-color 140ms var(--e-std);
+  line-height: 1.48;
 }
-.aras-suggest-btn:hover { border-color: var(--border-strong); color: var(--c-ink); background: var(--bg-well); }
+.aras-coin-risk-label {
+  font-weight: 700;
+  color: var(--c-ink);
+  margin-right: 4px;
+}
 
-.aras-composer-wrap {
-  padding: 10px 14px 14px;
-  border-top: 1px solid var(--border);
+/* ======================== PROMINENT BUY & SELL TRADES CARD ======================== */
+.trades-card {
+  container-type: inline-size;
+}
+.trades-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+@container (max-width: 680px) {
+  .trades-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 340px) {
+  .trades-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.trades-stat-tile {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
   background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
+}
+.trades-stat-k {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--c-ink-3);
+}
+.trades-stat-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: clamp(16px, 1.8vw, 19px);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--c-ink);
+  line-height: 1.2;
+}
+.trades-stat-sub {
+  font-size: 11px;
+  color: var(--c-ink-3);
+}
+.trades-filter-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  background: var(--bg-well);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  background-clip: padding-box;
   flex-shrink: 0;
 }
-
-.aras-composer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 12px;
-  border-radius: 16px;
-  background: var(--bg-card);
-  border: 1px solid var(--border-strong);
-  transition: box-shadow 200ms var(--e-std), border-color 200ms var(--e-std);
-}
-.aras-composer:focus-within {
-  box-shadow: var(--ai-glow);
-  border-color: var(--c-ink-3);
-}
-
-.aras-composer input {
-  flex: 1;
-  min-width: 0;
-  border: none;
+.trades-filter-btn {
+  padding: 5px 11px;
+  min-height: 28px;
+  border-radius: var(--r-xs);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink-2);
   background: transparent;
-  outline: none;
-  font-size: 13px;
-  color: var(--c-ink);
+  transition: background-color 140ms var(--e-std), color 140ms var(--e-std);
 }
-.aras-composer input::placeholder { color: var(--c-ink-3); }
-
-.aras-send-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 11px;
-  background: var(--c-btn-bg);
-  color: var(--c-btn-ink);
+.trades-filter-btn:hover { color: var(--c-ink); }
+.trades-filter-btn.active {
+  background: var(--bg-card);
+  color: var(--c-ink);
+  box-shadow: var(--card-specular);
+}
+.trade-side-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+.trade-side-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex-shrink: 0;
-  transition: transform 140ms var(--press), opacity 150ms var(--e-std);
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1.25;
 }
-.aras-send-btn:active { transform: scale(.94); }
-.aras-send-btn:disabled { opacity: 0.45; }
+.trade-side-badge.side-buy {
+  background: var(--ch-pos-soft);
+  color: var(--c-pos);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+.trade-side-badge.side-sell {
+  background: var(--ch-neg-soft);
+  color: var(--c-neg);
+  border: 1px solid rgba(248, 113, 113, 0.28);
+}
+html[data-theme="light"] .trade-side-badge.side-buy {
+  border-color: rgba(5, 122, 85, 0.26);
+}
+html[data-theme="light"] .trade-side-badge.side-sell {
+  border-color: rgba(200, 30, 30, 0.24);
+}
+.trade-kind-tag {
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  white-space: nowrap;
+}
+.trade-rationale-clamp {
+  font-size: 12px;
+  color: var(--c-ink-2);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 280px;
+}
+
+/* ======================== NATIVE 3-STEP SOFTWARE UPDATER ======================== */
+.update-action-card {
+  padding: 15px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  overflow: hidden;
+  background-clip: padding-box;
+}
+.update-action-card.is-ready {
+  border-color: rgba(16, 185, 129, 0.34);
+}
+.update-prog-track {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--r-pill);
+  background: var(--bg-well);
+  overflow: hidden;
+}
+.update-prog-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--r-pill);
+  background: var(--ch-info);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 240ms var(--e-std);
+}
+.update-prog-fill.is-complete {
+  background: var(--ch-pos);
+}
+.update-error-box {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--ch-neg-soft);
+  border: 1px solid rgba(248, 113, 113, 0.3);
+  color: var(--c-neg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.update-restarting-box {
+  padding: 12px 14px;
+  border-radius: var(--r-sm);
+  background: var(--ch-pos-soft);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: var(--c-pos);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.update-changelog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+}
 
 /* ======================== MODALS (CLIPPED INSIDE ROUNDED SHELL) ======================== */
 .modal-backdrop {
@@ -2510,6 +2676,7 @@ table.data-table {
   width: min(100%, 660px);
   max-height: calc(100vh - 40px);
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-card);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-xl);
@@ -2518,6 +2685,7 @@ table.data-table {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  background-clip: padding-box;
 }
 .modal-backdrop.open .modal-panel {
   animation: modalPopIn 340ms var(--m3-spring-fast) both;
@@ -2527,6 +2695,8 @@ table.data-table {
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 .modal-panel.wide { width: min(100%, 820px); }
+.modal-panel.medium { width: min(100%, 580px); }
+.modal-panel.narrow { width: min(100%, 500px); }
 
 .modal-head {
   display: flex;
@@ -2670,6 +2840,8 @@ html[data-theme="light"] .modal-backdrop.onb-fullscreen {
   display: flex;
   flex-direction: column;
   gap: 11px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 html[data-theme="light"] .onb-canvas-card {
   box-shadow:
@@ -3005,6 +3177,8 @@ html[data-theme="light"] .onb-canvas-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .device-rel-card .row-between {
   flex-wrap: nowrap;
@@ -3091,6 +3265,8 @@ html[data-theme="light"] .onb-canvas-card {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .auto-guard-head {
   display: flex;
@@ -3161,13 +3337,15 @@ html[data-theme="light"] .onb-canvas-card {
 }
 .auto-guard-metric {
   padding: 13px 15px;
-  border-radius: 16px;
+  border-radius: var(--r-md);
   background: var(--bg-card);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .auto-guard-metric.is-standby {
   opacity: 0.72;
@@ -4007,117 +4185,6 @@ html[data-theme="light"] .verify-check-card.is-fail {
   background: var(--bg-elev);
 }
 
-/* Consumer-Clean On-Device AI Brain Cards */
-.ai-model-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 10px;
-  margin-top: 10px;
-}
-.ai-model-card {
-  padding: 12px 14px;
-  border-radius: var(--r-md);
-  border: 1px solid var(--border);
-  background: var(--bg-elev);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  transition: border-color 140ms var(--e-std), background-color 140ms var(--e-std);
-}
-.ai-model-card.is-active {
-  border-color: var(--ch-pos);
-  background: var(--bg-card);
-}
-.ai-model-top {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-.ai-model-title {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: var(--c-ink);
-  line-height: 1.3;
-}
-.ai-model-sub {
-  font-size: 12px;
-  color: var(--c-ink-2);
-  line-height: 1.45;
-}
-.ai-model-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: auto;
-  padding-top: 4px;
-}
-
-/* Chat Quick/Deep Reasoning Toggle & Collapsible Reasoning Disclosure */
-.aras-mode-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-  font-size: 11.5px;
-  color: var(--c-ink-3);
-}
-.aras-mode-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px;
-  border-radius: var(--r-pill);
-  border: 1px solid var(--border);
-  background: var(--bg-elev);
-}
-.aras-mode-pill {
-  border: none;
-  background: transparent;
-  color: var(--c-ink-2);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 4px 10px;
-  border-radius: var(--r-pill);
-  cursor: pointer;
-  transition: background-color 140ms var(--e-std), color 140ms var(--e-std);
-}
-.aras-mode-pill.active {
-  background: var(--c-ink);
-  color: var(--bg);
-}
-.aras-think-details {
-  margin-bottom: 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--bg-elev);
-  overflow: hidden;
-}
-.aras-think-details summary {
-  cursor: pointer;
-  padding: 6px 10px;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--c-ink-2);
-  list-style: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.aras-think-details summary::-webkit-details-marker { display: none; }
-.aras-think-body {
-  padding: 8px 10px;
-  border-top: 1px solid var(--border);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--c-ink-3);
-  white-space: pre-wrap;
-  max-height: 160px;
-  overflow-y: auto;
-}
-
 /* Telegram Status Banner, Quick Jump Bar & Wizard Cards */
 .tg-status-banner {
   margin-top: 10px;
@@ -4130,6 +4197,8 @@ html[data-theme="light"] .verify-check-card.is-fail {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .tg-status-banner.is-connected {
   border-color: var(--ch-pos);
@@ -4145,6 +4214,8 @@ html[data-theme="light"] .verify-check-card.is-fail {
   border-radius: var(--r-md);
   border: 1px solid var(--border);
   background: var(--bg-elev);
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .onb-red-inline {
   padding: 12px 14px;
@@ -4154,6 +4225,8 @@ html[data-theme="light"] .verify-check-card.is-fail {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .onb-tg-card {
   padding: 12px 14px;
@@ -4163,10 +4236,12 @@ html[data-theme="light"] .verify-check-card.is-fail {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .onb-ready-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   gap: 10px;
 }
 
@@ -4180,10 +4255,44 @@ html[data-theme="light"] .verify-check-card.is-fail {
 }
 .drawer-scrim.open { display: block; }
 
-/* Utility layout classes (zero inline layout styles) */
+/* Semantic utility layout & typography classes (zero inline layout style= overrides) */
 .stack-col { display: flex; flex-direction: column; gap: var(--gap-grid); }
 .stack-col-sm { display: flex; flex-direction: column; gap: 12px; }
 .row-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.inline-flex-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.min-w-0 { min-width: 0; }
+.input-flex { flex: 1 1 220px; min-width: 0; }
+.sec-divider { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+.span-full-end { grid-column: 1 / -1; display: flex; justify-content: flex-end; padding-top: 4px; }
+.jepa-note-item { padding: 8px 10px; border-radius: var(--r-sm); background: var(--bg-elev); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 3px; overflow: hidden; background-clip: padding-box; }
+.jepa-note-title { font-size: 12px; font-weight: 700; color: var(--c-ink); }
+.jepa-note-val { font-size: 11.5px; }
+.jepa-pct-val { font-size: 12px; font-weight: 700; color: var(--c-ink); }
+.pill-xs { font-size: 10px; padding: 1px 6px; }
+.pill-inline-ml { margin-left: 5px; }
+.meta-xs { font-size: 11.5px; }
+.meta-2xs { font-size: 11px; }
+.card-title-sm { font-size: 14.5px; font-weight: 700; color: var(--c-ink); }
+.card-title-inline { font-size: 13.5px; font-weight: 700; color: var(--c-ink); }
+.sub-mt-2 { margin-top: 2px; }
+.sub-mt-4 { margin-top: 4px; }
+.sub-mt-6 { margin-top: 6px; }
+.sub-mt-8 { margin-top: 8px; }
+.sub-mt-10 { margin-top: 10px; }
+.sub-mt-12 { margin-top: 12px; }
+.sub-mb-6 { margin-bottom: 6px; }
+.sub-mb-8 { margin-bottom: 8px; }
+.empty-m-12 { margin: 12px; }
+.dismiss-sm-btn { padding: 2px 8px; min-height: 24px; }
+.onb-verify-btn { min-height: 38px; border-radius: var(--r-pill); padding: 0 16px; }
+.onb-dust-note { padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--r-md); }
+.onb-preview-block { margin: 4px 0 2px; }
+.onb-preview-greet-lg { font-size: 15.5px; }
+.onb-preview-val-lg { font-size: 24px; }
+.onb-acct-v-ui { font-family: var(--font-ui); font-size: 14px; }
+.onb-acct-v-sm { font-size: 15px; }
+.onb-celeb-title { font-size: 22px; }
+.onb-celeb-explore { background: var(--bg-well); color: var(--c-ink); }
 .search-input { max-width: 240px; }
 .stat-value-md { font-size: 20px; margin-top: 4px; }
 .divider-top { margin-top: 6px; padding-top: 14px; border-top: 1px solid var(--border); }
@@ -4195,27 +4304,12 @@ html[data-theme="light"] .verify-check-card.is-fail {
 .coin-news-sub { font-size: 11.5px; }
 
 /* Responsive Breakpoints */
-@media (max-width: 1120px) {
-  .aras-drawer {
-    position: absolute;
-    right: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 60;
-    width: min(100%, 366px);
-    box-shadow: var(--shadow-modal);
-    transform: translateX(0);
-    transition: transform 240ms var(--e-in), opacity 200ms var(--e-std), visibility 0s linear 0s;
-  }
-  .aras-drawer.collapsed {
-    width: min(100%, 366px);
-    transform: translateX(104%);
-    transition: transform 220ms var(--e-out), opacity 180ms var(--e-out), visibility 0s linear 240ms;
-  }
-}
-
 @media (max-width: 860px) {
-  .nav-menu-btn { display: inline-flex; }
+  .nav-menu-btn { display: inline-flex; min-width: 44px; min-height: 44px; }
+  .notif-btn { width: 40px; height: 40px; }
+  .btn, .btn-sm, .chip, .seg-btn, .trades-filter-btn, .modal-close { min-height: 44px; }
+  .nav-btn { min-height: 44px; }
+  .account-btn { min-height: 48px; }
   .sidebar {
     position: absolute;
     left: 0;
@@ -4239,26 +4333,37 @@ html[data-theme="light"] .verify-check-card.is-fail {
 @media (max-width: 640px) {
   .topbar { padding: 0 10px; gap: 6px; }
   .theme-seg button span { display: none; }
-  .aras-toggle-btn { padding: 0 10px; font-size: 12px; gap: 5px; }
+  .theme-seg button { min-width: 34px; min-height: 32px; padding: 0 8px; }
+  .header-update-pill { padding: 0 9px; font-size: 11.5px; }
   .main-stage { padding: 14px 12px 36px; }
+  .search-input { max-width: 100%; width: 100%; }
   .motion-widget, #acc-tab-profile .motion-widget { grid-template-columns: 1fr; }
   .onb-step-pill:not(.active) .onb-step-label { display: none; }
   .onb-step-pill { padding: 0 9px; justify-content: center; }
   .onb-step-connector { width: 10px; }
+  .table-wrap { overflow-x: visible; }
   .data-table thead { display: none; }
   .data-table, .data-table tbody, .data-table tr, .data-table td { display: block; width: 100%; }
   .data-table tr {
-    padding: 10px 0;
-    border-bottom: 1px solid var(--border);
+    padding: 12px 14px;
+    border-radius: var(--r-md);
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    margin-bottom: 8px;
+    overflow: hidden;
+    background-clip: padding-box;
   }
+  .data-table tbody tr:last-child { margin-bottom: 0; }
+  .data-table tbody tr.clickable:hover { background: var(--bg-hover); }
   .data-table td {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 10px;
-    padding: 4px 2px;
+    padding: 5px 0;
     border: none;
     text-align: right;
+    min-width: 0;
   }
   .data-table td::before {
     content: attr(data-label);
@@ -4266,7 +4371,19 @@ html[data-theme="light"] .verify-check-card.is-fail {
     color: var(--c-ink-3);
     text-align: left;
     font-weight: 500;
+    flex-shrink: 0;
   }
+  .data-table td.empty-cell {
+    justify-content: center;
+    text-align: center;
+    padding: 14px 4px;
+  }
+  .data-table td.empty-cell::before { display: none; }
+  .summary-clamp, .trade-rationale-clamp {
+    max-width: 100%;
+    text-align: right;
+  }
+  .trade-side-cell { align-items: flex-end; }
 }
 
 .onb-pillars {
@@ -4295,12 +4412,14 @@ html[data-theme="light"] .verify-check-card.is-fail {
 }
 .ai-setup-card {
   padding: 14px 16px;
-  border-radius: 16px;
+  border-radius: var(--r-md);
   background: var(--bg-elev);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .ai-prog-track {
   width: 100%;
@@ -4311,10 +4430,12 @@ html[data-theme="light"] .verify-check-card.is-fail {
 }
 .ai-prog-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
   border-radius: 999px;
   background: var(--ch-pos);
-  transition: width 220ms ease;
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform 220ms var(--e-std);
 }
 @media (max-width: 760px) {
   .onb-pillars {
@@ -4498,6 +4619,8 @@ html[data-theme="light"] .notif-badge {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 html[data-theme="light"] .mismatch-prompt-banner {
   border-color: rgba(180, 83, 9, 0.28);
@@ -4674,6 +4797,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .evo-rule-callout {
   padding: 11px 14px;
@@ -4713,6 +4838,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .evo-metric-k {
   font-size: 11px;
@@ -4740,6 +4867,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .jepa-regime-grid {
   display: grid;
@@ -4802,16 +4931,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-}
-.chat-prov-card {
-  margin-top: 12px;
-  padding: 14px 16px;
-  border-radius: var(--r-md);
-  background: var(--bg-elev);
-  border: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .seg-group {
   display: inline-flex;
@@ -4824,18 +4945,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
   border: 1px solid var(--border);
   width: fit-content;
   max-width: 100%;
+  overflow: hidden;
+  background-clip: padding-box;
 }
 .seg-btn {
   appearance: none;
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-ink-2);
-  font-family: var(--font-sans);
+  font-family: var(--font-ui);
   font-size: 12.5px;
   font-weight: 500;
   padding: 8px 13px;
   min-height: 36px;
-  border-radius: calc(var(--r-sm) - 3px);
+  border-radius: var(--r-xs);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background-color 180ms cubic-bezier(.2, 0, 0, 1), color 180ms cubic-bezier(.2, 0, 0, 1), border-color 180ms cubic-bezier(.2, 0, 0, 1), transform 110ms cubic-bezier(.2, .9, .3, 1.2);
@@ -4883,7 +5006,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     border: none !important;
     border-radius: 0 !important;
   }
-  .topbar, .sidebar, .aras-drawer, .head-actions, .btn, .toast-stack, .modal-backdrop, .resize-handle {
+  .topbar, .sidebar, .head-actions, .btn, .toast-stack, .modal-backdrop, .resize-handle {
     display: none !important;
   }
   body, .card, .stat-tile {
@@ -4945,14 +5068,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </button>
       </div>
 
+      <button type="button" class="header-update-pill" id="headerUpdatePill" hidden title="Software update ready in Account">
+        <span class="header-update-dot" aria-hidden="true"></span>
+        <span id="headerUpdatePillLabel">Update Available</span>
+      </button>
+
       <button type="button" class="notif-btn" id="notifBellBtn" aria-haspopup="true" aria-expanded="false" aria-label="Notifications" title="Notifications and balance alerts">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.75a6.75 6.75 0 0 0-6.75 6.75v3.58l-1.47 2.2A1.1 1.1 0 0 0 4.7 17h14.6a1.1 1.1 0 0 0 .92-1.72l-1.47-2.2V9.5A6.75 6.75 0 0 0 12 2.75zm0 18.5a2.75 2.75 0 0 0 2.6-1.85h-5.2A2.75 2.75 0 0 0 12 21.25z"/></svg>
         <span class="notif-badge" id="notifBadge" hidden>0</span>
-      </button>
-
-      <button type="button" class="aras-toggle-btn" id="arasToggleBtn" aria-expanded="true">
-        <span class="aras-orb"></span>
-        <span>Aras AI</span>
       </button>
 
       <div class="win-controls" aria-label="Window controls">
@@ -5096,6 +5219,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
 
           <div id="screeningRedBannerSlot"></div>
+          <div id="screeningArasSlot"></div>
 
           <!-- Animated 4-Source Consensus Verification Bar -->
           <div class="consensus-strip" id="consensusStrip" aria-label="Shariah scholarly sources">
@@ -5202,6 +5326,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
           </div>
 
+          <div id="activityArasSlot"></div>
+
           <div class="card" id="activityDecisionsCard">
             <div class="card-head">
               <h2 class="card-title">Decision Log</h2>
@@ -5303,6 +5429,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <p id="perfWeeklySummary" class="body-copy"></p>
           </div>
 
+          <div id="perfTradesSlot"></div>
+
           <div class="card" id="strategyDiscoveryCard">
             <div class="card-head">
               <div>
@@ -5314,6 +5442,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <button type="button" class="btn btn-sm btn-primary" id="runStrategyEvolveBtn">Evolve Rules</button>
               </div>
             </div>
+            <div id="perfArasCritiqueSlot"></div>
             <div id="engineKeyGateSlot" hidden></div>
             <div class="grid-4" id="engineKpiGrid">
               <div class="stat-tile">
@@ -5397,6 +5526,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <button type="button" class="chip" data-news-cat="market">Market</button>
           </div>
 
+          <div id="newsArasSlot"></div>
+
           <div class="card">
             <div class="row-list" id="newsList"></div>
           </div>
@@ -5450,6 +5581,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <span class="stat-sub">Exact Spot accounting</span>
             </div>
           </div>
+
+          <div id="statementArasSlot"></div>
 
           <div class="card" id="outflowReviewCard">
             <div class="card-head">
@@ -5522,6 +5655,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <button type="button" class="btn btn-primary btn-sm" id="saveProfileBtn">Save Changes</button>
             </div>
 
+            <div id="accountArasSlot"></div>
+
             <!-- Live Risk Shield & Zakat Hawl Preview -->
             <div class="acc-motion-grid" id="accMotionGrid">
               <div id="accRiskShieldMotion"></div>
@@ -5541,14 +5676,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <label for="profAccountEnv">Account Environment</label>
                 <div class="cselect" id="profAccountEnv" data-aria-label="Account Environment"></div>
                 <div class="field-hint-row">
-                  <span class="card-meta" id="accountEnvHint" style="font-size:12px;">Switch between Binance Testnet and Official Binance.</span>
+                  <span class="card-meta" id="accountEnvHint">Switch between Binance Testnet and Official Binance.</span>
                   <button type="button" class="btn btn-sm" id="connectEnvKeyBtn" hidden>Connect Key</button>
                 </div>
               </div>
               <div class="field">
                 <label for="profAiMode">AI Mode</label>
                 <div class="cselect" id="profAiMode" data-aria-label="AI Mode"></div>
-                <div class="card-meta" id="aiModeHint" style="margin-top:4px;font-size:12px;">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
+                <div class="card-meta sub-mt-4" id="aiModeHint">Autonomous Aras AI dynamically chooses Spot entries, exits, sizing, and cash reserve inside 1x Halal Spot rules.</div>
               </div>
             </div>
 
@@ -5560,9 +5695,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="manual-risk-head">
                 <div>
                   <span class="stat-label">Manual Risk Ceilings</span>
-                  <div class="card-meta" style="margin-top:2px;">Aras AI still makes decisions using live RSI, candles, 4-source Shariah screening, and News Radar inside these fixed caps.</div>
+                  <div class="card-meta sub-mt-2">Aras AI still makes decisions using live RSI, candles, 4-source Shariah screening, and News Radar inside these fixed caps.</div>
                 </div>
-                <div class="head-actions" style="gap:8px;">
+                <div class="head-actions">
                   <span class="pill pill-neutral">Fixed User Caps</span>
                   <button type="button" class="btn btn-sm" id="switchBackToAutoBtn">Switch Back to Autonomous</button>
                 </div>
@@ -5643,10 +5778,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
 
             <!-- Device Continuity & Auto Network Recovery -->
-            <div style="margin-top:18px;padding-top:18px;border-top:1px solid var(--border);">
-              <div class="card-head" style="margin-bottom:6px;">
+            <div class="sec-divider">
+              <div class="card-head">
                 <div>
-                  <h3 class="card-title" style="font-size:15px;">Device Continuity &amp; Network Recovery</h3>
+                  <h3 class="card-title card-title-sm">Device Continuity &amp; Network Recovery</h3>
                   <div class="card-meta">Adapts automatically to your operating system and detected network hardware.</div>
                 </div>
                 <button type="button" class="btn btn-sm" id="refreshNetNowBtn">Refresh Network Now</button>
@@ -5663,7 +5798,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                       <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
                     </label>
                   </div>
-                  <div class="card-meta" style="font-size:11.5px;">Uses standard OS sleep protection and releases immediately when you turn it off or close SBTA.</div>
+                  <div class="card-meta meta-xs">Uses standard OS sleep protection and releases immediately when you turn it off or close SBTA.</div>
                 </div>
                 <div class="device-rel-card">
                   <div class="row-between">
@@ -5676,67 +5811,29 @@ html[data-theme="light"] .mismatch-prompt-banner {
                       <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
                     </label>
                   </div>
-                  <div class="card-meta" id="netAdapterDetectText" style="font-size:11.5px;">Auto-detecting active network adapter...</div>
+                  <div class="card-meta meta-xs" id="netAdapterDetectText">Auto-detecting active network adapter...</div>
                 </div>
               </div>
             </div>
 
-            <!-- On-Device AI Brain & Adaptive Personalization -->
-            <div style="margin-top:18px;padding-top:18px;border-top:1px solid var(--border);">
-              <div class="card-head" style="margin-bottom:8px;">
+            <!-- Aras AI Intelligence & Learned Preferences -->
+            <div class="sec-divider">
+              <div class="card-head">
                 <div>
-                  <h3 class="card-title" style="font-size:15px;">On-Device AI Brain &amp; Personalization</h3>
-                  <div class="card-meta">Runs privately on your computer and remembers your preferences over time.</div>
+                  <h3 class="card-title card-title-sm">Aras AI Intelligence &amp; Learned Preferences</h3>
+                  <div class="card-meta">Runs privately on your computer and adapts live insights across every screen.</div>
                 </div>
                 <span class="pill pill-neutral" id="accCmmStatusPill">Market Memory</span>
               </div>
-              <div class="ai-setup-card" id="accAiBrainCard"></div>
-              <div class="chat-prov-card" id="chatProviderCard">
-                <div class="row-between" style="flex-wrap:wrap;gap:8px;">
-                  <div>
-                    <div class="stat-label">Chat Model Source</div>
-                    <div class="card-meta">Keep the built-in private Aras AI chat or connect your own local or API chat model. Portfolio risk protection always runs privately on your device.</div>
-                  </div>
-                  <span class="pill pill-neutral" id="chatProvStatusPill">Built-in On-Device</span>
-                </div>
-                <div class="seg-group" id="chatProvModeSeg" role="radiogroup" aria-label="Chat model source">
-                  <button type="button" class="seg-btn active" data-chat-prov-mode="builtin">Built-in On-Device Aras AI</button>
-                  <button type="button" class="seg-btn" data-chat-prov-mode="custom">Custom Local / API Model</button>
-                </div>
-                <div id="chatProvCustomFields" class="grid-2" hidden>
-                  <div class="field">
-                    <label for="chatProvEndpoint">Endpoint URL</label>
-                    <input class="input mono" id="chatProvEndpoint" placeholder="http://127.0.0.1:11434/v1">
-                  </div>
-                  <div class="field">
-                    <label for="chatProvModel">Model Name</label>
-                    <input class="input mono" id="chatProvModel" placeholder="llama3.1:8b">
-                  </div>
-                  <div class="field" style="grid-column:1/-1;">
-                    <label for="chatProvApiKey">API Key (Optional, encrypted locally)</label>
-                    <div class="input-secret-wrap">
-                      <input class="input mono" id="chatProvApiKey" data-cred-input type="password" autocomplete="off" placeholder="Optional for local endpoints">
-                      <button type="button" class="secret-eye-btn" data-toggle-secret="chatProvApiKey" aria-label="Show API key" aria-pressed="false" title="Show or hide key">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="head-actions" style="gap:8px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-sm btn-primary" id="chatProvSaveBtn">Save Chat Model</button>
-                  <button type="button" class="btn btn-sm" id="chatProvTestBtn" hidden>Test Connection</button>
-                  <button type="button" class="btn btn-sm" id="chatProvClearKeyBtn" hidden>Clear Saved Key</button>
-                </div>
-                <div class="card-meta" id="chatProvTestFeedback" hidden></div>
-              </div>
-              <div class="stack-col-sm" style="margin-top:12px;">
+              <div class="ai-setup-card" id="accAiSetupSlot" hidden></div>
+              <div class="stack-col-sm">
                 <div class="row-between">
                   <span class="stat-label">Learned Preferences &amp; Trading Habits</span>
                   <span class="card-meta" id="accMemCount">0 saved traits</span>
                 </div>
                 <div class="row-list" id="accUserMemoriesList"></div>
-                <div class="head-actions" style="gap:8px;margin-top:4px;flex-wrap:wrap;">
-                  <input class="input" id="teachArasInput" placeholder="Teach Aras AI a lasting preference (e.g. Keep summaries brief and focus on BTC/SOL)" style="flex:1;min-width:220px;">
+                <div class="head-actions">
+                  <input class="input input-flex" id="teachArasInput" placeholder="Save a lasting preference for Aras AI (e.g. Keep summaries concise and focus on BTC/SOL)">
                   <button type="button" class="btn btn-sm btn-primary" id="teachArasSaveBtn">Save Preference</button>
                 </div>
               </div>
@@ -5746,7 +5843,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <!-- Account Tab 2: Exchange Connections & Telegram Alerts -->
           <div class="card" id="acc-tab-exchange" hidden>
             <div class="acc-quick-jump">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div class="inline-flex-wrap">
                 <span class="stat-label">Quick Access</span>
                 <button type="button" class="btn btn-sm btn-primary" id="accGuidedSetupBtn">Run Guided Key Setup</button>
                 <button type="button" class="btn btn-sm" id="accJumpTelegramBtn">Telegram ID &amp; IP Watch</button>
@@ -5785,7 +5882,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
               </div>
             </div>
-            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+            <div class="row-between">
               <span class="card-meta">Verifies 1x Spot-only and Withdrawals-Off live with Binance, then continues straight into Mode &amp; Calibration setup.</span>
               <button type="button" class="btn btn-primary" id="saveExchangeKeyBtn">Verify &amp; Continue Setup</button>
             </div>
@@ -5803,24 +5900,24 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="card-head">
                 <div>
                   <h3 class="card-title">Binance IP Watch &amp; Telegram ID Setup</h3>
-                  <p class="card-meta body-copy-sm" style="margin-top:4px;">Dynamic home internet can change your public IP and pause restricted Binance keys. SBTA checks your outbound IP automatically and alerts you on Telegram with your exact new IP.</p>
+                  <p class="card-meta body-copy-sm sub-mt-4">Dynamic home internet can change your public IP and pause restricted Binance keys. SBTA checks your outbound IP automatically and alerts you on Telegram with your exact new IP.</p>
                 </div>
                 <span class="pill pill-neutral" id="ipWatchStatusPill">Checking IP</span>
               </div>
 
-              <div class="list-row" style="margin-top:10px;align-items:flex-start;flex-wrap:wrap;gap:12px;">
+              <div class="list-row sub-mt-10">
                 <div class="list-row-main">
                   <div class="list-row-title">Current Public IP: <span class="mono" id="ipWatchCurrentVal">Checking...</span></div>
                   <div class="list-row-sub" id="ipWatchMetaSub">Automatic multi-source check runs every 2 minutes.</div>
                 </div>
-                <div class="list-row-right" style="flex-wrap:wrap;gap:8px;">
+                <div class="list-row-right">
                   <button type="button" class="btn btn-sm" id="ipWatchCopyBtn">Copy IP</button>
                   <button type="button" class="btn btn-sm" id="ipWatchCheckBtn">Check IP Now</button>
                   <button type="button" class="btn btn-sm btn-primary" id="ipWatchAckBtn" hidden>Mark Updated on Binance</button>
                 </div>
               </div>
 
-              <div class="list-row" style="margin-top:8px;">
+              <div class="list-row sub-mt-8">
                 <div class="list-row-main">
                   <div class="list-row-title">Automatic IP Change Alerts</div>
                   <div class="list-row-sub">Send a Telegram alert with your new IP immediately if your internet address changes or Binance reports an IP restriction error.</div>
@@ -5832,14 +5929,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
 
               <div class="tg-status-banner" id="ipWatchTgStatusBox">
-                <div style="min-width:0;">
+                <div class="min-w-0">
                   <div class="list-row-title" id="ipWatchTgStatusTitle">Telegram Alerts Not Connected Yet</div>
-                  <div class="card-meta" id="ipWatchTelegramSub" style="margin-top:2px;">1. Open your bot in Telegram and tap Start · 2. Paste your Bot Token and numeric Telegram Chat ID (or click Auto-Detect Chat ID) · 3. Click Save &amp; Test.</div>
+                  <div class="card-meta sub-mt-2" id="ipWatchTelegramSub">1. Open your bot in Telegram and tap Start · 2. Paste your Bot Token and numeric Telegram Chat ID (or click Auto-Detect Chat ID) · 3. Click Save &amp; Test.</div>
                 </div>
                 <span class="pill pill-neutral" id="ipWatchTgBadge">Setup Ready</span>
               </div>
 
-              <div class="grid-2" style="margin-top:12px;">
+              <div class="grid-2 sub-mt-12">
                 <div class="field">
                   <label for="tgBotTokenInput">Telegram Bot Token (from @BotFather)</label>
                   <div class="input-secret-wrap">
@@ -5854,9 +5951,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   <input class="input mono" id="tgChatIdInput" autocomplete="off" placeholder="e.g. 123456789 (or click Auto-Detect after tapping Start)">
                 </div>
               </div>
-              <div class="row-between" style="flex-wrap:wrap;gap:10px;margin-top:10px;">
+              <div class="row-between sub-mt-10">
                 <span class="card-meta">Stored encrypted locally on this computer. Never shared with cloud servers or Aras AI.</span>
-                <div class="head-actions" style="flex-wrap:wrap;gap:8px;">
+                <div class="head-actions">
                   <button type="button" class="btn btn-sm" id="tgAutoDetectBtn">Auto-Detect Chat ID</button>
                   <button type="button" class="btn btn-sm" id="tgTestAlertBtn" disabled>Send Test IP Alert</button>
                   <button type="button" class="btn btn-sm btn-danger hold-btn" id="tgDisconnectBtn" hidden>
@@ -5878,7 +5975,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <button type="button" class="btn btn-sm btn-primary" id="saveLayoutBtn">Apply Layout</button>
               </div>
             </div>
-            <p class="card-meta body-copy-sm">Customize card order and density here, or ask Aras AI in chat (for example: "Move positions to top" or "Switch to compact mode"). Core Shariah rules and accounting remain locked.</p>
+            <p class="card-meta body-copy-sm">Customize overview card order, visibility, and interface density below. Core Shariah rules and accounting remain locked.</p>
             <div class="grid-2">
               <div class="field">
                 <label for="layDensity">Interface Density</label>
@@ -5911,47 +6008,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </section>
       </main>
     </div>
-
-    <!-- Right Collapsible Aras AI Drawer -->
-    <aside class="aras-drawer" id="arasDrawer" aria-label="Aras AI">
-      <div class="aras-head">
-        <div class="aras-title-group">
-          <span class="aras-orb" id="arasHeaderOrb"></span>
-          <div>
-            <div class="aras-name">Aras AI</div>
-            <div class="aras-sub" id="arasStatusSub">Halal Finance Companion</div>
-          </div>
-        </div>
-        <button type="button" class="modal-close" id="closeArasBtn" aria-label="Hide Aras AI">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
-        </button>
-      </div>
-
-      <div class="aras-messages" id="arasMessages"></div>
-
-      <div class="aras-suggestions" id="arasSuggestions">
-        <button type="button" class="aras-suggest-btn" data-prompt="Hey Aras">Hey Aras</button>
-        <button type="button" class="aras-suggest-btn" data-prompt="Review my portfolio and risk limits">Review portfolio</button>
-        <button type="button" class="aras-suggest-btn" data-prompt="Move positions to top">Positions first</button>
-        <button type="button" class="aras-suggest-btn" id="arasSuggestCurBtn" data-prompt="Switch currency to AED">Use AED</button>
-      </div>
-
-      <div class="aras-composer-wrap">
-        <div class="aras-mode-bar" id="arasThinkingModeBar" hidden>
-          <span id="arasActiveBrainLbl">On-Device AI</span>
-          <div class="aras-mode-pills" role="radiogroup" aria-label="Aras AI reasoning speed">
-            <button type="button" class="aras-mode-pill active" data-think-mode="fast">Quick</button>
-            <button type="button" class="aras-mode-pill" data-think-mode="deep">Deep</button>
-          </div>
-        </div>
-        <form class="aras-composer" id="arasForm">
-          <input type="text" id="arasInput" placeholder="Ask Aras AI anything..." autocomplete="off">
-          <button type="submit" class="aras-send-btn" id="arasSendBtn" aria-label="Send message">
-            <svg viewBox="0 0 24 24" fill="currentColor" width="15" height="15"><path d="M12.8 4.4a1.1 1.1 0 0 0-1.6 0l-5.8 5.8a1.1 1.1 0 1 0 1.56 1.56l3.94-3.95V19a1.1 1.1 0 1 0 2.2 0V7.81l3.94 3.95a1.1 1.1 0 1 0 1.56-1.56l-5.8-5.8z"/></svg>
-          </button>
-        </form>
-      </div>
-    </aside>
   </div>
 
   <!-- Seamless Modern Rounded Onboarding Experience -->
@@ -6031,6 +6087,24 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="chart-tooltip" id="coinChartTooltip"></div>
       </div>
 
+      <div class="aras-coin-thesis" id="coinArasThesisCard">
+        <div class="aras-ambient-strip-head">
+          <span class="aras-ambient-strip-label">
+            <span class="aras-pulse-dot tone-info" id="coinArasDot" aria-hidden="true"></span>
+            <span>Aras AI Thesis</span>
+          </span>
+          <div class="inline-flex-wrap">
+            <span class="pill pill-neutral" id="coinArasVerdictPill">Analyzing</span>
+            <span class="card-meta mono" id="coinArasUpdated">Live</span>
+          </div>
+        </div>
+        <p class="aras-ambient-body aras-prose" id="coinArasThesisBody">Synthesizing live Shariah, regime, and Spot posture brief...</p>
+        <div class="aras-coin-risk" id="coinArasRiskWatch" hidden>
+          <span class="aras-coin-risk-label">Risk Watch:</span>
+          <span class="aras-prose" id="coinArasRiskWatchBody"></span>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card card-compact">
           <div class="card-head">
@@ -6076,7 +6150,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       <div class="stack-col-sm">
         <p class="body-copy-sm" id="unwindRedModalDesc">SBTA will place market Spot sell orders to convert every tradable non-compliant holding into USDT on your connected Binance account, and record any positive gain above cost basis for charity purification.</p>
         <div class="card card-compact" id="unwindRedSymbolsBox"></div>
-        <div class="row-between" style="margin-top:8px;">
+        <div class="row-between sub-mt-8">
           <button type="button" class="btn btn-sm" data-close-modal="unwindRedModal">Cancel</button>
           <button type="button" class="btn btn-sm btn-primary" id="confirmUnwindRedBtn">Confirm Spot Unwind</button>
         </div>
@@ -6178,7 +6252,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   <!-- Required Exchange API Key Activation Gate Modal -->
   <div class="modal-backdrop" id="apiKeyRequiredModal" role="dialog" aria-modal="true" aria-labelledby="apiReqTitle">
-    <div class="modal-panel" style="max-width:580px;">
+    <div class="modal-panel medium">
       <div class="modal-head">
         <div>
           <h2 class="modal-title" id="apiReqTitle">Connect Binance API Key First</h2>
@@ -6190,11 +6264,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
       </div>
       <div class="stack-col-sm">
         <div class="safety-summary-box">
-          <div class="chip-bar" style="margin-bottom:6px;">
-            <span class="pill pill-warn" id="apiReqNetworkPill">Binance Testnet</span>
-            <span class="pill pill-neutral">Encrypted Locally</span>
+          <div class="stack-col-sm">
+            <div class="chip-bar">
+              <span class="pill pill-warn" id="apiReqNetworkPill">Binance Testnet</span>
+              <span class="pill pill-neutral">Encrypted Locally</span>
+            </div>
+            <p class="body-copy-sm" id="apiReqExplain">Enter your API Key and API Secret with Spot trading enabled and withdrawals disabled.</p>
           </div>
-          <p class="body-copy-sm" id="apiReqExplain">Enter your API Key and API Secret with Spot trading enabled and withdrawals disabled.</p>
         </div>
         <div class="field">
           <label for="apiReqProvider">Network</label>
@@ -6221,7 +6297,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="card-meta">Verifies 1x Spot-only and Withdrawals-Off live with Binance before connecting. Live accounts always start paused until confirmed.</div>
         <div class="verify-checks-grid" id="apiReqVerifyChecks" hidden></div>
       </div>
-      <div class="modal-footer-2" style="margin-top:16px;">
+      <div class="modal-footer-2 sub-mt-12">
         <button type="button" class="btn" id="apiReqOpenPortalBtn">Get Key on Binance</button>
         <button type="button" class="btn btn-primary" id="apiReqSaveBtn">Verify &amp; Activate</button>
       </div>
@@ -6230,7 +6306,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   <!-- Coin Governance Confirmation Modal (Autonomous Pin Double-Confirm & Exclude Confirm) -->
   <div class="modal-backdrop" id="coinGovModal" role="dialog" aria-modal="true" aria-labelledby="coinGovTitle">
-    <div class="modal-panel" style="max-width:500px;">
+    <div class="modal-panel narrow">
       <div class="modal-head">
         <div class="modal-head-brand">
           <span id="coinGovIcon" aria-hidden="true"></span>
@@ -6344,12 +6420,27 @@ html[data-theme="light"] .mismatch-prompt-banner {
     { value: 'balanced', label: 'Balanced Consensus' }
   ];
 
+  const DEFAULT_OVERVIEW_ORDER = ['hero', 'capital_split', 'trades', 'positions', 'recent_decisions'];
+
   const CARD_TITLES = {
     hero: 'Portfolio Worth & Quick Actions',
     capital_split: 'Capital Split (Working / Cash / Reserve)',
+    trades: 'Buy & Sell Trades',
     positions: 'Active Spot Positions & Watchlist',
     recent_decisions: 'Recent Protection Decisions'
   };
+
+  function normalizeOverviewOrder(rawOrder) {
+    const validKeys = new Set(DEFAULT_OVERVIEW_ORDER);
+    const list = Array.isArray(rawOrder) ? rawOrder.filter(k => validKeys.has(k)) : [];
+    const base = list.length ? Array.from(new Set(list)) : DEFAULT_OVERVIEW_ORDER.slice();
+    if (!base.includes('trades')) {
+      const capIdx = base.indexOf('capital_split');
+      if (capIdx >= 0) base.splice(capIdx + 1, 0, 'trades');
+      else base.splice(Math.min(1, base.length), 0, 'trades');
+    }
+    return base;
+  }
 
   const DEFAULT_HALAL_PICKS = [
     'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ADAUSDT', 'LINKUSDT',
@@ -6547,10 +6638,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
     sparklines: {},
     sparklineInFlight: new Set(),
     updates: null,
-    chatMessages: [],
+    updatePollTimer: null,
+    updateRestarting: false,
     activePage: 'overview',
     activeAccountTab: 'profile',
     posFilter: null,
+    tradesFilter: 'ALL',
+    tradesCache: null,
+    coinBriefCache: {},
     screeningFilter: 'ALL',
     screeningQuery: '',
     newsFilter: 'all',
@@ -6562,7 +6657,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     onbKeyOnlyMode: false,
     onbIncludeWelcome: false,
     onbOnReady: null,
-    thinkingMode: localStorage.getItem('sbta_thinking_mode') === 'deep' ? 'deep' : 'fast',
     onbDraft: {
       user_name: '',
       display_currency: 'USD',
@@ -6592,7 +6686,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       autonomous_state: null
     },
     ws: null,
-    chatSending: false,
     profileFormDirty: false
   };
 
@@ -6632,14 +6725,141 @@ html[data-theme="light"] .mismatch-prompt-banner {
       .replace(/'/g, '&#39;');
   }
 
-  function cleanText(str) {
+  function stripModelLeaks(str) {
     return String(str == null ? '' : str)
+      .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+      .replace(/<\/?think>/gi, ' ')
+      .replace(/\b(?:nanbeige[\w.-]*|qwen[\w.-]*|llama\.cpp|sbta-infer|[a-z0-9_.-]+\.gguf)\b/gi, 'Aras AI')
+      .replace(/\b(?:3b|4b)\b/gi, '')
       .replace(/\u2014/g, ', ')
+      .replace(/\u2013/g, ' - ');
+  }
+
+  function cleanText(str) {
+    return stripModelLeaks(str)
+      .replace(/\*\*/g, '')
+      .replace(/\*/g, '')
+      .replace(/`/g, '')
+      .replace(/^\s*#{1,6}\s+/gm, '')
       .replace(/\bneutral_range\b/g, 'Neutral Range')
       .replace(/\bbullish_macro\b/g, 'Bullish Macro')
       .replace(/\bvolatility_shock\b/g, 'Volatility Shock')
       .replace(/\bshariah_caution\b/g, 'Shariah Caution')
-      .replace(/\badopted_holding\b/g, 'Adopted Holding');
+      .replace(/\badopted_holding\b/g, 'Adopted Holding')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+  }
+
+  function renderCleanProse(raw) {
+    let s = stripModelLeaks(raw)
+      .replace(/\bneutral_range\b/g, 'Neutral Range')
+      .replace(/\bbullish_macro\b/g, 'Bullish Macro')
+      .replace(/\bvolatility_shock\b/g, 'Volatility Shock')
+      .replace(/\bshariah_caution\b/g, 'Shariah Caution')
+      .replace(/\badopted_holding\b/g, 'Adopted Holding')
+      .replace(/^\s*#{1,6}\s+/gm, '')
+      .replace(/`/g, '');
+    const boldTokens = [];
+    s = s.replace(/\*\*([^*]+?)\*\*/g, (_, inner) => {
+      const idx = boldTokens.length;
+      boldTokens.push(inner.replace(/\*/g, '').trim());
+      return `\u0000B${idx}\u0000`;
+    });
+    s = s
+      .replace(/\*/g, '')
+      .replace(/(^|\s)#+(?=\s|$)/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    let html = esc(s);
+    html = html.replace(/\u0000B(\d+)\u0000/g, (_, idx) => `<strong>${esc(boldTokens[Number(idx)] || '')}</strong>`);
+    return html;
+  }
+
+  function ambientToneFor(posture) {
+    const p = String(posture || '').toLowerCase();
+    if (/halt|block|critical|red|alert|danger/.test(p)) return { tone: 'neg', pill: 'pill-neg' };
+    if (/defens|stress|caut|pause|protect|warn|watch|standby/.test(p)) return { tone: 'warn', pill: 'pill-warn' };
+    if (/construct|bull|opportun|active|healthy|clear|growth|strong|pass|halal/.test(p)) return { tone: 'pos', pill: 'pill-pos' };
+    return { tone: 'info', pill: 'pill-info' };
+  }
+
+  function getAmbientPulse(st) {
+    const a = st && st.aras_ambient;
+    if (a && typeof a === 'object') return a;
+    const explore = isExploreMode(st);
+    const eq = st ? fmtSubfils(st.actual_total_equity_subfils || 0) : '--';
+    const posCnt = Array.isArray(st?.active_positions) ? st.active_positions.length : 0;
+    const envName = getAccountEnvironment(st) === 'live' ? 'Official Binance Live' : 'Binance Testnet';
+    return {
+      seq: 0,
+      updated_iso: (st && (st.last_exchange_sync_iso || st.server_time_iso)) || new Date().toISOString(),
+      generated_by_llm: false,
+      latency_ms: 0,
+      state_posture: explore ? 'Explore Standby' : (st?.profile?.bot_paused !== false ? 'Paused · Monitoring' : 'Active · 1x Halal Spot'),
+      overview_headline: explore
+        ? 'Aras AI is ready in Explore Mode with live public Shariah screening.'
+        : `Monitoring ${eq} across ${posCnt} Spot ${posCnt === 1 ? 'position' : 'positions'} on ${envName}.`,
+      overview_reasoning: explore
+        ? 'Connect a Spot-only Binance key (withdrawals disabled) to synthesize live balance, regime, and trade posture.'
+        : 'Synthesizing live market regime, Market Memory conviction, and Shariah compliance posture on your device.',
+      trades_insight: 'Executed 1x Halal Spot fills with real-time open and realized P&L tracking.',
+      screening_insight: '4-source Shariah consensus actively guards every Spot entry and flags non-compliant holdings.',
+      performance_critique: 'Evaluating out-of-sample walk-forward strategy rules and 4-state market regime odds continuously.',
+      activity_insight: 'Tracking live protection decisions, Spot fills, and market headlines as conditions evolve.',
+      statement_insight: 'Two-layer ledger keeps pure Spot trading P&L strictly separated from personal outflows and tracks 354-day Lunar Zakat.',
+      account_insight: 'All API keys, preferences, and adaptive guardrails stay encrypted and processed privately on this computer.'
+    };
+  }
+
+  function buildOverviewAmbientCardHtml(st) {
+    const amb = getAmbientPulse(st);
+    const posture = cleanText(amb.state_posture || 'Monitoring');
+    const t = ambientToneFor(posture);
+    const tsLabel = amb.updated_iso ? fmtLocalTime(amb.updated_iso) : 'Live';
+    const headlineHtml = renderCleanProse(amb.overview_headline || 'Monitoring your 1x Halal Spot desk.');
+    const bodyHtml = renderCleanProse(amb.overview_reasoning || '');
+    return `
+      <div class="aras-ambient-card tone-${t.tone}" id="overviewArasCard" role="region" aria-label="Aras AI Live Intelligence">
+        <div class="aras-ambient-head">
+          <div class="aras-ambient-brand">
+            <span class="aras-pulse-dot tone-${t.tone}" aria-hidden="true"></span>
+            <span class="aras-ambient-kicker">Aras AI Live Intelligence</span>
+            <span class="pill ${t.pill}">${esc(posture)}</span>
+          </div>
+          <span class="card-meta mono">${esc(tsLabel)}</span>
+        </div>
+        <h2 class="aras-ambient-headline aras-prose">${headlineHtml}</h2>
+        ${bodyHtml ? `<p class="aras-ambient-body aras-prose">${bodyHtml}</p>` : ''}
+      </div>`;
+  }
+
+  function renderAmbientStrip(containerEl, { label, text, posture, updatedIso, toneOverride }) {
+    if (!containerEl) return;
+    const cleaned = renderCleanProse(text || '');
+    if (!cleaned) {
+      containerEl.innerHTML = '';
+      return;
+    }
+    const t = toneOverride
+      ? { tone: toneOverride, pill: `pill-${toneOverride}` }
+      : ambientToneFor(posture || '');
+    const postureTxt = posture ? cleanText(posture) : '';
+    const tsTxt = updatedIso ? fmtLocalTime(updatedIso) : '';
+    containerEl.innerHTML = `
+      <div class="aras-ambient-strip">
+        <div class="aras-ambient-strip-head">
+          <span class="aras-ambient-strip-label">
+            <span class="aras-pulse-dot tone-${t.tone}" aria-hidden="true"></span>
+            <span>${esc(label)}</span>
+          </span>
+          <div class="inline-flex-wrap">
+            ${postureTxt ? `<span class="pill ${t.pill} pill-xs">${esc(postureTxt)}</span>` : ''}
+            ${tsTxt ? `<span class="card-meta mono meta-2xs">${esc(tsTxt)}</span>` : ''}
+          </div>
+        </div>
+        <p class="aras-ambient-strip-copy aras-prose">${cleaned}</p>
+      </div>`;
   }
 
   function humanizeLabel(raw) {
@@ -6660,8 +6880,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
       VETOED: 'Blocked',
       BUY: 'Spot Buy',
       SELL: 'Spot Sell',
+      SPOT_BUY: 'Spot Buy',
+      SPOT_SELL: 'Spot Sell',
+      SPOT_TRIM: 'Spot Trim',
+      SPOT_EXIT: 'Spot Exit',
+      SHARIAH_UNWIND: 'Shariah Unwind',
       spot_buy: 'Spot Buy',
       spot_sell: 'Spot Sell',
+      atomic_swap: 'In-App Atomic Update',
+      system_package: 'Verified System Installer',
       deposit: 'Deposit',
       card_spend: 'Personal Outflow',
       dust_sweep: 'Dust Sweep',
@@ -6825,7 +7052,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
     const clsTone = tone === 'neg' ? 'tone-neg' : tone === 'warn' ? 'tone-warn' : tone === 'pos' ? 'tone-pos' : '';
     bar.className = `modal-inline-feedback ${clsTone}`;
-    bar.innerHTML = `<span>${esc(cleanText(text))}</span><button type="button" class="btn btn-sm btn-ghost" style="padding:2px 8px;min-height:24px;">Dismiss</button>`;
+    bar.innerHTML = `<span>${esc(cleanText(text))}</span><button type="button" class="btn btn-sm btn-ghost dismiss-sm-btn">Dismiss</button>`;
     bar.querySelector('button')?.addEventListener('click', () => bar.remove());
   }
 
@@ -7697,19 +7924,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
   });
   $('#drawerScrim').addEventListener('click', closeMobileNav);
 
-  // Aras AI Drawer Toggle
-  function setArasOpen(open) {
-    $('#arasDrawer').classList.toggle('collapsed', !open);
-    $('#arasToggleBtn').setAttribute('aria-expanded', String(open));
-    localStorage.setItem('sbta_aras_open', open ? '1' : '0');
-  }
-  $('#arasToggleBtn').addEventListener('click', () => {
-    setArasOpen($('#arasDrawer').classList.contains('collapsed'));
+  // Header Software Update Pill jump
+  $('#headerUpdatePill')?.addEventListener('click', () => {
+    switchPage('account');
+    switchAccountTab('updates');
   });
-  $('#closeArasBtn').addEventListener('click', () => setArasOpen(false));
-  if (window.innerWidth < 1120 || localStorage.getItem('sbta_aras_open') === '0') {
-    setArasOpen(false);
-  }
 
   // Modals: Close on backdrop click, close button, and Escape (after dropdowns)
   function openModal(id) {
@@ -7948,7 +8167,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         : 'No notifications yet. Important alerts and settings confirmations appear here.';
 
     const bodyHtml = !filtered.length
-      ? `<div class="empty-state" style="margin:12px;"><p>${emptyCopy}</p></div>`
+      ? `<div class="empty-state empty-m-12"><p>${emptyCopy}</p></div>`
       : filtered.slice(0, 30).map(n => {
           const sevDot = n.severity === 'warn' || n.severity === 'warning' ? 'warn' : n.severity === 'error' || n.severity === 'danger' ? 'neg' : n.severity === 'pos' || n.severity === 'success' ? 'pos' : '';
           const showResolve = Boolean(n.source === 'backend' && n.requires_prompt && !n.resolved);
@@ -7957,8 +8176,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
             ? `<span class="pill pill-pos">${esc(humanizeLabel(n.resolution_kind || 'Resolved'))}</span>`
             : '';
           const catBadge = n.category === 'important'
-            ? '<span class="pill pill-warn" style="font-size:10px;padding:1px 6px;">Important</span>'
-            : '<span class="pill pill-neutral" style="font-size:10px;padding:1px 6px;">Activity</span>';
+            ? '<span class="pill pill-warn pill-xs">Important</span>'
+            : '<span class="pill pill-neutral pill-xs">Activity</span>';
           const ipJumpBtn = isIpNotif
             ? '<button type="button" class="btn btn-sm" data-open-tg-ip>Telegram &amp; IP Settings</button>'
             : '';
@@ -7974,7 +8193,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <span class="notif-item-time mono">${esc(fmtLocalTime(n.created_utc))}</span>
               </div>
               <div class="notif-item-msg">${esc(cleanText(n.message))}</div>
-              <div class="row-between" style="gap:6px;margin-top:2px;">${catBadge}</div>
+              <div class="row-between sub-mt-2">${catBadge}</div>
               ${actionRow}
             </div>`;
         }).join('');
@@ -7992,7 +8211,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       <div class="notif-dd-list">${bodyHtml}</div>
       ${localActivityFeed.length ? `
         <div class="notif-dd-foot">
-          <span class="card-meta" style="font-size:11px;">Routine confirmations stay out of your workspace</span>
+          <span class="card-meta meta-2xs">Routine confirmations stay out of your workspace</span>
           <button type="button" class="btn btn-sm btn-ghost" id="notifClearActivityBtn">Clear activity</button>
         </div>` : ''}`;
 
@@ -8498,12 +8717,206 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
   }
 
+  function signedPnlClass(val) {
+    const n = Number(val || 0);
+    if (n > 0.005) return 'pos';
+    if (n < -0.005) return 'neg';
+    return '';
+  }
+
+  function fmtSignedMoney(dispVal, currencyCode) {
+    const n = Number(dispVal || 0);
+    const sign = n > 0.005 ? '+' : '';
+    return `${sign}${fmtMoney(n, currencyCode)}`;
+  }
+
+  function getExecutedTradesData(st) {
+    const s = st || app.state || {};
+    const stateRows = Array.isArray(s.executed_trades) ? s.executed_trades : [];
+    const cacheRows = Array.isArray(app.tradesCache?.trades) ? app.tradesCache.trades : [];
+    const summary = (s.trades_summary && typeof s.trades_summary === 'object')
+      ? s.trades_summary
+      : (app.tradesCache?.summary || null);
+    const cacheFresh = cacheRows.length > stateRows.length &&
+      (!s.trades_summary || !app.tradesCache?.summary || Number(app.tradesCache.summary.total_trades) === Number(s.trades_summary.total_trades));
+    const rows = cacheFresh ? cacheRows : (stateRows.length ? stateRows : cacheRows);
+    const activePos = Array.isArray(s.active_positions) ? s.active_positions : [];
+    const fallbackOpenUsd = activePos.reduce((acc, p) => acc + Number(p.unrealized_pnl_usd || 0), 0);
+    const buysCount = summary ? Number(summary.buy_count || 0) : rows.filter(r => String(r.side || '').toUpperCase() === 'BUY').length;
+    const sellsCount = summary ? Number(summary.sell_count || 0) : rows.filter(r => String(r.side || '').toUpperCase() === 'SELL').length;
+    const openPnlUsd = (summary && Number.isFinite(Number(summary.open_unrealized_pnl_usd)))
+      ? Number(summary.open_unrealized_pnl_usd)
+      : fallbackOpenUsd;
+    const realizedPnlUsd = (summary && Number.isFinite(Number(summary.realized_pnl_usd)))
+      ? Number(summary.realized_pnl_usd)
+      : rows.reduce((acc, r) => acc + (r.realized_pnl_usd != null ? Number(r.realized_pnl_usd) : 0), 0);
+    const totalTrades = summary ? Number(summary.total_trades || (buysCount + sellsCount)) : rows.length;
+    return { rows, buysCount, sellsCount, openPnlUsd, realizedPnlUsd, totalTrades };
+  }
+
+  function buildExecutedTradesCardHtml(st, { idPrefix = 'ov', limit = 12 } = {}) {
+    const data = getExecutedTradesData(st);
+    const amb = getAmbientPulse(st);
+    const filter = app.tradesFilter || 'ALL';
+    const filtered = data.rows.filter(r => {
+      const side = String(r.side || '').toUpperCase();
+      if (filter === 'BUY') return side === 'BUY';
+      if (filter === 'SELL') return side === 'SELL';
+      return true;
+    }).slice(0, limit);
+
+    const openDisp = usdToDisplayNum(data.openPnlUsd);
+    const realDisp = usdToDisplayNum(data.realizedPnlUsd);
+    const openCls = signedPnlClass(openDisp);
+    const realCls = signedPnlClass(realDisp);
+    const subtitleHtml = renderCleanProse(amb.trades_insight || 'Executed 1x Halal Spot buys and sells with signed P&L.');
+
+    const tableBody = filtered.length > 0
+      ? `<div class="table-wrap">
+          <table class="data-table trades-table">
+            <thead>
+              <tr>
+                <th>Side</th>
+                <th>Asset</th>
+                <th class="text-right">Qty &amp; Fill Price</th>
+                <th class="text-right">Total Value</th>
+                <th class="text-right">P&amp;L</th>
+                <th>Time</th>
+                <th>Aras AI Rationale</th>
+              </tr>
+            </thead>
+            <tbody>${filtered.map(t => {
+              const side = String(t.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+              const isSell = side === 'SELL';
+              const sym = String(t.symbol || 'USDT').toUpperCase();
+              const base = sym.replace(/USDT$/, '');
+              const kindRaw = String(t.action_kind || '');
+              const showKindTag = kindRaw && kindRaw !== 'SPOT_BUY' && kindRaw !== 'SPOT_SELL';
+              const fillPriceDisp = Number(t.fill_price_usd || 0) > 0 ? fmtMoney(usdToDisplayNum(t.fill_price_usd)) : '--';
+              const notionalDisp = Number.isFinite(Number(t.notional_usd)) && Number(t.notional_usd) > 0
+                ? fmtMoney(usdToDisplayNum(t.notional_usd))
+                : fmtSubfils(t.notional_subfils || 0);
+              const qtyStr = t.qty_fmt || (Number.isFinite(Number(t.qty)) ? Number(t.qty).toFixed(4) : '--');
+              const hasRealized = t.realized_pnl_usd != null && Number.isFinite(Number(t.realized_pnl_usd));
+              let pnlCellCls = 'muted';
+              let pnlCellTxt = isSell ? '--' : 'Spot Entry';
+              if (hasRealized) {
+                const pnlDisp = usdToDisplayNum(Number(t.realized_pnl_usd));
+                pnlCellCls = signedPnlClass(pnlDisp) || 'muted';
+                const bpsPart = (t.realized_pnl_bps != null && Number.isFinite(Number(t.realized_pnl_bps)))
+                  ? ` (${Number(t.realized_pnl_bps) > 0 ? '+' : ''}${(Number(t.realized_pnl_bps) / 100).toFixed(2)}%)`
+                  : '';
+                pnlCellTxt = `${fmtSignedMoney(pnlDisp)}${bpsPart}`;
+              }
+              const ratPlain = cleanText(t.rationale || (isSell ? 'Executed 1x Halal Spot sell.' : 'Executed 1x Halal Spot buy.'));
+              const ratHtml = renderCleanProse(t.rationale || ratPlain);
+              return `
+                <tr class="clickable" data-open-coin="${esc(sym)}">
+                  <td data-label="Side">
+                    <div class="trade-side-cell">
+                      <span class="trade-side-badge ${isSell ? 'side-sell' : 'side-buy'}">${side}</span>
+                      ${showKindTag ? `<span class="trade-kind-tag">${esc(humanizeLabel(kindRaw))}</span>` : ''}
+                    </div>
+                  </td>
+                  <td data-label="Asset">
+                    <div class="coin-cell">
+                      ${coinIconSvg(sym, 24)}
+                      <div class="coin-pair-meta">
+                        <strong>${esc(base)}</strong>
+                        <span class="card-meta">${esc(sym)}</span>
+                      </div>
+                    </div>
+                  </td>
+                  <td data-label="Qty & Fill Price" class="text-right mono blur-sensitive">
+                    <div>${esc(qtyStr)}</div>
+                    <div class="card-meta meta-2xs">@ ${esc(fillPriceDisp)}</div>
+                  </td>
+                  <td data-label="Total Value" class="text-right mono blur-sensitive">${esc(notionalDisp)}</td>
+                  <td data-label="P&L" class="text-right mono blur-sensitive ${pnlCellCls}">${esc(pnlCellTxt)}</td>
+                  <td data-label="Time" class="mono meta-xs">${esc(fmtLocalTime(t.ts_iso))}</td>
+                  <td data-label="Rationale"><span class="trade-rationale-clamp aras-prose" title="${esc(ratPlain)}">${ratHtml}</span></td>
+                </tr>`;
+            }).join('')}</tbody>
+          </table>
+        </div>`
+      : `<div class="compact-empty-row">
+          <span>${filter === 'ALL'
+            ? (isExploreMode(st) ? 'Connect a Binance API key to track live Spot buys, sells, and realized P&L.' : 'No executed Spot buys or sells matched yet.')
+            : `No executed ${filter === 'BUY' ? 'Buy' : 'Sell'} trades recorded yet.`}</span>
+          ${filter !== 'ALL' ? '<button type="button" class="btn btn-sm" data-trades-filter="ALL">Show All Trades</button>' : ''}
+        </div>`;
+
+    return `
+      <div class="card trades-card" id="${esc(idPrefix)}ExecutedTradesCard">
+        <div class="card-head">
+          <div class="min-w-0">
+            <h2 class="card-title">Buy &amp; Sell Trades</h2>
+            <div class="card-meta aras-prose">${subtitleHtml}</div>
+          </div>
+          <div class="trades-filter-seg" role="tablist" aria-label="Filter executed trades">
+            <button type="button" class="trades-filter-btn ${filter === 'ALL' ? 'active' : ''}" data-trades-filter="ALL" role="tab" aria-selected="${filter === 'ALL'}">All (${data.totalTrades})</button>
+            <button type="button" class="trades-filter-btn ${filter === 'BUY' ? 'active' : ''}" data-trades-filter="BUY" role="tab" aria-selected="${filter === 'BUY'}">Buys (${data.buysCount})</button>
+            <button type="button" class="trades-filter-btn ${filter === 'SELL' ? 'active' : ''}" data-trades-filter="SELL" role="tab" aria-selected="${filter === 'SELL'}">Sells (${data.sellsCount})</button>
+          </div>
+        </div>
+
+        <div class="trades-summary-grid">
+          <div class="trades-stat-tile">
+            <span class="trades-stat-k">Buys</span>
+            <span class="trades-stat-val pos">${data.buysCount}</span>
+            <span class="trades-stat-sub">1x Halal Spot entries</span>
+          </div>
+          <div class="trades-stat-tile">
+            <span class="trades-stat-k">Sells</span>
+            <span class="trades-stat-val neg">${data.sellsCount}</span>
+            <span class="trades-stat-sub">Trims, exits &amp; unwinds</span>
+          </div>
+          <div class="trades-stat-tile">
+            <span class="trades-stat-k">Open P&amp;L</span>
+            <span class="trades-stat-val blur-sensitive ${openCls}">${esc(fmtSignedMoney(openDisp))}</span>
+            <span class="trades-stat-sub">Active Spot holdings</span>
+          </div>
+          <div class="trades-stat-tile">
+            <span class="trades-stat-k">Realized P&amp;L</span>
+            <span class="trades-stat-val blur-sensitive ${realCls}">${esc(fmtSignedMoney(realDisp))}</span>
+            <span class="trades-stat-sub">Closed Spot sells</span>
+          </div>
+        </div>
+
+        ${tableBody}
+      </div>`;
+  }
+
+  function bindExecutedTradesCard(container, onFilterChange) {
+    if (!container) return;
+    $$('[data-trades-filter]', container).forEach(btn => {
+      btn.addEventListener('click', () => {
+        app.tradesFilter = btn.dataset.tradesFilter || 'ALL';
+        if (typeof onFilterChange === 'function') onFilterChange();
+      });
+    });
+    $$('[data-open-coin]', container).forEach(el => {
+      el.addEventListener('click', () => openCoinDetail(el.dataset.openCoin));
+    });
+  }
+
+  async function loadExecutedTrades() {
+    try {
+      const res = await apiJson('/api/trades?limit=200');
+      if (res && Array.isArray(res.trades)) {
+        app.tradesCache = { trades: res.trades, summary: res.summary || null };
+        if (app.activePage === 'overview') renderOverview();
+        if (app.activePage === 'performance') renderPerformance();
+      }
+    } catch {}
+  }
+
   function renderOverview() {
     if (!app.state) return;
     const st = app.state;
     const prof = st.profile || {};
     const layout = st.layout || {
-      overview_order: ['hero', 'capital_split', 'positions', 'recent_decisions'],
+      overview_order: DEFAULT_OVERVIEW_ORDER.slice(),
       hidden_cards: []
     };
 
@@ -8519,16 +8932,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const aiMode = getAiMode(st);
     const envLabel = env === 'live' ? 'Official Binance Live' : 'Binance Testnet Practice';
     const modeLabel = aiMode === 'autonomous' ? 'Autonomous Aras AI' : aiMode === 'manual' ? 'Manual Limits' : 'Monitoring Only';
-    if (app.briefing && app.briefing.summary) {
-      $('#overviewSubtitle').textContent = `${cleanText(app.briefing.summary)} · ${envLabel} (${modeLabel})`;
-    } else {
-      $('#overviewSubtitle').textContent = `${envLabel} · ${modeLabel} · 1x Halal Spot only`;
-    }
+    $('#overviewSubtitle').textContent = `${envLabel} · ${modeLabel} · 1x Halal Spot only`;
 
     const hidden = new Set(layout.hidden_cards || []);
-    const order = (layout.overview_order && layout.overview_order.length)
-      ? layout.overview_order
-      : ['hero', 'capital_split', 'positions', 'recent_decisions'];
+    const order = normalizeOverviewOrder(layout.overview_order);
 
     const exploreNow = isExploreMode(st);
     const rawActivePos = Array.isArray(st.active_positions)
@@ -8605,7 +9012,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="mismatch-prompt-top">
             <div class="mismatch-prompt-copy">
               <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-              <div style="min-width:0;">
+              <div class="min-w-0">
                 <div class="mismatch-prompt-title">${esc(headline)}</div>
                 <div class="mismatch-prompt-body">${esc(bodyMsg)}</div>
               </div>
@@ -8693,12 +9100,19 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
         </div>`;
       },
+      trades: () => buildExecutedTradesCardHtml(st, { idPrefix: 'ov', limit: 12 }),
       positions: () => {
         // Section A: Active Spot Positions (strictly real held Spot coins, honest empty state when 0 / Explore Mode)
         const filteredPos = app.posFilter === 'compliant' && compliantPositions.length > 0 ? compliantPositions : activePositions;
         const shownPos = filteredPos.slice(0, 12);
+        const totalOpenPosUsd = activePositions.reduce((acc, p) => acc + Number(p.unrealized_pnl_usd || 0), 0);
+        const totalOpenPosDisp = usdToDisplayNum(totalOpenPosUsd);
+        const openPosPnlCls = signedPnlClass(totalOpenPosDisp);
+        const openPosPillHtml = activePositions.length > 0
+          ? `<span class="pill ${openPosPnlCls === 'pos' ? 'pill-pos pos' : openPosPnlCls === 'neg' ? 'pill-neg neg' : 'pill-neutral'} mono blur-sensitive" id="overviewOpenPosPnlPill">${esc(fmtSignedMoney(totalOpenPosDisp))} open P&amp;L</span>`
+          : '';
         const posFilterHtml = compliantPositions.length > 0 && compliantPositions.length < activePositions.length
-          ? `<div class="head-actions" style="gap:6px;">
+          ? `<div class="head-actions">
               <button type="button" class="btn btn-sm ${app.posFilter === 'compliant' ? 'btn-primary' : ''}" data-pos-filter="compliant">Halal (${compliantPositions.length})</button>
               <button type="button" class="btn btn-sm ${app.posFilter !== 'compliant' ? 'btn-primary' : ''}" data-pos-filter="all">All (${activePositions.length})</button>
             </div>`
@@ -8796,6 +9210,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <div class="dual-pos-subhead-left">
                   <span class="dual-pos-label">Active Spot Positions</span>
                   <span class="pill ${activePositions.length > 0 ? 'pill-pos' : 'pill-neutral'}">${activePositions.length} held</span>
+                  ${openPosPillHtml}
                 </div>
                 ${posFilterHtml}
               </div>
@@ -8853,11 +9268,19 @@ html[data-theme="light"] .mismatch-prompt-banner {
     };
 
     const ipChangeBannerHtml = buildIpChangeBannerHtml(st);
+    const ambientCardHtml = buildOverviewAmbientCardHtml(st);
     const stack = $('#overviewDynamicStack');
-    stack.innerHTML = ipChangeBannerHtml + redHoldingsBannerHtml + mismatchBannerHtml + order
+    stack.innerHTML = ipChangeBannerHtml + redHoldingsBannerHtml + mismatchBannerHtml + ambientCardHtml + order
       .filter(k => !hidden.has(k) && blocks[k])
       .map(k => blocks[k]())
       .join('');
+
+    $$('[data-trades-filter]', stack).forEach(btn => {
+      btn.addEventListener('click', () => {
+        app.tradesFilter = btn.dataset.tradesFilter || 'ALL';
+        renderOverview();
+      });
+    });
 
     $$('[data-action="copy-new-ip"]', stack).forEach(btn => {
       btn.addEventListener('click', async () => {
@@ -8947,7 +9370,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="mismatch-prompt-top">
           <div class="mismatch-prompt-copy">
             <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-            <div style="min-width:0;">
+            <div class="min-w-0">
               <div class="mismatch-prompt-title">Public IP Changed to <span class="mono">${esc(ipm.current_ip)}</span>${esc(prevTxt)}</div>
               <div class="mismatch-prompt-body">If your Binance API key restricts trusted IPs, paste this new IP in Binance API Management so sync and Spot orders continue smoothly. ${esc(tgState)}</div>
             </div>
@@ -8997,7 +9420,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="mismatch-prompt-top">
           <div class="mismatch-prompt-copy">
             <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-            <div style="min-width:0;">
+            <div class="min-w-0">
               <div class="mismatch-prompt-title">${reds.length} Tradable Non-Compliant ${reds.length === 1 ? 'Holding' : 'Holdings'} Detected (${esc(fmtMoney(usdToDisplayNum(totalUsd)))})</div>
               <div class="mismatch-prompt-body">Held on connected account: ${esc(symsPreview + moreTxt)}. Unwind converts every tradable non-compliant balance to USDT and reconciles balances automatically.${esc(dustNote)}</div>
             </div>
@@ -9021,11 +9444,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const box = $('#unwindRedSymbolsBox');
     if (box) {
       box.innerHTML = `
-        <div class="stat-label" style="margin-bottom:6px;">Tradable Holdings Scheduled for Spot Sell (${reds.length})</div>
+        <div class="stat-label sub-mb-6">Tradable Holdings Scheduled for Spot Sell (${reds.length})</div>
         <div class="chip-bar">
           ${reds.map(p => `<span class="pill pill-neg">${esc(p.asset || p.symbol)} · ${esc(fmtMoney(usdToDisplayNum(Number(p.value_usd || 0))))}</span>`).join('')}
         </div>
-        ${dustCnt > 0 ? `<div class="card-meta" style="margin-top:8px;">${dustCnt} additional sub-$5 dust or exchange-halted ${dustCnt === 1 ? 'balance is' : 'balances are'} quarantined automatically and will not trigger false alerts.</div>` : ''}`;
+        ${dustCnt > 0 ? `<div class="card-meta sub-mt-8">${dustCnt} additional sub-$5 dust or exchange-halted ${dustCnt === 1 ? 'balance is' : 'balances are'} quarantined automatically and will not trigger false alerts.</div>` : ''}`;
     }
     openModal('unwindRedModal');
   }
@@ -9254,6 +9677,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
         btn.addEventListener('click', openUnwindRedModal);
       });
     }
+    const ambScreen = getAmbientPulse(app.state);
+    renderAmbientStrip($('#screeningArasSlot'), {
+      label: 'Aras AI Screening Brief',
+      text: ambScreen.screening_insight,
+      posture: ambScreen.state_posture,
+      updatedIso: ambScreen.updated_iso
+    });
 
     if ($('#cycleCardTitle')) {
       $('#cycleCardTitle').textContent = aiMode === 'autonomous' ? 'Pinned Coins & Active Cycle' : 'In Your Cycle';
@@ -9440,6 +9870,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
   // ======================== 3. ACTIVITY ========================
   function renderActivity() {
     if (!app.state) return;
+    const ambAct = getAmbientPulse(app.state);
+    renderAmbientStrip($('#activityArasSlot'), {
+      label: 'Aras AI Activity Insight',
+      text: ambAct.activity_insight,
+      posture: ambAct.state_posture,
+      updatedIso: ambAct.updated_iso
+    });
     const decisions = app.state.decisions || [];
     const list = $('#decisionsList');
     if (!decisions.length) {
@@ -9539,12 +9976,28 @@ html[data-theme="light"] .mismatch-prompt-banner {
     btcEl.className = 'stat-value ' + (p.btc_benchmark_pct > 0 ? 'pos' : p.btc_benchmark_pct < 0 ? 'neg' : '');
 
     const perfDdAbs = Math.abs(Number(p.max_drawdown_pct || 0));
-    $('#perfDdVal').textContent = perfDdAbs > 0.004 ? `-${perfDdAbs.toFixed(2)}%` : '0.00%';
+    const ddEl = $('#perfDdVal');
+    ddEl.textContent = perfDdAbs > 0.004 ? `-${perfDdAbs.toFixed(2)}%` : '0.00%';
+    ddEl.className = 'stat-value' + (perfDdAbs > 0.004 ? ' neg' : '');
     $('#perfShariahVal').textContent = p.shariah_compliant_100pct ? '100%' : 'Review';
     $('#perfBlockedSub').textContent = `${p.blocked_risks || 0} blocked risks`;
-    $('#perfWeeklySummary').textContent = cleanText(p.weekly_summary || 'Connect Binance and run sync to start tracking performance.');
+    $('#perfWeeklySummary').innerHTML = renderCleanProse(p.weekly_summary || 'Connect Binance and run sync to start tracking performance.');
     const tradesLabel = (p.total_trades || 0) > 0 ? `${p.total_trades} Spot trades` : '0 trades';
     $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${tradesLabel}`;
+
+    const perfTradesSlot = $('#perfTradesSlot');
+    if (perfTradesSlot) {
+      perfTradesSlot.innerHTML = buildExecutedTradesCardHtml(app.state, { idPrefix: 'perf', limit: 20 });
+      bindExecutedTradesCard(perfTradesSlot, () => renderPerformance());
+    }
+
+    const ambPerf = getAmbientPulse(app.state);
+    renderAmbientStrip($('#perfArasCritiqueSlot'), {
+      label: 'Aras AI Strategy & Risk Critique',
+      text: ambPerf.performance_critique,
+      posture: ambPerf.state_posture,
+      updatedIso: ambPerf.updated_iso
+    });
 
     const eng = app.state.spot_engine;
     if (eng) {
@@ -9656,13 +10109,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
             ? `<div class="chip-bar">${regimeChamps.slice(0, 6).map(rc => `<span class="pill ${rc.null_control_passed ? 'pill-pos' : 'pill-neutral'}">${esc(cleanText(rc.regime_label || humanizeLabel(rc.regime_key)))} · ${esc(fmtPct(rc.oos_net_return_pct || 0))}</span>`).join('')}</div>`
             : '';
           const formulaLine = evo.champion_formula
-            ? `<div class="card-meta" style="margin-top:5px;">${esc(cleanText(evo.champion_formula))}</div>`
+            ? `<div class="card-meta sub-mt-4">${esc(cleanText(evo.champion_formula))}</div>`
             : '';
           evoSlot.innerHTML = `
             <div class="evo-discovery-box" id="evoDiscoveryBox">
               <div class="row-between">
                 <div>
-                  <strong style="font-size:13.5px;color:var(--c-ink);">Strategy Discovery &amp; Out-of-Sample Verification</strong>
+                  <strong class="card-title-inline">Strategy Discovery &amp; Out-of-Sample Verification</strong>
                   <div class="card-meta">Generation ${gen} · ${regCov} of ${regTot} market conditions covered · Current condition: ${esc(regimeLabel)}</div>
                 </div>
                 <div class="chip-bar">
@@ -9671,8 +10124,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
               </div>
               <div class="evo-rule-callout">
-                <div class="stat-label" style="margin-bottom:3px;">Active Champion Rule</div>
-                <div>${esc(ruleSummary)}</div>
+                <div class="stat-label sub-mt-2">Active Champion Rule</div>
+                <div class="aras-prose">${renderCleanProse(ruleSummary)}</div>
                 ${formulaLine}
               </div>
               ${regimePillsHtml}
@@ -9739,13 +10192,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
           const regimeCardsHtml = regLabels.map((lbl, idx) => {
             const pct = Math.round(Number(regProbs[idx] || 0) * 100);
             const isDom = idx === domIdx;
+            const scaleVal = Math.max(0.02, Math.min(1, pct / 100)).toFixed(3);
             return `
               <div class="jepa-regime-cell ${isDom ? 'dominant' : ''}">
                 <div class="row-between">
                   <span class="evo-metric-k">${esc(cleanText(lbl))}</span>
-                  <span class="mono" style="font-size:12px;font-weight:700;color:var(--c-ink);">${pct}%</span>
+                  <span class="mono jepa-pct-val">${pct}%</span>
                 </div>
-                <div class="jepa-regime-bar"><div class="jepa-regime-fill" style="width:${Math.max(2, Math.min(100, pct))}%;"></div></div>
+                <div class="jepa-regime-bar"><div class="jepa-regime-fill" style="transform-origin:left center;transform:scaleX(${scaleVal});"></div></div>
               </div>`;
           }).join('');
 
@@ -9763,7 +10217,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           };
 
           const branchRowsHtml = branches.length
-            ? `<div class="table-wrap" style="margin-top:4px;">
+            ? `<div class="table-wrap sub-mt-4">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -9779,13 +10233,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   <tbody>
                     ${branches.map((b, i) => `
                       <tr>
-                        <td><strong>${esc(cleanText(b.action_label || humanizeLabel(b.action)))}</strong>${i === 0 ? ' <span class="pill pill-pos" style="margin-left:4px;">Top</span>' : ''}</td>
-                        <td class="mono">${esc(b.horizon_label || formatHorizonSec(b.horizon_sec, b.horizon_hours))}</td>
-                        <td class="num mono ${Number(b.pred_net_bps || 0) > 0 ? 'pos' : Number(b.pred_net_bps || 0) < 0 ? 'neg' : ''}">${(Number(b.pred_net_bps || 0) / 100).toFixed(2)}%</td>
-                        <td class="num mono">-${(Math.abs(Number(b.pred_dd_bps || 0)) / 100).toFixed(2)}%</td>
-                        <td class="num mono">${(Math.abs(Number(b.pred_sigma_bps || 0)) / 100).toFixed(2)}%</td>
-                        <td class="num mono">${(Number(b.bellman_score_bps || 0) / 100).toFixed(2)}%</td>
-                        <td class="num mono">${Number(b.kelly_weight_pct || 0).toFixed(1)}%</td>
+                        <td data-label="Action Branch"><strong>${esc(cleanText(b.action_label || humanizeLabel(b.action)))}</strong>${i === 0 ? ' <span class="pill pill-pos pill-inline-ml">Top</span>' : ''}</td>
+                        <td data-label="Horizon" class="mono">${esc(b.horizon_label || formatHorizonSec(b.horizon_sec, b.horizon_hours))}</td>
+                        <td data-label="Expected Net" class="num mono ${Number(b.pred_net_bps || 0) > 0 ? 'pos' : Number(b.pred_net_bps || 0) < 0 ? 'neg' : ''}">${(Number(b.pred_net_bps || 0) / 100).toFixed(2)}%</td>
+                        <td data-label="Risk Drop" class="num mono">-${(Math.abs(Number(b.pred_dd_bps || 0)) / 100).toFixed(2)}%</td>
+                        <td data-label="Uncertainty" class="num mono">${(Math.abs(Number(b.pred_sigma_bps || 0)) / 100).toFixed(2)}%</td>
+                        <td data-label="Score" class="num mono">${(Number(b.bellman_score_bps || 0) / 100).toFixed(2)}%</td>
+                        <td data-label="Target Size" class="num mono">${Number(b.kelly_weight_pct || 0).toFixed(1)}%</td>
                       </tr>`).join('')}
                   </tbody>
                 </table>
@@ -9806,35 +10260,39 @@ html[data-theme="light"] .mismatch-prompt-banner {
           };
 
           const pmHtml = pms.length
-            ? pms.map(ep => `
-                <div style="padding:7px 9px;border-radius:var(--r-sm);background:var(--bg-elev);border:1px solid var(--border);">
+            ? pms.map(ep => {
+                const bps = Number(ep.realized_net_bps || 0);
+                const pmCls = bps > 0.5 ? 'pos' : bps < -0.5 ? 'neg' : '';
+                return `
+                <div class="jepa-note-item">
                   <div class="row-between">
-                    <strong style="font-size:12px;">${esc(ep.symbol.replace(/USDT$/, ''))} · ${esc(formatJepaActionLabel(ep.chosen_action))} · ${esc(formatHorizonSec(ep.horizon_sec, ep.horizon_hours))}</strong>
-                    <span class="mono" style="font-size:11.5px;">${(Number(ep.realized_net_bps || 0) / 100).toFixed(2)}%</span>
+                    <strong class="jepa-note-title">${esc(ep.symbol.replace(/USDT$/, ''))} · ${esc(formatJepaActionLabel(ep.chosen_action))} · ${esc(formatHorizonSec(ep.horizon_sec, ep.horizon_hours))}</strong>
+                    <span class="mono jepa-note-val ${pmCls}">${bps > 0 ? '+' : ''}${(bps / 100).toFixed(2)}%</span>
                   </div>
-                  <div class="card-meta" style="margin-top:3px;">${esc(cleanText(ep.plain_lesson || 'Outcome recorded for causal review.'))}</div>
-                </div>`).join('')
+                  <div class="card-meta aras-prose">${renderCleanProse(ep.plain_lesson || 'Outcome recorded for causal review.')}</div>
+                </div>`;
+              }).join('')
             : `<div class="card-meta">${Number(j.episodes_total || 0)} active predictions awaiting outcome resolution (${Number(j.episodes_resolved || 0)} resolved).</div>`;
 
           const hypHtml = hyps.length
             ? hyps.map(h => {
                 const stCls = h.status === 'active' ? 'pill-pos' : h.status === 'candidate' ? 'pill-warn' : 'pill-neutral';
                 return `
-                  <div style="padding:7px 9px;border-radius:var(--r-sm);background:var(--bg-elev);border:1px solid var(--border);">
+                  <div class="jepa-note-item">
                     <div class="row-between">
-                      <strong style="font-size:12px;">${esc(humanizeLabel(h.factor))}</strong>
+                      <strong class="jepa-note-title">${esc(humanizeLabel(h.factor))}</strong>
                       <span class="pill ${stCls}">${esc(humanizeLabel(h.status))}</span>
                     </div>
-                    <div class="card-meta" style="margin-top:3px;">${esc(cleanText(h.description || 'Adaptive guardrail tested on sealed holdout data.'))}</div>
+                    <div class="card-meta aras-prose">${renderCleanProse(h.description || 'Adaptive guardrail tested on sealed holdout data.')}</div>
                   </div>`;
               }).join('')
             : '<div class="card-meta">New corrective rules appear here after live outcomes complete and pass out-of-sample checks.</div>';
 
           jepaSlot.innerHTML = `
             <div class="jepa-box" id="jepaInsightsBox">
-              <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+              <div class="row-between">
                 <div>
-                  <strong style="font-size:13.5px;color:var(--c-ink);">Aras AI Predictive Core &amp; Market Regime Odds</strong>
+                  <strong class="card-title-inline">Aras AI Predictive Core &amp; Market Regime Odds</strong>
                   <div class="card-meta">Generation ${Number(j.generation || 0)} · ${Number(j.param_count || 0).toLocaleString()} adaptive weights · ${Number(j.episodes_total || 0)} tracked decisions (${Number(j.episodes_resolved || 0)} audited)</div>
                 </div>
                 <div class="chip-bar">
@@ -9844,11 +10302,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="jepa-regime-grid">${regimeCardsHtml}</div>
               <div class="jepa-subcard">
-                <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+                <div class="row-between">
                   <span class="stat-label">Latest Counterfactual Action Comparison${dec ? ` (${esc(dec.symbol.replace(/USDT$/, ''))})` : ''}</span>
                   ${dec ? `<span class="pill ${dec.blocked_by_no_trade_zone ? 'pill-neutral' : 'pill-pos'}">${esc(cleanText(formatJepaActionLabel(dec.chosen_action)))}</span>` : ''}
                 </div>
-                ${dec && dec.rationale ? `<div class="card-meta">${esc(cleanText(dec.rationale))}</div>` : ''}
+                ${dec && dec.rationale ? `<div class="card-meta aras-prose">${renderCleanProse(dec.rationale)}</div>` : ''}
                 ${branchRowsHtml}
               </div>
               <div class="jepa-two-col">
@@ -10059,6 +10517,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
   }
 
   function renderNews() {
+    if (app.state) {
+      const ambNews = getAmbientPulse(app.state);
+      renderAmbientStrip($('#newsArasSlot'), {
+        label: 'Aras AI News & Market Radar',
+        text: ambNews.activity_insight || ambNews.overview_reasoning,
+        posture: ambNews.state_posture,
+        updatedIso: ambNews.updated_iso
+      });
+    }
     if (!app.news) return;
     const cfg = app.news.config || {};
     $('#newsCadenceSelect').value = cfg.cadence === 'active' ? 'active' : '2h';
@@ -10157,11 +10624,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if (!app.state) return;
     const st = app.state;
     const z = st.zakat || {};
+    const ambStmt = getAmbientPulse(st);
+    renderAmbientStrip($('#statementArasSlot'), {
+      label: 'Aras AI Statement & Zakat Brief',
+      text: ambStmt.statement_insight,
+      posture: ambStmt.state_posture,
+      updatedIso: ambStmt.updated_iso
+    });
 
     $('#stmtCapitalVal').textContent = fmtSubfils(st.trading_capital_subfils);
     const pnlEl = $('#stmtPnlVal');
-    pnlEl.textContent = fmtSubfils(st.trading_pnl_subfils);
-    pnlEl.className = 'stat-value blur-sensitive ' + (st.trading_pnl_subfils > 0 ? 'pos' : st.trading_pnl_subfils < 0 ? 'neg' : '');
+    const stmtPnlNum = Number(st.trading_pnl_subfils || 0);
+    const stmtPnlSign = stmtPnlNum > 0 ? '+' : '';
+    pnlEl.textContent = `${stmtPnlSign}${fmtSubfils(stmtPnlNum)}`;
+    pnlEl.className = 'stat-value blur-sensitive ' + (stmtPnlNum > 0 ? 'pos' : stmtPnlNum < 0 ? 'neg' : '');
     $('#stmtOutflowsVal').textContent = fmtSubfils(st.card_personal_outflows_subfils);
     $('#stmtDiscrepancyVal').textContent = fmtSubfils(st.reconciliation_discrepancy_subfils);
 
@@ -10411,12 +10887,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function populateAccountForms() {
     if (!app.state) return;
     const p = app.state.profile || {};
-    const curBtn = $('#arasSuggestCurBtn');
-    if (curBtn) {
-      const nextCur = (p.display_currency || 'USD') === 'USD' ? 'AED' : 'USD';
-      curBtn.dataset.prompt = `Switch currency to ${nextCur}`;
-      curBtn.textContent = `Use ${nextCur}`;
-    }
+    const ambAcc = getAmbientPulse(app.state);
+    renderAmbientStrip($('#accountArasSlot'), {
+      label: 'Aras AI Guardrail & Account Brief',
+      text: ambAcc.account_insight,
+      posture: ambAcc.state_posture,
+      updatedIso: ambAcc.updated_iso
+    });
     renderAutonomousGuardrails(false);
     if (app.profileFormDirty || (document.activeElement && document.activeElement.closest('#acc-tab-profile'))) {
       const currentAiMode = $('#profAiMode')?.value || getAiMode(app.state);
@@ -10494,196 +10971,46 @@ html[data-theme="light"] .mismatch-prompt-banner {
     return `${b} B`;
   }
 
-  function syncArasThinkingModeUi() {
-    const bar = $('#arasThinkingModeBar');
-    const lbl = $('#arasActiveBrainLbl');
-    const cat = app.state && app.state.ai_models;
-    const cp = app.state && app.state.chat_provider;
-    const isCustom = cp && cp.mode === 'custom' && cp.model_name;
-    if (bar) {
-      bar.hidden = Boolean(isCustom || !cat || !cat.thinking_supported);
+  function renderMinimalAiStatusSlot(container, setup, prefix, onRefresh) {
+    if (!container) return;
+    const ms = setup || null;
+    const ready = Boolean(ms && (ms.ready_for_local_ai === true || (ms.model_present === true && !ms.downloading)));
+    if (!ms || ready) {
+      container.hidden = true;
+      container.innerHTML = '';
+      return;
     }
-    if (lbl && cat) {
-      lbl.textContent = cleanText(cat.active_display_title || 'On-Device Aras AI');
-    }
-    $$('#arasThinkingModeBar [data-think-mode]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.thinkMode === (app.thinkingMode || 'fast'));
-    });
-  }
-
-  $$('#arasThinkingModeBar [data-think-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      app.thinkingMode = btn.dataset.thinkMode === 'deep' ? 'deep' : 'fast';
-      try { localStorage.setItem('sbta_thinking_mode', app.thinkingMode); } catch {}
-      syncArasThinkingModeUi();
-    });
-  });
-
-  function renderAiBrainSetupMarkup(setup, prefix) {
-    const ms = setup || {};
-    const cat = (app.state && app.state.ai_models) || null;
-    const models = (cat && Array.isArray(cat.models) && cat.models.length) ? cat.models : null;
     const downloading = Boolean(ms.downloading);
     const pct = Math.min(100, Math.max(0, Number(ms.progress_pct || 0)));
+    const scaleX = Math.max(0.02, pct / 100).toFixed(3);
+    const statusPill = downloading
+      ? `<span class="pill pill-info">Preparing ${pct.toFixed(0)}%</span>`
+      : '<span class="pill pill-warn">Preparation Needed</span>';
+    const progressText = downloading
+      ? `Preparing private on-device intelligence (${formatBytesCompact(ms.downloaded_bytes)}${ms.total_bytes > 0 ? ' of ' + formatBytesCompact(ms.total_bytes) : ''}). You can keep using SBTA while it finishes.`
+      : (ms.last_error
+          ? `${cleanText(ms.last_error)} Click Resume Preparation anytime.`
+          : 'Core Shariah screening, Strategy Discovery, Market Memory, and Zakat already work offline. Prepare on-device intelligence once to activate live Aras AI insights across every screen.');
+    const btnHtml = downloading
+      ? `<button type="button" class="btn btn-sm" id="${prefix}AiPauseBtn">Pause</button>`
+      : `<button type="button" class="btn btn-sm btn-primary" id="${prefix}AiDownloadBtn">${ms.downloaded_bytes > 0 ? 'Resume Preparation' : 'Prepare Aras AI'}</button>`;
 
-    if (models) {
-      const cardsHtml = models.map(m => {
-        const isActive = Boolean(m.active);
-        const isInstalled = Boolean(m.installed);
-        const isDl = Boolean(m.downloading || (downloading && cat.downloading_model_id === m.id));
-        const badge = isActive
-          ? '<span class="pill pill-pos">Active On-Device</span>'
-          : isInstalled
-            ? '<span class="pill pill-neutral">Installed</span>'
-            : isDl
-              ? `<span class="pill pill-info">Downloading ${Number(m.download_progress_pct || pct).toFixed(0)}%</span>`
-              : (m.recommended ? '<span class="pill pill-info">Recommended</span>' : `<span class="pill pill-neutral">${esc(m.approx_size_label || 'Download')}</span>`);
-        const actionBtn = isActive
-          ? '<span class="card-meta" style="font-size:11.5px;color:var(--c-pos);">In use now</span>'
-          : isInstalled
-            ? `<button type="button" class="btn btn-sm btn-primary" data-switch-ai-model="${esc(m.id)}">Use This Brain</button>`
-            : isDl
-              ? `<button type="button" class="btn btn-sm" data-pause-ai-dl="${esc(m.id)}">Pause</button>`
-              : `<button type="button" class="btn btn-sm" data-dl-ai-model="${esc(m.id)}">Download (${esc(m.approx_size_label || 'Pack')})</button>`;
-        const reasonTag = m.supports_thinking ? '<span class="pill pill-neutral" style="font-size:10px;padding:1px 6px;">Quick &amp; Deep Modes</span>' : '';
-        return `
-          <div class="ai-model-card ${isActive ? 'is-active' : ''}">
-            <div class="ai-model-top">
-              <div class="ai-model-title">${esc(cleanText(m.display_title))}</div>
-              ${badge}
-            </div>
-            <div class="ai-model-sub">${esc(cleanText(m.display_subtitle || 'Private local intelligence running on your computer.'))}</div>
-            <div class="ai-model-foot">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span class="card-meta mono" style="font-size:11px;">${esc(m.approx_size_label || '')}</span>
-                ${reasonTag}
-              </div>
-              ${actionBtn}
-            </div>
-            ${isDl ? `
-              <div class="ai-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(m.download_progress_pct || pct)}">
-                <div class="ai-prog-fill" style="width:${Math.min(100, Number(m.download_progress_pct || pct)).toFixed(1)}%;"></div>
-              </div>` : ''}
-          </div>`;
-      }).join('');
-      const dlSummary = downloading
-        ? `Downloading private AI pack (${formatBytesCompact(ms.downloaded_bytes)}${ms.total_bytes > 0 ? ' of ' + formatBytesCompact(ms.total_bytes) : ''}). You can keep using SBTA while it completes.`
-        : (ms.last_error
-            ? `${esc(cleanText(ms.last_error))}`
-            : 'Switch between installed on-device AI brains anytime with one click and zero restart.');
-      return `
-        <div class="row-between">
-          <div>
-            <strong style="font-size:13.5px;color:var(--c-ink);">On-Device AI Brains</strong>
-            <div class="card-meta" style="margin-top:2px;">${dlSummary}</div>
-          </div>
-          <span class="pill pill-pos">${esc(cleanText(cat.active_display_title || 'Ready On-Device'))}</span>
-        </div>
-        <div class="ai-model-grid">${cardsHtml}</div>`;
-    }
-
-    const present = Boolean(ms.model_present);
-    const statusPill = present
-      ? '<span class="pill pill-pos">Ready On-Device</span>'
-      : downloading
-        ? `<span class="pill pill-info">Downloading ${pct.toFixed(1)}%</span>`
-        : '<span class="pill pill-warn">Optional AI Pack (~2.6 GB)</span>';
-    const progressText = present
-      ? 'Full private local AI model verified on your device (zero cloud fees).'
-      : downloading
-        ? `Downloading private AI model (${formatBytesCompact(ms.downloaded_bytes)}${ms.total_bytes > 0 ? ' of ' + formatBytesCompact(ms.total_bytes) : ''}). You can keep using SBTA while it finishes.`
-        : (ms.last_error
-            ? `${esc(cleanText(ms.last_error))} Click Resume Download anytime.`
-            : 'Core screening, Strategy Discovery, Market Memory, and Zakat already work offline. Download the private conversational AI pack once to unlock natural local chat.');
-    const btnHtml = present
-      ? ''
-      : downloading
-        ? `<button type="button" class="btn btn-sm" id="${prefix}AiPauseBtn">Pause Download</button>`
-        : `<button type="button" class="btn btn-sm btn-primary" id="${prefix}AiDownloadBtn">${ms.downloaded_bytes > 0 ? 'Resume AI Brain Download' : 'Download AI Brain Pack'}</button>`;
-    return `
+    container.hidden = false;
+    container.innerHTML = `
       <div class="row-between">
-        <div>
-          <strong style="font-size:13.5px;color:var(--c-ink);">Aras AI On-Device Pack</strong>
-          <div class="card-meta" style="margin-top:2px;">${progressText}</div>
+        <div class="min-w-0">
+          <strong class="card-title-inline">Aras AI On-Device Intelligence</strong>
+          <div class="card-meta sub-mt-2">${esc(progressText)}</div>
         </div>
-        <div class="head-actions" style="gap:8px;">
+        <div class="head-actions">
           ${statusPill}
           ${btnHtml}
         </div>
       </div>
-      ${(!present && (downloading || pct > 0)) ? `
+      ${(downloading || pct > 0) ? `
         <div class="ai-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}">
-          <div class="ai-prog-fill" style="width:${pct.toFixed(1)}%;"></div>
+          <div class="ai-prog-fill" style="transform:scaleX(${scaleX});"></div>
         </div>` : ''}`;
-  }
-
-  function bindAiBrainButtons(container, prefix, onRefresh) {
-    $$('[data-switch-ai-model]', container).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const targetId = btn.dataset.switchAiModel;
-        if (!targetId) return;
-        const prevTxt = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = 'Switching...';
-        try {
-          const res = await apiJson('/api/harness/switch-model', {
-            method: 'POST',
-            body: JSON.stringify({ model_id: targetId })
-          });
-          if (res.state) app.state = res.state;
-          else if (app.state && res.catalog) app.state.ai_models = res.catalog;
-          renderAll();
-          if (typeof onRefresh === 'function') onRefresh();
-          showToast(`Switched active AI brain to ${res.catalog?.active_display_title || 'selected model'}`, 'pos');
-        } catch (e) {
-          showToast(e.message, 'neg');
-          btn.disabled = false;
-          btn.textContent = prevTxt;
-        }
-      });
-    });
-
-    $$('[data-dl-ai-model]', container).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const modelId = btn.dataset.dlAiModel;
-        btn.disabled = true;
-        try {
-          const res = await apiJson('/api/harness/model-download', {
-            method: 'POST',
-            body: JSON.stringify({ model_id: modelId })
-          });
-          if (app.state) {
-            if (res.setup) app.state.model_setup = res.setup;
-            if (res.catalog) app.state.ai_models = res.catalog;
-          }
-          renderAiSetupAndMemory();
-          if (typeof onRefresh === 'function') onRefresh();
-          ensureModelDownloadPolling(onRefresh);
-          showToast('Started resumable On-Device AI Brain download', 'pos');
-        } catch (e) {
-          showToast(e.message, 'neg');
-          btn.disabled = false;
-        }
-      });
-    });
-
-    $$('[data-pause-ai-dl]', container).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        try {
-          const res = await apiJson('/api/harness/model-cancel', { method: 'POST' });
-          stopModelDownloadPolling();
-          if (app.state) {
-            if (res.setup) app.state.model_setup = res.setup;
-            if (res.catalog) app.state.ai_models = res.catalog;
-          }
-          renderAiSetupAndMemory();
-          if (typeof onRefresh === 'function') onRefresh();
-          showToast('Download paused cleanly (resumable anytime)', 'neutral');
-        } catch (e) {
-          showToast(e.message, 'neg');
-        }
-      });
-    });
 
     const dlBtn = $(`#${prefix}AiDownloadBtn`, container);
     if (dlBtn) {
@@ -10691,14 +11018,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
         dlBtn.disabled = true;
         try {
           const res = await apiJson('/api/harness/model-download', { method: 'POST', body: '{}' });
-          if (app.state) {
-            if (res.setup) app.state.model_setup = res.setup;
-            if (res.catalog) app.state.ai_models = res.catalog;
-          }
+          if (app.state && res.setup) app.state.model_setup = res.setup;
           renderAiSetupAndMemory();
           if (typeof onRefresh === 'function') onRefresh();
           ensureModelDownloadPolling(onRefresh);
-          showToast('Started resumable On-Device AI Brain download', 'pos');
+          showToast('Started private Aras AI on-device preparation', 'pos');
         } catch (e) {
           showToast(e.message, 'neg');
           dlBtn.disabled = false;
@@ -10711,13 +11035,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
         try {
           const res = await apiJson('/api/harness/model-cancel', { method: 'POST' });
           stopModelDownloadPolling();
-          if (app.state) {
-            if (res.setup) app.state.model_setup = res.setup;
-            if (res.catalog) app.state.ai_models = res.catalog;
-          }
+          if (app.state && res.setup) app.state.model_setup = res.setup;
           renderAiSetupAndMemory();
           if (typeof onRefresh === 'function') onRefresh();
-          showToast('Download paused cleanly (resumable anytime)', 'neutral');
+          showToast('Preparation paused cleanly (resumable anytime)', 'neutral');
         } catch (e) {
           showToast(e.message, 'neg');
         }
@@ -10727,7 +11048,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   function renderAiSetupAndMemory() {
     if (!app.state) return;
-    const ms = app.state.model_setup || {};
+    const ms = app.state.model_setup || null;
     const cmm = app.state.cmm || {};
     const jepa = app.state.jepa || {};
     const cmmPill = $('#accCmmStatusPill');
@@ -10737,14 +11058,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
       cmmPill.className = `pill ${active ? 'pill-pos' : 'pill-neutral'}`;
       cmmPill.textContent = active ? `Predictive Core Active (${weightsCnt.toLocaleString()} weights)` : 'Predictive Core Standby';
     }
-    const brainCard = $('#accAiBrainCard');
-    if (brainCard) {
-      brainCard.innerHTML = renderAiBrainSetupMarkup(ms, 'acc');
-      bindAiBrainButtons(brainCard, 'acc');
-    }
-    renderChatProviderSettings();
-    syncArasThinkingModeUi();
-    if (ms.downloading) ensureModelDownloadPolling();
+    renderMinimalAiStatusSlot($('#accAiSetupSlot'), ms, 'acc');
+    if (ms && ms.downloading) ensureModelDownloadPolling();
 
     const mems = app.state.user_memories || [];
     const cntEl = $('#accMemCount');
@@ -10752,7 +11067,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const list = $('#accUserMemoriesList');
     if (list) {
       if (!mems.length) {
-        list.innerHTML = '<div class="empty-state"><p>No custom preferences stored yet. As you chat or adjust settings, Aras AI remembers your style automatically.</p></div>';
+        list.innerHTML = '<div class="empty-state"><p>No custom preferences stored yet. Save your style or coin focus preferences below so Aras AI adapts its insights across every view.</p></div>';
       } else {
         list.innerHTML = mems.map(m => `
           <div class="list-row">
@@ -10796,138 +11111,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
       if (app.state) app.state.user_memories = res.memories || [];
       renderAiSetupAndMemory();
       showToast('Preference saved for Aras AI', 'pos');
-    } catch (e) {
-      showToast(e.message, 'neg');
-    }
-  });
-
-  let selectedChatProvMode = 'builtin';
-  let chatProvFormDirty = false;
-
-  function applyChatProvModeUi(mode) {
-    selectedChatProvMode = mode === 'custom' ? 'custom' : 'builtin';
-    $$('#chatProvModeSeg [data-chat-prov-mode]').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.chatProvMode === selectedChatProvMode);
-    });
-    const fields = $('#chatProvCustomFields');
-    if (fields) fields.hidden = selectedChatProvMode !== 'custom';
-    const testBtn = $('#chatProvTestBtn');
-    if (testBtn) testBtn.hidden = selectedChatProvMode !== 'custom';
-    const fb = $('#chatProvTestFeedback');
-    if (fb && selectedChatProvMode !== 'custom') fb.hidden = true;
-  }
-
-  function renderChatProviderSettings() {
-    const cp = (app.state && app.state.chat_provider) || { mode: 'builtin', endpoint_url: '', model_name: '', has_api_key: false };
-    const pill = $('#chatProvStatusPill');
-    if (pill) {
-      const isCustom = cp.mode === 'custom' && cp.model_name;
-      pill.className = `pill ${isCustom ? 'pill-pos' : 'pill-neutral'}`;
-      pill.textContent = isCustom ? `Custom: ${cp.model_name}` : 'Built-in On-Device';
-    }
-    if (!chatProvFormDirty && document.activeElement !== $('#chatProvEndpoint') && document.activeElement !== $('#chatProvModel') && document.activeElement !== $('#chatProvApiKey')) {
-      applyChatProvModeUi(cp.mode || 'builtin');
-      if ($('#chatProvEndpoint')) $('#chatProvEndpoint').value = cp.endpoint_url || '';
-      if ($('#chatProvModel')) $('#chatProvModel').value = cp.model_name || '';
-      const keyInp = $('#chatProvApiKey');
-      if (keyInp) {
-        keyInp.value = '';
-        keyInp.placeholder = cp.has_api_key ? 'Encrypted key saved (leave blank to keep)' : 'Optional for local endpoints';
-      }
-    }
-    const clrBtn = $('#chatProvClearKeyBtn');
-    if (clrBtn) clrBtn.hidden = !cp.has_api_key;
-  }
-
-  $$('#chatProvModeSeg [data-chat-prov-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      chatProvFormDirty = true;
-      applyChatProvModeUi(btn.dataset.chatProvMode);
-    });
-  });
-  ['#chatProvEndpoint', '#chatProvModel', '#chatProvApiKey'].forEach(sel => {
-    $(sel)?.addEventListener('input', () => { chatProvFormDirty = true; });
-  });
-
-  $('#chatProvTestBtn')?.addEventListener('click', async () => {
-    const btn = $('#chatProvTestBtn');
-    const fb = $('#chatProvTestFeedback');
-    const endpoint_url = ($('#chatProvEndpoint')?.value || '').trim();
-    const model_name = ($('#chatProvModel')?.value || '').trim();
-    const api_key = sanitizeCredInput($('#chatProvApiKey')?.value || '');
-    btn.disabled = true;
-    const prevLbl = btn.textContent;
-    btn.textContent = 'Testing...';
-    if (fb) {
-      fb.hidden = false;
-      fb.className = 'card-meta';
-      fb.textContent = 'Checking endpoint and model response...';
-    }
-    try {
-      const res = await apiJson('/api/chat/provider/test', {
-        method: 'POST',
-        body: JSON.stringify({ endpoint_url, model_name, api_key })
-      });
-      if (fb) {
-        fb.hidden = false;
-        fb.className = 'card-meta pos';
-        fb.textContent = cleanText(res.message || 'Connection verified.');
-      }
-      showToast(res.message || 'Custom chat endpoint verified', 'pos');
-    } catch (e) {
-      if (fb) {
-        fb.hidden = false;
-        fb.className = 'card-meta neg';
-        fb.textContent = cleanText(e.message || 'Connection test failed.');
-      }
-      showToast(e.message, 'neg');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = prevLbl;
-    }
-  });
-
-  $('#chatProvSaveBtn')?.addEventListener('click', async () => {
-    const btn = $('#chatProvSaveBtn');
-    const endpoint_url = ($('#chatProvEndpoint')?.value || '').trim();
-    const model_name = ($('#chatProvModel')?.value || '').trim();
-    const api_key = sanitizeCredInput($('#chatProvApiKey')?.value || '');
-    btn.disabled = true;
-    try {
-      const res = await apiJson('/api/chat/provider', {
-        method: 'POST',
-        body: JSON.stringify({ mode: selectedChatProvMode, endpoint_url, model_name, api_key })
-      });
-      chatProvFormDirty = false;
-      if (res.state) app.state = res.state;
-      else if (app.state && res.chat_provider) app.state.chat_provider = res.chat_provider;
-      if ($('#chatProvApiKey')) $('#chatProvApiKey').value = '';
-      renderChatProviderSettings();
-      showToast(selectedChatProvMode === 'custom' ? `Chat routed to ${model_name}` : 'Chat set to Built-in On-Device Aras AI', 'pos');
-    } catch (e) {
-      showToast(e.message, 'neg');
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  $('#chatProvClearKeyBtn')?.addEventListener('click', async () => {
-    try {
-      const cp = (app.state && app.state.chat_provider) || {};
-      const res = await apiJson('/api/chat/provider', {
-        method: 'POST',
-        body: JSON.stringify({
-          mode: selectedChatProvMode,
-          endpoint_url: ($('#chatProvEndpoint')?.value || cp.endpoint_url || '').trim(),
-          model_name: ($('#chatProvModel')?.value || cp.model_name || '').trim(),
-          clear_api_key: true
-        })
-      });
-      chatProvFormDirty = false;
-      if (res.state) app.state = res.state;
-      else if (app.state && res.chat_provider) app.state.chat_provider = res.chat_provider;
-      renderChatProviderSettings();
-      showToast('Saved custom chat API key removed', 'neutral');
     } catch (e) {
       showToast(e.message, 'neg');
     }
@@ -11793,6 +11976,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function renderLayoutEditor() {
     if (!app.state || !app.state.layout) return;
     draftLayout = JSON.parse(JSON.stringify(app.state.layout));
+    draftLayout.overview_order = normalizeOverviewOrder(draftLayout.overview_order);
     $('#layDensity').value = draftLayout.density || 'comfortable';
     $('#layChartRange').value = draftLayout.default_chart_range || '1W';
     paintLayoutCards();
@@ -11910,57 +12094,322 @@ html[data-theme="light"] .mismatch-prompt-banner {
   }
   $('#undoLayoutBtn').addEventListener('click', undoLayoutNow);
 
-  // Updates Tab
+  // ======================== NATIVE 3-STEP IN-APP SOFTWARE UPDATES ========================
+  function stopUpdatePolling() {
+    if (app.updatePollTimer) {
+      clearInterval(app.updatePollTimer);
+      app.updatePollTimer = null;
+    }
+  }
+
+  function renderHeaderUpdatePill(u) {
+    const pill = $('#headerUpdatePill');
+    const lbl = $('#headerUpdatePillLabel');
+    if (!pill || !lbl) return;
+    if (!u || (!u.update_available && !u.downloading && !u.ready_to_install)) {
+      pill.hidden = true;
+      pill.classList.remove('is-ready');
+      return;
+    }
+    pill.hidden = false;
+    if (u.ready_to_install) {
+      pill.classList.add('is-ready');
+      lbl.textContent = `Install v${u.staged_version || u.latest_version || ''}`;
+    } else if (u.downloading) {
+      pill.classList.remove('is-ready');
+      const pct = Math.min(100, Math.max(0, Number(u.download_progress_pct || 0)));
+      lbl.textContent = `Updating ${pct.toFixed(0)}%`;
+    } else {
+      pill.classList.remove('is-ready');
+      lbl.textContent = `Update v${u.latest_version || ''}`;
+    }
+  }
+
+  function ensureUpdatePolling() {
+    if (app.updatePollTimer) return;
+    app.updatePollTimer = setInterval(async () => {
+      try {
+        const next = await apiJson('/api/updates/status');
+        const wasDownloading = Boolean(app.updates && app.updates.downloading);
+        app.updates = next;
+        renderHeaderUpdatePill(next);
+        renderUpdates();
+        if (!next.downloading) {
+          stopUpdatePolling();
+          if (wasDownloading && next.ready_to_install) {
+            showToast(`Verified update v${next.staged_version || next.latest_version} is ready to install`, 'pos');
+          } else if (wasDownloading && next.last_error) {
+            showToast(cleanText(next.last_error), 'neg');
+          }
+        }
+      } catch {
+        stopUpdatePolling();
+      }
+    }, 600);
+  }
+
+  function waitForServerReconnect() {
+    const startedAt = Date.now();
+    const timer = setInterval(async () => {
+      if (Date.now() - startedAt < 1600) return;
+      try {
+        const res = await fetch(`/api/health?r=${Date.now()}`, { cache: 'no-store' });
+        if (res.ok) {
+          clearInterval(timer);
+          window.location.reload();
+        }
+      } catch {
+        // Expected while new SBTA binary swaps and restarts
+      }
+    }, 900);
+  }
+
   async function loadUpdatesStatus() {
     try {
       app.updates = await apiJson('/api/updates/status');
+      renderHeaderUpdatePill(app.updates);
       renderUpdates();
+      if (app.updates && app.updates.downloading) {
+        ensureUpdatePolling();
+      }
     } catch {}
   }
 
   function renderUpdates() {
     if (!app.updates) return;
     const u = app.updates;
-    const notes = (u.changelog || []).map(c => `<div class="list-row-sub">• ${esc(cleanText(c))}</div>`).join('');
+    renderHeaderUpdatePill(u);
+    const listEl = $('#updatesInfoList');
+    if (!listEl) return;
+
     const dlUrl = u.recommended_download_url || 'https://shariah.proaras.app/#download';
-    $('#updatesInfoList').innerHTML = `
+    const pct = Math.min(100, Math.max(0, Number(u.download_progress_pct || 0)));
+    const scaleX = Math.max(0.02, pct / 100).toFixed(3);
+    const notesHtml = (u.changelog || []).length
+      ? `<div class="update-changelog-list">${(u.changelog || []).map(c => `<div class="list-row-sub aras-prose">• ${renderCleanProse(c)}</div>`).join('')}</div>`
+      : '<div class="list-row-sub">Verified release metadata synced.</div>';
+    const errHtml = u.last_error
+      ? `<div class="update-error-box" role="alert">${esc(cleanText(u.last_error))}</div>`
+      : '';
+
+    let statePill = '<span class="pill pill-pos">Up to date</span>';
+    let stepBodyHtml = '';
+
+    if (app.updateRestarting) {
+      statePill = '<span class="pill pill-pos">Restarting SBTA</span>';
+      stepBodyHtml = `
+        <div class="update-restarting-box" role="status">
+          <span class="aras-pulse-dot" aria-hidden="true"></span>
+          <span>Applying verified update and restarting SBTA cleanly. Reconnecting automatically...</span>
+        </div>`;
+    } else if (u.ready_to_install) {
+      const targetVer = u.staged_version || u.latest_version || '';
+      const isSystemPkg = u.install_mode === 'system_package';
+      statePill = `<span class="pill pill-pos">Ready to Install · v${esc(targetVer)}</span>`;
+      stepBodyHtml = `
+        <div class="row-between">
+          <div class="min-w-0">
+            <div class="list-row-title">Verified package ready for v${esc(targetVer)}</div>
+            <div class="list-row-sub">${isSystemPkg ? 'Signature and SHA-256 verified. Launch the system installer while keeping your vault and history intact.' : 'Signature and SHA-256 verified. Installing preserves all encrypted keys, balances, and AI memory automatically.'}</div>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="installStagedUpdateBtn">${isSystemPkg ? 'Launch Verified Installer' : 'Install Update &amp; Restart'}</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="openDownloadFallbackBtn">Open Download Page</button>
+          </div>
+        </div>
+        <div class="update-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+          <div class="update-prog-fill is-complete" style="transform:scaleX(1);"></div>
+        </div>`;
+    } else if (u.downloading) {
+      const dlBytes = formatBytesCompact(u.downloaded_bytes || 0);
+      const totBytes = Number(u.total_bytes || 0) > 0 ? formatBytesCompact(u.total_bytes) : 'checking size...';
+      statePill = `<span class="pill pill-info">Downloading ${pct.toFixed(0)}%</span>`;
+      stepBodyHtml = `
+        <div class="row-between">
+          <div class="min-w-0">
+            <div class="list-row-title">Downloading Update v${esc(u.latest_version || '')}</div>
+            <div class="list-row-sub">Verifying package signature &amp; integrity...</div>
+          </div>
+          <span class="card-meta mono">${esc(dlBytes)} / ${esc(totBytes)} (${pct.toFixed(1)}%)</span>
+        </div>
+        <div class="update-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}">
+          <div class="update-prog-fill" style="transform:scaleX(${scaleX});"></div>
+        </div>`;
+    } else if (u.update_available) {
+      statePill = `<span class="pill pill-info">v${esc(u.latest_version)} available</span>`;
+      stepBodyHtml = `
+        <div class="row-between">
+          <div class="min-w-0">
+            <div class="list-row-title">SBTA v${esc(u.latest_version)} is ready to download</div>
+            <div class="list-row-sub">Downloads directly inside SBTA with automatic cryptographic signature and SHA-256 verification.</div>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-sm btn-primary" id="startUpdateDownloadBtn">Download Update v${esc(u.latest_version)}</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="openDownloadFallbackBtn">Open Download Page</button>
+          </div>
+        </div>`;
+    } else {
+      stepBodyHtml = `
+        <div class="row-between">
+          <div class="min-w-0">
+            <div class="list-row-title">SBTA v${esc(u.current_version)} is up to date</div>
+            <div class="list-row-sub">Automatic cryptographic release signature verification is active.</div>
+          </div>
+          <button type="button" class="btn btn-sm" id="openDownloadFallbackBtn">Open Download Page</button>
+        </div>`;
+    }
+
+    listEl.innerHTML = `
       <div class="list-row">
         <div class="list-row-main">
           <div class="list-row-title">Installed Version</div>
           <div class="list-row-sub">Cryptographic signed release verification enabled</div>
         </div>
-        <div class="list-row-right"><span class="pill pill-neutral mono">v${esc(u.current_version)}</span></div>
+        <div class="list-row-right">
+          <span class="pill pill-neutral mono">v${esc(u.current_version)}</span>
+          ${statePill}
+        </div>
+      </div>
+      <div class="update-action-card ${u.ready_to_install ? 'is-ready' : ''}">
+        ${stepBodyHtml}
+        ${errHtml}
       </div>
       <div class="list-row">
         <div class="list-row-main">
-          <div class="list-row-title">Latest Available</div>
-          ${notes}
-        </div>
-        <div class="list-row-right" style="gap:8px;">
-          <span class="pill ${u.update_available ? 'pill-info' : 'pill-pos'}">${u.update_available ? 'v' + esc(u.latest_version) + ' available' : 'Up to date'}</span>
-          <button type="button" class="btn btn-sm ${u.update_available ? 'btn-primary' : ''}" id="downloadSignedUpdateBtn">${u.update_available ? 'Download Signed Update' : 'Download Installer'}</button>
+          <div class="list-row-title">Release Highlights${u.latest_version ? ` (v${esc(u.latest_version)})` : ''}</div>
+          ${notesHtml}
         </div>
       </div>`;
-    $('#downloadSignedUpdateBtn')?.addEventListener('click', () => {
-      openExternalUrl(dlUrl);
+
+    $('#openDownloadFallbackBtn', listEl)?.addEventListener('click', () => openExternalUrl(dlUrl));
+
+    $('#startUpdateDownloadBtn', listEl)?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Starting Download...';
+      try {
+        const res = await apiJson('/api/updates/download', { method: 'POST', body: '{}' });
+        app.updates = res.status || res;
+        renderUpdates();
+        if (app.updates && app.updates.downloading) ensureUpdatePolling();
+        showToast(`Downloading signed update v${app.updates?.latest_version || u.latest_version}`, 'pos');
+      } catch (e) {
+        showToast(e.message, 'neg');
+        btn.disabled = false;
+        btn.textContent = `Download Update v${u.latest_version}`;
+      }
+    });
+
+    $('#installStagedUpdateBtn', listEl)?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Installing...';
+      try {
+        const res = await apiJson('/api/updates/install', {
+          method: 'POST',
+          body: JSON.stringify({ relaunch: true })
+        });
+        if (res.relaunch_required !== false && res.install_mode !== 'system_package') {
+          app.updateRestarting = true;
+          stopUpdatePolling();
+          renderUpdates();
+          showToast('Update installed cleanly. Restarting SBTA...', 'pos');
+          waitForServerReconnect();
+        } else {
+          showToast(cleanText(res.message || 'Verified installer launched cleanly'), 'pos');
+          await loadUpdatesStatus();
+        }
+      } catch (e) {
+        showToast(e.message, 'neg');
+        btn.disabled = false;
+        btn.textContent = 'Install Update & Restart';
+      }
     });
   }
 
   $('#checkUpdatesBtn').addEventListener('click', async () => {
     const btn = $('#checkUpdatesBtn');
     btn.disabled = true;
+    btn.textContent = 'Checking...';
     try {
       app.updates = await apiJson('/api/updates/check', { method: 'POST' });
       renderUpdates();
-      showToast(app.updates.update_available ? `Update v${app.updates.latest_version} available` : 'You are on the latest version', 'pos');
+      if (app.updates && app.updates.downloading) ensureUpdatePolling();
+      showToast(
+        app.updates.ready_to_install
+          ? `Update v${app.updates.staged_version || app.updates.latest_version} is downloaded and ready to install`
+          : app.updates.update_available
+            ? `Update v${app.updates.latest_version} available`
+            : 'You are on the latest version',
+        'pos'
+      );
     } catch (e) {
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
+      btn.textContent = 'Check for Updates';
     }
   });
 
   // ======================== COIN DETAIL MODAL & LIVE OHLCV CHART ========================
+  async function loadCoinBrief(sym) {
+    const verdictPill = $('#coinArasVerdictPill');
+    const updatedEl = $('#coinArasUpdated');
+    const bodyEl = $('#coinArasThesisBody');
+    const riskWrap = $('#coinArasRiskWatch');
+    const riskBody = $('#coinArasRiskWatchBody');
+    const dotEl = $('#coinArasDot');
+    if (!bodyEl) return;
+
+    const paintBrief = (b) => {
+      if (app.coinModalSym !== sym) return;
+      const verdict = cleanText(b.verdict_label || 'Monitoring');
+      const t = ambientToneFor(verdict);
+      if (verdictPill) {
+        verdictPill.className = `pill ${t.pill}`;
+        verdictPill.textContent = verdict;
+      }
+      if (dotEl) dotEl.className = `aras-pulse-dot tone-${t.tone}`;
+      if (updatedEl) updatedEl.textContent = b.updated_iso ? fmtLocalTime(b.updated_iso) : 'Live';
+      bodyEl.innerHTML = renderCleanProse(b.thesis || `Monitoring ${sym} under 1x Halal Spot discipline.`);
+      const rw = cleanText(b.risk_watch || '');
+      if (riskWrap && riskBody) {
+        riskWrap.hidden = !rw;
+        riskBody.innerHTML = rw ? renderCleanProse(b.risk_watch) : '';
+      }
+    };
+
+    const cached = app.coinBriefCache[sym];
+    const cacheTtlMs = (cached && cached.data && cached.data.generated_by_llm) ? 180000 : 20000;
+    if (cached && Date.now() - cached.ts < cacheTtlMs) {
+      paintBrief(cached.data);
+      return;
+    }
+
+    if (verdictPill) {
+      verdictPill.className = 'pill pill-neutral';
+      verdictPill.textContent = 'Analyzing';
+    }
+    if (updatedEl) updatedEl.textContent = 'Live';
+    bodyEl.textContent = `Synthesizing live Aras AI thesis for ${sym.replace(/USDT$/, '')}...`;
+    if (riskWrap) riskWrap.hidden = true;
+
+    try {
+      const brief = await apiJson(`/api/aras/coin-brief/${encodeURIComponent(sym)}`);
+      if (brief && (brief.thesis || brief.verdict_label)) {
+        app.coinBriefCache[sym] = { data: brief, ts: Date.now() };
+        paintBrief(brief);
+      }
+    } catch {
+      if (app.coinModalSym !== sym) return;
+      if (verdictPill) {
+        verdictPill.className = 'pill pill-neutral';
+        verdictPill.textContent = 'Standby';
+      }
+      bodyEl.textContent = 'Live thesis is preparing on your device. Shariah screening and live Binance Spot quotes remain active below.';
+    }
+  }
+
   async function openCoinDetail(symbol, rangeOverride) {
     const sym = (symbol || 'BTCUSDT').toUpperCase();
     app.coinModalSym = sym;
@@ -11974,6 +12423,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#coinPriceVal').textContent = 'Loading...';
     $('#coinDeltaVal').textContent = 'Fetching live Binance Spot data';
     openModal('coinModal');
+    loadCoinBrief(sym);
 
     try {
       const data = await apiJson(`/api/coin/${encodeURIComponent(sym)}/chart?range=${encodeURIComponent(app.coinModalRange)}`);
@@ -12150,281 +12600,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     drawCoinChart(-1);
   });
 
-  // ======================== ARAS AI LIVE STREAMING CHAT ========================
-  async function loadChatHistory() {
-    try {
-      const res = await apiJson('/api/chat/history');
-      app.chatMessages = res.messages || [];
-      renderChatMessages();
-    } catch {}
-  }
-
-  function renderChatMessages() {
-    const box = $('#arasMessages');
-    if (!app.chatMessages.length) {
-      box.innerHTML = `
-        <div class="msg msg-assistant">
-          <div class="msg-body">Hello, I am Aras AI. Ask me about your Halal Spot portfolio, live Shariah screening, Zakat, or tell me how you want your dashboard arranged.</div>
-          <div class="msg-meta"><span>Aras AI</span><span class="mono">Ready</span></div>
-        </div>`;
-      return;
-    }
-
-    box.innerHTML = app.chatMessages.map(m => {
-      const isUser = m.role === 'user';
-      const cites = (m.citations || []).length ? `
-        <div class="msg-cites">
-          ${m.citations.map(c => `<a href="#" data-cite-url="${esc(c.url)}">${esc(cleanText(c.title))}</a>`).join('')}
-        </div>` : '';
-      const undoTip = m.layout_summary ? cleanText(m.layout_summary) : 'Revert this workspace layout change';
-      const undoChip = (m.mode === 'harness_customizer' || m.layout_updated)
-        ? `<div class="msg-undo-row"><button type="button" class="btn btn-sm" data-chat-undo title="${esc(undoTip)}">Undo Layout Change</button></div>`
-        : '';
-      const thinkBlock = (!isUser && m.thinking_text)
-        ? `<details class="aras-think-details"><summary><span>Reasoning</span><span class="card-meta" style="font-size:10.5px;">Expand</span></summary><div class="aras-think-body">${esc(cleanText(m.thinking_text))}</div></details>`
-        : '';
-      return `
-        <div class="msg ${isUser ? 'msg-user' : 'msg-assistant'}">
-          ${thinkBlock}
-          <div class="msg-body">${esc(cleanText(m.content))}</div>
-          ${cites}
-          ${undoChip}
-          <div class="msg-meta"><span>${isUser ? 'You' : 'Aras AI'}</span><span class="mono">${esc(fmtLocalTime(m.ts_iso))}</span></div>
-        </div>`;
-    }).join('');
-
-    $$('[data-cite-url]', box).forEach(a => {
-      a.addEventListener('click', (e) => {
-        e.preventDefault();
-        openExternalUrl(a.dataset.citeUrl);
-      });
-    });
-    $$('[data-chat-undo]', box).forEach(btn => btn.addEventListener('click', undoLayoutNow));
-
-    box.scrollTop = box.scrollHeight;
-  }
-
-  function createStreamingBubble() {
-    const box = $('#arasMessages');
-    const el = document.createElement('div');
-    el.className = 'msg msg-assistant';
-    el.id = 'arasStreamingBubble';
-    el.innerHTML = `
-      <details class="aras-think-details" id="arasStreamThinkDetails" hidden>
-        <summary><span>Reasoning</span><span class="card-meta" style="font-size:10.5px;">Live</span></summary>
-        <div class="aras-think-body" id="arasStreamThinkBody"></div>
-      </details>
-      <div class="msg-body" id="arasStreamBody">
-        <span class="stream-thinking"><span class="aras-orb streaming"></span><span>Thinking...</span></span>
-      </div>
-      <div class="msg-meta"><span>Aras AI</span><span class="mono">Live</span></div>`;
-    box.appendChild(el);
-    box.scrollTop = box.scrollHeight;
-    return el;
-  }
-
-  function updateStreamingThinking(fullThinking) {
-    const det = $('#arasStreamThinkDetails');
-    const body = $('#arasStreamThinkBody');
-    const box = $('#arasMessages');
-    if (!det || !body) return;
-    det.hidden = false;
-    body.textContent = cleanText(fullThinking);
-    body.scrollTop = body.scrollHeight;
-    if (box) box.scrollTop = box.scrollHeight;
-  }
-
-  function updateStreamingText(fullText) {
-    const body = $('#arasStreamBody');
-    const box = $('#arasMessages');
-    if (!body) return;
-    body.textContent = cleanText(fullText);
-    const cursor = document.createElement('span');
-    cursor.className = 'stream-cursor';
-    body.appendChild(cursor);
-    if (box) box.scrollTop = box.scrollHeight;
-  }
-
-  function buildUiContextPayload() {
-    const coinOpen = Boolean($('#coinModal')?.classList.contains('open'));
-    return {
-      active_page: app.activePage || 'overview',
-      active_account_tab: app.activeAccountTab || 'profile',
-      selected_symbol: coinOpen && app.coinModalSym ? app.coinModalSym : null,
-      chart_range: app.coinModalRange || '1W',
-      setup_wizard_open: Boolean($('#onboardingModal')?.classList.contains('open'))
-    };
-  }
-
-  async function sendArasMessage(text) {
-    const msg = (text || '').trim();
-    if (!msg || app.chatSending) return;
-    app.chatSending = true;
-    $('#arasSendBtn').disabled = true;
-    $('#arasInput').value = '';
-    $('#arasHeaderOrb').classList.add('streaming');
-    $('#arasStatusSub').textContent = (app.thinkingMode === 'deep') ? 'Reasoning deeply...' : 'Responding...';
-
-    const optimisticUser = {
-      id: Date.now(),
-      ts_iso: new Date().toISOString(),
-      role: 'user',
-      content: msg,
-      citations: []
-    };
-    app.chatMessages.push(optimisticUser);
-    renderChatMessages();
-    const streamEl = createStreamingBubble();
-    const chatReqBody = {
-      message: msg,
-      ui_context: buildUiContextPayload(),
-      thinking_mode: app.thinkingMode || 'fast'
-    };
-
-    const applyFinalResponse = async (res, fallbackText, thinkingText) => {
-      app.chatMessages.pop();
-      if (res && res.user_message) app.chatMessages.push(res.user_message);
-      else app.chatMessages.push(optimisticUser);
-
-      if (res && res.assistant_message) {
-        const am = Object.assign({}, res.assistant_message);
-        if (res.layout_updated) am.layout_updated = true;
-        if (res.layout_summary) am.layout_summary = res.layout_summary;
-        if (thinkingText) am.thinking_text = thinkingText;
-        app.chatMessages.push(am);
-      } else if (fallbackText) {
-        app.chatMessages.push({
-          id: Date.now() + 1,
-          ts_iso: new Date().toISOString(),
-          role: 'assistant',
-          content: fallbackText,
-          thinking_text: thinkingText || '',
-          citations: [],
-          layout_updated: Boolean(res && res.layout_updated),
-          layout_summary: (res && res.layout_summary) || null
-        });
-      }
-      renderChatMessages();
-
-      if (res && res.layout_updated) {
-        await loadState();
-        showToast(res.layout_summary || 'Dashboard updated by Aras AI', 'pos');
-      } else if (res && res.secret_intercepted) {
-        await loadState();
-        showToast('Sensitive key intercepted and encrypted locally', 'pos');
-      }
-    };
-
-    try {
-      let streamedOk = false;
-      let streamedText = '';
-      let streamedThinking = '';
-      let finalPayload = null;
-      let startPayload = null;
-
-      const processSseLine = (rawLine) => {
-        const line = rawLine.trim();
-        if (!line || line.startsWith(':') || line.startsWith('event:')) return;
-        if (!line.startsWith('data:')) return;
-        const payloadStr = line.slice(5).trim();
-        if (!payloadStr || payloadStr === '[DONE]') return;
-
-        let ev = null;
-        try { ev = JSON.parse(payloadStr); } catch { return; }
-        if (!ev) return;
-
-        if (ev.error) {
-          throw new Error(ev.error);
-        }
-        if (ev.type === 'start') {
-          startPayload = ev;
-          if (ev.secret_intercepted && ev.user_message) {
-            app.chatMessages[app.chatMessages.length - 1] = ev.user_message;
-            renderChatMessages();
-            createStreamingBubble();
-          }
-          return;
-        }
-        if (typeof ev.thinking_delta === 'string' && ev.thinking_delta) {
-          streamedThinking += ev.thinking_delta;
-          updateStreamingThinking(streamedThinking);
-        }
-        const chunk = typeof ev.delta === 'string'
-          ? ev.delta
-          : (typeof ev.token === 'string' ? ev.token : '');
-        if (chunk) {
-          streamedText += chunk;
-          updateStreamingText(streamedText);
-        }
-        if (ev.done || ev.assistant_message) {
-          finalPayload = ev;
-        }
-      };
-
-      try {
-        const resp = await fetch('/api/chat/stream', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-          body: JSON.stringify(chatReqBody)
-        });
-        const ct = (resp.headers.get('content-type') || '').toLowerCase();
-        if (resp.ok && resp.body && ct.includes('text/event-stream')) {
-          streamedOk = true;
-          const reader = resp.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split(/\r?\n/);
-            buffer = lines.pop() || '';
-            for (const rawLine of lines) processSseLine(rawLine);
-          }
-          buffer += decoder.decode();
-          if (buffer.trim()) {
-            for (const rawLine of buffer.split(/\r?\n/)) processSseLine(rawLine);
-          }
-        }
-      } catch (streamErr) {
-        if (streamedOk) throw streamErr;
-      }
-
-      if (streamedOk) {
-        if (finalPayload && !finalPayload.user_message && startPayload && startPayload.user_message) {
-          finalPayload.user_message = startPayload.user_message;
-        }
-        await applyFinalResponse(finalPayload || startPayload, streamedText, streamedThinking);
-      } else {
-        // Graceful fallback to standard POST /api/chat
-        const res = await apiJson('/api/chat', {
-          method: 'POST',
-          body: JSON.stringify(chatReqBody)
-        });
-        await applyFinalResponse(res, '', '');
-      }
-    } catch (e) {
-      if (streamEl && streamEl.isConnected) streamEl.remove();
-      showToast(e.message || 'Unable to reach Aras AI', 'neg');
-    } finally {
-      app.chatSending = false;
-      $('#arasSendBtn').disabled = false;
-      $('#arasHeaderOrb').classList.remove('streaming');
-      $('#arasStatusSub').textContent = 'Halal Finance Companion';
-      $('#arasInput').focus();
-    }
-  }
-
-  $('#arasForm').addEventListener('submit', (e) => {
-    e.preventDefault();
-    sendArasMessage($('#arasInput').value);
-  });
-
-  $$('[data-prompt]', $('#arasSuggestions')).forEach(btn => {
-    btn.addEventListener('click', () => sendArasMessage(btn.dataset.prompt));
-  });
-
   // ======================== SEAMLESS ACCOUNT-FIRST 4-STEP ONBOARDING ========================
   const DUOTONE_KEY_EMBLEM_SVG = `
     <svg viewBox="0 0 28 28" fill="none" aria-hidden="true">
@@ -12554,7 +12729,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }).join('');
     const sug = !verifying && map.suggested_provider ? String(map.suggested_provider) : '';
     const sugBtn = (sug === 'binance' || sug === 'binance_testnet')
-      ? `<div style="grid-column:1/-1;display:flex;justify-content:flex-end;padding-top:4px;">
+      ? `<div class="span-full-end">
           <button type="button" class="btn btn-sm btn-primary" data-switch-suggested-provider="${esc(sug)}">
             ${sug === 'binance' ? 'Switch to Official Binance Spot & Verify Now' : 'Switch to Binance Testnet & Verify Now'}
           </button>
@@ -12870,7 +13045,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="onb-pillar-desc">Remembers your operating authority locally, reconciles Spot trades against outflows, and tracks Lunar Zakat.</div>
             </div>
           </div>
-          <div class="ai-setup-card" id="onbAiBrainCard"></div>
+          <div class="ai-setup-card" id="onbAiSetupSlot" hidden></div>
           <div class="grid-2">
             <div class="onb-subcard">
               <div class="onb-form-row-2">
@@ -12886,7 +13061,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="field">
                 <label for="onbCur">Display Currency</label>
                 <div class="cselect" id="onbCur" data-aria-label="Display Currency"></div>
-                <div class="onb-suggest-bar" style="margin-top:4px;">
+                <div class="onb-suggest-bar sub-mt-4">
                   ${quickCurrs.map(c => `<button type="button" class="onb-suggest-chip ${d.display_currency === c ? 'active' : ''}" data-quick-curr="${c}">${c}</button>`).join('')}
                 </div>
               </div>
@@ -12895,10 +13070,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
         </div>`;
       const paintOnbBrain = () => {
-        const card = $('#onbAiBrainCard', body);
-        if (!card) return;
-        card.innerHTML = renderAiBrainSetupMarkup(app.state?.model_setup, 'onb');
-        bindAiBrainButtons(card, 'onb', paintOnbBrain);
+        renderMinimalAiStatusSlot($('#onbAiSetupSlot', body), app.state?.model_setup, 'onb', paintOnbBrain);
       };
       paintOnbBrain();
       initCustomSelect($('#onbCur'), CURRENCY_OPTIONS, d.display_currency);
@@ -12917,12 +13089,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <span class="pill pill-neutral">Live Workspace Preview</span>
             <span class="pill pill-pos" id="onbPreviewThemeBadge">${esc(humanizeLabel(th))}</span>
           </div>
-          <div style="margin:4px 0 2px;">
-            <div class="onb-preview-greet" style="font-size:15.5px;">${esc(nm ? `${greetingForHour()}, ${nm}` : greetingForHour())}</div>
-            <div class="onb-preview-sub" style="margin-top:2px;">Aras AI adapts live briefings to your local time and portfolio.</div>
+          <div class="onb-preview-block">
+            <div class="onb-preview-greet onb-preview-greet-lg">${esc(nm ? `${greetingForHour()}, ${nm}` : greetingForHour())}</div>
+            <div class="onb-preview-sub sub-mt-2">Aras AI adapts live briefings to your local time and portfolio.</div>
           </div>
           <div>
-            <div class="onb-preview-val" style="font-size:24px;">${esc(fmtMoney(sampleNum, cur))}</div>
+            <div class="onb-preview-val onb-preview-val-lg">${esc(fmtMoney(sampleNum, cur))}</div>
             <div class="onb-preview-sub">Sample portfolio in ${esc(cur)} · Strict 1x Halal Spot only</div>
           </div>
           <div class="onb-preview-spark">
@@ -12969,12 +13141,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="onb-red-inline" id="onbRedInlineBox">
           <div class="row-between">
             <div>
-              <strong style="font-size:13.5px;color:var(--c-ink);">${reds.length} Non-Compliant ${reds.length === 1 ? 'Holding' : 'Holdings'} Found (${esc(fmtMoney(usdToDisplayNum(redTotalUsd, d.display_currency)))})</strong>
-              <div class="card-meta" style="margin-top:2px;">Detected on ${esc(envLbl)}: ${esc(reds.slice(0, 6).map(r => r.asset || r.symbol).join(', '))}${reds.length > 6 ? ` +${reds.length - 6} more` : ''}. Convert tradable non-compliant coins to USDT right here with automatic balance reconciliation.</div>
+              <strong class="card-title-inline">${reds.length} Non-Compliant ${reds.length === 1 ? 'Holding' : 'Holdings'} Found (${esc(fmtMoney(usdToDisplayNum(redTotalUsd, d.display_currency)))})</strong>
+              <div class="card-meta sub-mt-2">Detected on ${esc(envLbl)}: ${esc(reds.slice(0, 6).map(r => r.asset || r.symbol).join(', '))}${reds.length > 6 ? ` +${reds.length - 6} more` : ''}. Convert tradable non-compliant coins to USDT right here with automatic balance reconciliation.</div>
             </div>
             <button type="button" class="btn btn-sm btn-primary" id="onbInlineUnwindBtn">Unwind to USDT Now</button>
           </div>
-        </div>` : (dustCnt > 0 ? `<div class="card-meta" style="padding:8px 12px;border:1px solid var(--border);border-radius:var(--r-md);">All tradable holdings are Shariah compliant (${dustCnt} sub-$5 dust or exchange-halted ${dustCnt === 1 ? 'coin is' : 'coins are'} automatically quarantined).</div>` : '');
+        </div>` : (dustCnt > 0 ? `<div class="card-meta onb-dust-note">All tradable holdings are Shariah compliant (${dustCnt} sub-$5 dust or exchange-halted ${dustCnt === 1 ? 'coin is' : 'coins are'} automatically quarantined).</div>` : '');
 
       body.innerHTML = `
         <div class="stack-col">
@@ -13065,12 +13237,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <div class="onb-connect-hero">
               <div class="onb-connect-hero-left">
                 <span class="onb-key-emblem">${DUOTONE_KEY_EMBLEM_SVG}</span>
-                <div style="min-width:0;">
-                  <strong style="font-size:14px;color:var(--c-ink);">Encrypted On-Device API Verification</strong>
+                <div class="min-w-0">
+                  <strong class="card-title-sm">Encrypted On-Device API Verification</strong>
                   <div class="card-meta">Enable 1x Spot only and keep Withdrawals + Margin OFF. Keys stay encrypted locally on this computer.</div>
                 </div>
               </div>
-              <div class="head-actions" style="gap:6px;">
+              <div class="head-actions">
                 <span class="pill ${feedOnline ? 'pill-pos' : 'pill-warn'}" id="onbFeedStatusPill">${feedOnline ? 'Market Feed Online' : 'Market Feed Offline'}</span>
                 <span class="pill ${summaryCls}" id="onbVerifySummaryPill">${esc(summaryTxt)}</span>
               </div>
@@ -13099,7 +13271,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
             <div class="row-between">
               <span class="card-meta">${hasSaved ? 'A verified matching key is already encrypted on this device. Paste new credentials to replace it, or verify below.' : 'Checks start neutral grey and update live from Binance when you verify.'}</span>
-              <button type="button" class="btn btn-sm" id="onbVerifyNowBtn" style="min-height:38px;border-radius:999px;padding:0 16px;">${d.key_verified ? 'Re-Verify Key' : 'Verify Key & Analyze Account'}</button>
+              <button type="button" class="btn btn-sm onb-verify-btn" id="onbVerifyNowBtn">${d.key_verified ? 'Re-Verify Key' : 'Verify Key & Analyze Account'}</button>
             </div>
           </div>
 
@@ -13178,33 +13350,33 @@ html[data-theme="light"] .mismatch-prompt-banner {
         ? `
           <div class="onb-subcard">
             <div class="row-between">
-              <strong style="font-size:13.5px;color:var(--c-ink);">Monitoring Only (Advisory)</strong>
+              <strong class="card-title-inline">Monitoring Only (Advisory)</strong>
               <span class="pill pill-neutral">Zero Order Execution</span>
             </div>
-            <p class="body-copy-sm" style="margin-top:6px;">Aras AI tracks your balances, Shariah verdicts, Lunar Zakat, and live headlines without submitting any exchange orders.</p>
+            <p class="body-copy-sm sub-mt-6">Aras AI tracks your balances, Shariah verdicts, Lunar Zakat, and live headlines without submitting any exchange orders.</p>
           </div>`
         : isAuto
           ? `
             <div class="onb-subcard" id="onbAutoGuardrailsBox">
               <div class="row-between">
-                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <strong style="font-size:13.5px;color:var(--c-ink);">Live Autonomous Guardrails</strong>
+                <div class="inline-flex-wrap">
+                  <strong class="card-title-inline">Live Autonomous Guardrails</strong>
                   <span class="pill pill-pos"><span class="status-live-dot" aria-hidden="true"></span><span>${esc(regime)}</span></span>
                   ${Number.isFinite(Number(avgRsi)) && Number(avgRsi) > 0 ? `<span class="pill pill-neutral">Avg RSI-14 ${Number(avgRsi).toFixed(1)}</span>` : ''}
                 </div>
-                <div class="head-actions" style="gap:8px;">
+                <div class="head-actions">
                   <button type="button" class="btn btn-sm" id="onbRecalNowBtn">Re-Run Calibration</button>
                   <span class="auto-lock-badge">${LOCK_GLYPH_SVG}<span>Locked to Aras AI</span></span>
                 </div>
               </div>
               ${buildLockedAutoMetricsHtml(auto, true)}
-              ${auto?.rationale ? `<div class="card-meta" style="line-height:1.45;color:var(--c-ink-2);">${esc(cleanText(auto.rationale))}</div>` : ''}
+              ${auto?.rationale ? `<div class="body-copy-sm">${esc(cleanText(auto.rationale))}</div>` : ''}
             </div>`
           : `
             <div class="onb-subcard" id="onbManualLimitsBox">
               <div class="row-between">
                 <div>
-                  <strong style="font-size:13.5px;color:var(--c-ink);">Manual Risk Ceilings</strong>
+                  <strong class="card-title-inline">Manual Risk Ceilings</strong>
                   <div class="card-meta">Aras AI still makes decisions using live RSI, candles, Shariah coins, and news within your fixed caps.</div>
                 </div>
                 <div class="onb-suggest-bar">
@@ -13234,7 +13406,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
             <div class="onb-acct-stat">
               <span class="onb-acct-k">Held Halal Coins</span>
-              <span class="onb-acct-v" style="font-family:var(--font-ui);font-size:14px;">${heldCoins.length ? esc(heldCoins.slice(0, 5).join(', ')) : 'None held yet'}</span>
+              <span class="onb-acct-v onb-acct-v-ui">${heldCoins.length ? esc(heldCoins.slice(0, 5).join(', ')) : 'None held yet'}</span>
               <span class="onb-acct-sub">${heldCoins.length ? `${heldCoins.length} verified Shariah ${heldCoins.length === 1 ? 'holding' : 'holdings'}` : 'Ready for first Spot entry'}</span>
             </div>
           </div>
@@ -13243,7 +13415,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
           <div class="onb-subcard">
             <div class="row-between">
-              <strong style="font-size:13.5px;color:var(--c-ink);">Analyzed Halal Coins (Live RSI &amp; 24h Trend)</strong>
+              <strong class="card-title-inline">Analyzed Halal Coins (Live RSI &amp; 24h Trend)</strong>
               <span class="pill pill-pos" id="onbCoinsCount">${picked.size} prioritized</span>
             </div>
             <div class="onb-coin-grid" id="onbAnalyzedCoinsGrid">
@@ -13253,7 +13425,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 const rsiTxt = Number.isFinite(Number(c.rsi_14)) ? `RSI ${Math.round(Number(c.rsi_14))}` : '4-Src OK';
                 const trNum = Number(c.trend_24h_pct);
                 const trTxt = Number.isFinite(trNum) ? `${trNum >= 0 ? '+' : ''}${trNum.toFixed(1)}%` : '';
-                const trColor = !Number.isFinite(trNum) ? '' : (trNum >= 0 ? 'color:var(--c-pos);' : 'color:var(--c-neg);');
+                const trCls = !Number.isFinite(trNum) ? '' : (trNum >= 0 ? 'pos' : 'neg');
                 const heldTag = Number(c.held_usd || 0) > 0 ? '<span class="onb-coin-held">Held</span>' : '';
                 return `
                   <button type="button" class="onb-coin-btn has-meta ${picked.has(sym) ? 'active' : ''}" data-onb-coin="${esc(sym)}">
@@ -13263,7 +13435,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                     </div>
                     <div class="onb-coin-meta">
                       <span>${esc(rsiTxt)}</span>
-                      <span style="${picked.has(sym) ? '' : trColor}">${esc(trTxt)}</span>
+                      <span class="${picked.has(sym) ? '' : trCls}">${esc(trTxt)}</span>
                     </div>
                   </button>`;
               }).join('')}
@@ -13343,17 +13515,17 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="onb-ready-grid">
             <div class="onb-acct-stat">
               <span class="onb-acct-k">Connected Network</span>
-              <span class="onb-acct-v" style="font-size:15px;">${isLive ? 'Official Binance Spot' : 'Binance Testnet'}</span>
+              <span class="onb-acct-v onb-acct-v-sm">${isLive ? 'Official Binance Spot' : 'Binance Testnet'}</span>
               <span class="onb-acct-sub">${esc(fmtMoney(usdToDisplayNum(totalUsd, cur), cur))} synced</span>
             </div>
             <div class="onb-acct-stat">
               <span class="onb-acct-k">Operating Mode</span>
-              <span class="onb-acct-v" style="font-size:15px;">${esc(modeName)}</span>
+              <span class="onb-acct-v onb-acct-v-sm">${esc(modeName)}</span>
               <span class="onb-acct-sub">Max ${effMaxCoin.toFixed(1)}% · Reserve ${effReserve.toFixed(0)}% · DD ${effDd.toFixed(1)}%</span>
             </div>
             <div class="onb-acct-stat">
               <span class="onb-acct-k">Shariah Compliance</span>
-              <span class="onb-acct-v" style="font-size:15px;color:${reds.length ? 'var(--c-warn)' : 'var(--c-pos)'};">${reds.length ? `${reds.length} Tradable RED` : '100% Compliant'}</span>
+              <span class="onb-acct-v onb-acct-v-sm ${reds.length ? 'warn' : 'pos'}">${reds.length ? `${reds.length} Tradable RED` : '100% Compliant'}</span>
               <span class="onb-acct-sub">1x Spot only · Zero leverage</span>
             </div>
           </div>
@@ -13361,10 +13533,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="onb-tg-card" id="onbTelegramSetupCard">
             <div class="row-between">
               <div>
-                <strong style="font-size:13.5px;color:var(--c-ink);">Public IP Watch &amp; Telegram ID Alerts</strong>
-                <div class="card-meta" style="margin-top:2px;">Current Public IP: <span class="mono">${esc(ipm.current_ip || 'Detecting...')}</span> · Get notified on Telegram with your exact new IP if your home internet IP changes.</div>
+                <strong class="card-title-inline">Public IP Watch &amp; Telegram ID Alerts</strong>
+                <div class="card-meta sub-mt-2">Current Public IP: <span class="mono">${esc(ipm.current_ip || 'Detecting...')}</span> · Get notified on Telegram with your exact new IP if your home internet IP changes.</div>
               </div>
-              <div class="head-actions" style="gap:6px;">
+              <div class="head-actions">
                 ${ipm.current_ip ? '<button type="button" class="btn btn-sm" id="onbCopyIpBtn">Copy IP</button>' : ''}
                 <span class="pill ${ipm.telegram_connected ? 'pill-pos' : 'pill-warn'}">${ipm.telegram_connected ? `Connected (${esc(ipm.telegram_bot_username || 'Bot')} · ${esc(ipm.telegram_chat_hint || 'Saved')})` : 'Optional · Recommended'}</span>
               </div>
@@ -13379,9 +13551,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <input class="input mono" id="onbTgChatId" autocomplete="off" placeholder="${ipm.telegram_connected ? `Current: ${ipm.telegram_chat_hint || 'Saved'} (enter new ID to change)` : 'e.g. 123456789 (or click Auto-Detect)'}">
               </div>
             </div>
-            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+            <div class="row-between">
               <span class="card-meta">Open your bot in Telegram and tap Start, then click Auto-Detect Chat ID or Save Telegram ID.</span>
-              <div class="head-actions" style="gap:8px;">
+              <div class="head-actions">
                 <button type="button" class="btn btn-sm" id="onbTgAutoDetectBtn">Auto-Detect Chat ID</button>
                 <button type="button" class="btn btn-sm btn-primary" id="onbTgSaveBtn">${ipm.telegram_connected ? 'Update Telegram ID' : 'Connect Telegram'}</button>
               </div>
@@ -13391,8 +13563,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="onb-subcard">
             <div class="row-between">
               <div>
-                <strong style="font-size:13.5px;color:var(--c-ink);">Safe Execution Start</strong>
-                <div class="card-meta" style="margin-top:2px;">${isLive ? 'Official Live Binance accounts always start Paused safely so you can review everything on Overview before arming.' : (isAdvisory ? 'Monitoring Only never places exchange orders.' : 'Choose whether Binance Testnet starts paused for review or active immediately for practice.')}</div>
+                <strong class="card-title-inline">Safe Execution Start</strong>
+                <div class="card-meta sub-mt-2">${isLive ? 'Official Live Binance accounts always start Paused safely so you can review everything on Overview before arming.' : (isAdvisory ? 'Monitoring Only never places exchange orders.' : 'Choose whether Binance Testnet starts paused for review or active immediately for practice.')}</div>
               </div>
               ${(!isLive && !isAdvisory) ? `
                 <div class="seg-group" role="radiogroup" aria-label="Testnet starting state">
@@ -13531,13 +13703,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
       body.innerHTML = exploreOnly
         ? `
           <div class="onb-celebration">
-            <span class="celeb-badge" aria-hidden="true" style="background:var(--bg-well);color:var(--c-ink);">
+            <span class="celeb-badge onb-celeb-explore" aria-hidden="true">
               <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="18" cy="18" r="11"/>
                 <path d="M18 12v6l4 2"/>
               </svg>
             </span>
-            <div class="onb-fs-title" style="font-size:22px;">Explore Mode Ready${esc(greetName)}</div>
+            <div class="onb-fs-title onb-celeb-title">Explore Mode Ready${esc(greetName)}</div>
             <p class="body-copy-sm">No API key connected yet. Browse public Shariah screening, News Radar, and Aras AI freely, and connect your Binance key anytime in Account.</p>
           </div>`
         : `
@@ -13547,7 +13719,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <path class="celeb-check-path" d="M9.5 18.5l5.8 5.8 11.4-12.2"/>
               </svg>
             </span>
-            <div class="onb-fs-title" style="font-size:22px;">Account Setup Complete${esc(greetName)}</div>
+            <div class="onb-fs-title onb-celeb-title">Account Setup Complete${esc(greetName)}</div>
             <p class="body-copy-sm">${esc(modeDesc)}, verified 1x Spot-only Shariah protection, and your ${esc(d.display_currency)} workspace are ready.</p>
           </div>`;
       setTimeout(() => {
@@ -13602,9 +13774,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   // ======================== DATA LOADING & LIVE WEBSOCKET ========================
   async function loadState() {
+    const prevTradesTotal = Number(app.state?.trades_summary?.total_trades || 0);
     app.state = await apiJson('/api/state');
     if (app.state.profile && app.state.profile.theme_mode && !localStorage.getItem('sbta_theme')) {
       applyTheme(app.state.profile.theme_mode, false);
+    }
+    const nextTradesTotal = Number(app.state?.trades_summary?.total_trades || 0);
+    if (nextTradesTotal > 0 && nextTradesTotal !== prevTradesTotal && app.tradesCache) {
+      loadExecutedTrades();
     }
     renderAll();
   }
@@ -13620,6 +13797,21 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function renderAll() {
     renderChrome();
     renderOverview();
+    if (app.state) {
+      const amb = getAmbientPulse(app.state);
+      renderAmbientStrip($('#screeningArasSlot'), {
+        label: 'Aras AI Screening Brief',
+        text: amb.screening_insight,
+        posture: amb.state_posture,
+        updatedIso: amb.updated_iso
+      });
+      renderAmbientStrip($('#newsArasSlot'), {
+        label: 'Aras AI News & Market Radar',
+        text: amb.activity_insight || amb.overview_reasoning,
+        posture: amb.state_posture,
+        updatedIso: amb.updated_iso
+      });
+    }
     renderScreening();
     renderActivity();
     renderPerformance();
@@ -13651,20 +13843,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               loadArasBriefing(true).catch(() => {});
             }
           } else if (msg.type === 'aras_proactive_note' && msg.content) {
-            app.chatMessages = app.chatMessages || [];
-            app.chatMessages.push({
-              role: 'assistant',
-              content: msg.content,
-              mode: 'proactive_companion',
-              ts_iso: msg.ts_iso || new Date().toISOString(),
-              citations: []
-            });
-            renderChatMessages();
-            const box = $('#arasMessages');
-            if (box) box.scrollTop = box.scrollHeight;
-            if ($('#arasDrawer') && $('#arasDrawer').classList.contains('collapsed')) {
-              showToast(`Aras AI: ${String(msg.content).slice(0, 96)}`, 'pos');
-            }
+            showToast(cleanText(msg.content), 'pos', { title: 'Aras AI' });
           }
         } catch {}
       };
@@ -13680,9 +13859,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
     syncAllSliders();
-    if (window.innerWidth < 1120 && !$('#arasDrawer').classList.contains('collapsed')) {
-      setArasOpen(false);
-    }
     if (app.activePage === 'performance') drawPerformanceChart();
     if ($('#coinModal').classList.contains('open')) drawCoinChart();
   });
@@ -13701,8 +13877,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
       await loadState();
       loadArasBriefing(false);
       loadTickers();
-      loadChatHistory();
       loadStatement();
+      loadExecutedTrades();
+      loadUpdatesStatus();
       connectWs();
       if (app.state && app.state.profile && !app.state.profile.onboarding_completed) {
         openOnboarding();

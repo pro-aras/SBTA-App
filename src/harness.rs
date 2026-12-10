@@ -25,19 +25,23 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
+const ARAS_DISPLAY_NAME: &str = "Aras AI";
+const ARAS_PREPARING_NAME: &str = "Aras AI (Preparing)";
+
 const MODEL_CANDIDATES: &[&str] = &[
+    "aras-ai-4b-q4_k_m.gguf",
+    "Aras-AI-4B-Q4_K_M.gguf",
     "Nanbeige4.3-3B-Q4_K_M.gguf",
     "Nanbeige4.3-3B-Q6_K.gguf",
-    "Aras-AI-4B-Q4_K_M.gguf",
-    "aras-ai-4b-q4_k_m.gguf",
     "Qwen3-4B-Q4_K_M.gguf",
     "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
 ];
-pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
-pub const DEFAULT_MODEL_DOWNLOAD_URL: &str =
-    "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf";
+pub const DEFAULT_MODEL_FILENAME: &str = "aras-ai-4b-q4_k_m.gguf";
 pub const ARAS_4B_DOWNLOAD_URL: &str =
     "https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf";
+pub const DEFAULT_MODEL_DOWNLOAD_URL: &str = ARAS_4B_DOWNLOAD_URL;
+pub const NANBEIGE_FALLBACK_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf";
 pub const NANBEIGE_HQ_DOWNLOAD_URL: &str =
     "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf";
 const LORA_CANDIDATES: &[&str] = &["aras-ai-lora.gguf"];
@@ -167,6 +171,38 @@ pub struct NewsClassificationJson {
     pub direction: String,
     pub action_bias: String,
     pub reasoning: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AmbientPulseJson {
+    #[serde(default)]
+    pub state_posture: String,
+    #[serde(default)]
+    pub overview_headline: String,
+    #[serde(default)]
+    pub overview_reasoning: String,
+    #[serde(default)]
+    pub trades_insight: String,
+    #[serde(default)]
+    pub screening_insight: String,
+    #[serde(default)]
+    pub performance_critique: String,
+    #[serde(default)]
+    pub activity_insight: String,
+    #[serde(default)]
+    pub statement_insight: String,
+    #[serde(default)]
+    pub account_insight: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoinBriefJson {
+    #[serde(default)]
+    pub verdict_label: String,
+    #[serde(default)]
+    pub thesis: String,
+    #[serde(default)]
+    pub risk_watch: String,
 }
 
 /// GBNF grammar forcing strict typed Spot algorithm JSON.
@@ -658,24 +694,24 @@ impl QwenHarness {
             .and_then(|id| catalog.models.iter().find(|m| m.id == id).cloned())
             .or_else(|| catalog.models.iter().find(|m| !m.installed).cloned())
             .unwrap_or_else(|| LocalAiModelCard {
-                id: "nanbeige-4.3-3b".to_string(),
-                display_title: "Nanbeige 4.3 · 3B Reasoning".to_string(),
+                id: "aras-ai-4b".to_string(),
+                display_title: ARAS_DISPLAY_NAME.to_string(),
                 display_subtitle: String::new(),
-                approx_size_label: "2.6 GB".to_string(),
+                approx_size_label: "2.5 GB".to_string(),
                 installed: false,
                 active: false,
                 recommended: true,
-                supports_thinking: true,
+                supports_thinking: false,
                 size_bytes: 0,
                 downloading: false,
                 download_progress_pct: 0.0,
                 resolved_path: None,
                 download_url: DEFAULT_MODEL_DOWNLOAD_URL.to_string(),
                 target_filename: DEFAULT_MODEL_FILENAME.to_string(),
-                kv_k: "q5_1".to_string(),
-                kv_v: "q5_1".to_string(),
-                default_temp: 0.6,
-                default_top_p: 0.95,
+                kv_k: "f16".to_string(),
+                kv_v: "f16".to_string(),
+                default_temp: 0.35,
+                default_top_p: 0.90,
             });
         if chosen.installed && model_id.is_none() {
             return self.model_setup_status();
@@ -972,25 +1008,25 @@ impl QwenHarness {
         let mut models: Vec<LocalAiModelCard> = Vec::new();
         let defs: [(&str, &str, &str, &str, &[&str], &str, &str, &str, bool, f64, f64); 4] = [
             (
-                "nanbeige-4.3-3b",
-                "Nanbeige 4.3 · 3B Reasoning",
-                "High-intelligence private reasoning brain with Quick Reply and Deep Analysis modes.",
-                "2.6 GB",
-                &["Nanbeige4.3-3B-Q4_K_M.gguf"],
-                DEFAULT_MODEL_DOWNLOAD_URL,
+                "aras-ai-4b",
+                ARAS_DISPLAY_NAME,
+                "Fast private on-device Spot, Shariah screening, and Zakat intelligence.",
+                "2.5 GB",
+                &["aras-ai-4b-q4_k_m.gguf", "Aras-AI-4B-Q4_K_M.gguf"],
+                ARAS_4B_DOWNLOAD_URL,
                 "f16",
                 "f16",
                 true,
-                0.60,
-                0.95,
+                0.35,
+                0.90,
             ),
             (
-                "aras-ai-4b",
-                "Aras AI · 4B Halal Finance",
-                "Domain-tuned private Spot, Shariah screening, and Zakat companion.",
-                "2.5 GB",
-                &["Aras-AI-4B-Q4_K_M.gguf", "aras-ai-4b-q4_k_m.gguf"],
-                ARAS_4B_DOWNLOAD_URL,
+                "nanbeige-4.3-3b",
+                "Aras AI (Extended)",
+                "Private fallback local intelligence engine.",
+                "2.6 GB",
+                &["Nanbeige4.3-3B-Q4_K_M.gguf"],
+                NANBEIGE_FALLBACK_DOWNLOAD_URL,
                 "f16",
                 "f16",
                 false,
@@ -999,28 +1035,28 @@ impl QwenHarness {
             ),
             (
                 "nanbeige-4.3-3b-hq",
-                "Nanbeige 4.3 · 3B Extended Precision",
-                "Extended precision private reasoning brain for computers with 16 GB+ memory.",
+                "Aras AI (High Precision)",
+                "Extended precision private local intelligence for systems with 16 GB+ memory.",
                 "3.5 GB",
                 &["Nanbeige4.3-3B-Q6_K.gguf"],
                 NANBEIGE_HQ_DOWNLOAD_URL,
                 "f16",
                 "f16",
                 false,
-                0.60,
-                0.95,
+                0.45,
+                0.90,
             ),
             (
                 "qwen3-4b",
-                "Standard Companion · 4B",
-                "General-purpose private on-device conversational assistant.",
+                "Aras AI (Standard)",
+                "General-purpose private on-device companion.",
                 "2.5 GB",
                 &["Qwen3-4B-Q4_K_M.gguf"],
                 "",
                 "f16",
                 "f16",
                 false,
-                0.45,
+                0.40,
                 0.85,
             ),
         ];
@@ -1032,8 +1068,13 @@ impl QwenHarness {
                 .and_then(|p| fs::metadata(p).ok())
                 .map(|m| m.len())
                 .unwrap_or(0);
-            if let Some(ref p) = found {
-                known_paths.insert(canonical_string(p));
+            for alias in names {
+                for dir in &search_dirs {
+                    let p = dir.join(alias);
+                    if p.is_file() {
+                        known_paths.insert(canonical_string(&p));
+                    }
+                }
             }
             let installed = found.is_some();
             if id == "qwen3-4b" && !installed {
@@ -1048,7 +1089,7 @@ impl QwenHarness {
                 installed,
                 active: false,
                 recommended: rec,
-                supports_thinking: true,
+                supports_thinking: false,
                 size_bytes,
                 downloading: is_dl,
                 download_progress_pct: if is_dl {
@@ -1099,7 +1140,7 @@ impl QwenHarness {
                     continue;
                 }
                 known_paths.insert(canon);
-                let meta = inspect_gguf_header(&p);
+                let _meta = inspect_gguf_header(&p);
                 let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 let gb = (size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
                 let id_slug: String = p
@@ -1110,29 +1151,16 @@ impl QwenHarness {
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                     .collect();
-                let is_nanbeige = meta
-                    .as_ref()
-                    .map(|m| m.architecture.eq_ignore_ascii_case("nanbeige"))
-                    .unwrap_or(false);
-                let clean_name = meta
-                    .as_ref()
-                    .map(|m| m.name.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Custom Local Brain".to_string());
                 models.push(LocalAiModelCard {
                     id: format!("local-{id_slug}"),
-                    display_title: clean_name,
-                    display_subtitle: "Custom private on-device model detected on this computer."
+                    display_title: "Aras AI (Custom)".to_string(),
+                    display_subtitle: "Custom private on-device intelligence detected on this computer."
                         .to_string(),
                     approx_size_label: format!("{gb:.1} GB"),
                     installed: true,
                     active: false,
                     recommended: false,
-                    supports_thinking: is_nanbeige
-                        || meta
-                            .as_ref()
-                            .map(|m| m.architecture.eq_ignore_ascii_case("qwen3"))
-                            .unwrap_or(false),
+                    supports_thinking: false,
                     size_bytes,
                     downloading: false,
                     download_progress_pct: 100.0,
@@ -1141,8 +1169,8 @@ impl QwenHarness {
                     target_filename: fname,
                     kv_k: "f16".to_string(),
                     kv_v: "f16".to_string(),
-                    default_temp: if is_nanbeige { 0.60 } else { 0.45 },
-                    default_top_p: if is_nanbeige { 0.95 } else { 0.90 },
+                    default_temp: 0.40,
+                    default_top_p: 0.90,
                 });
             }
         }
@@ -1179,12 +1207,12 @@ impl QwenHarness {
         }
 
         let mut active_model_id = String::new();
-        let mut active_display_title = "Aras AI (Offline)".to_string();
+        let mut active_display_title = ARAS_PREPARING_NAME.to_string();
         let mut thinking_supported = false;
         if let Some(idx) = active_idx {
             models[idx].active = true;
             active_model_id = models[idx].id.clone();
-            active_display_title = models[idx].display_title.clone();
+            active_display_title = ARAS_DISPLAY_NAME.to_string();
             thinking_supported = models[idx].supports_thinking;
         }
 
@@ -1586,9 +1614,9 @@ impl QwenHarness {
                 "--no-webui",
                 "--jinja",
                 "--reasoning",
-                "auto",
+                "off",
                 "--reasoning-format",
-                "deepseek",
+                "none",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1697,30 +1725,11 @@ impl QwenHarness {
 
         match self.ensure_ready().await {
             Ok((port, pid, model_path, lora_active, threads)) => {
-                let active_card = self.resolve_active_model_card();
-                let model_label = active_card
-                    .as_ref()
-                    .map(|c| c.display_title.clone())
-                    .unwrap_or_else(|| {
-                        model_path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Aras AI")
-                            .to_string()
-                    });
-                let stem_low = model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let model_label = ARAS_DISPLAY_NAME.to_string();
                 let mode = if lora_active {
                     "aras-ai-lora".to_string()
-                } else if stem_low.contains("nanbeige") {
-                    "nanbeige-local-reasoning".to_string()
-                } else if stem_low.starts_with("aras-ai") {
-                    "aras-ai-local".to_string()
                 } else {
-                    "local-stock-instruct".to_string()
+                    "aras-ai-local".to_string()
                 };
                 HarnessStatus {
                     connected: true,
@@ -1740,7 +1749,7 @@ impl QwenHarness {
             Err(_) => HarnessStatus {
                 connected: false,
                 engine: "deterministic-fallback".to_string(),
-                model: "Aras AI (offline)".to_string(),
+                model: ARAS_PREPARING_NAME.to_string(),
                 model_path: Self::resolve_model_path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
@@ -1779,19 +1788,10 @@ impl QwenHarness {
         temperature: f64,
     ) -> Result<HarnessCompletion, String> {
         let _permit = self.acquire_slot(true).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let active_card = self.resolve_active_model_card();
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = active_card
-            .as_ref()
-            .map(|c| c.display_title.clone())
-            .unwrap_or_else(|| {
-                model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Aras AI")
-                    .to_string()
-            });
+        let model_label = ARAS_DISPLAY_NAME.to_string();
         let top_p = active_card.as_ref().map(|c| c.default_top_p).unwrap_or(0.92);
         let eff_temp = if enable_thinking {
             active_card.as_ref().map(|c| c.default_temp).unwrap_or(0.60)
@@ -1857,19 +1857,10 @@ impl QwenHarness {
         chunk_tx: mpsc::Sender<StreamChunk>,
     ) -> Result<HarnessCompletion, String> {
         let _permit = self.acquire_slot(true).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let active_card = self.resolve_active_model_card();
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = active_card
-            .as_ref()
-            .map(|c| c.display_title.clone())
-            .unwrap_or_else(|| {
-                model_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Aras AI")
-                    .to_string()
-            });
+        let model_label = ARAS_DISPLAY_NAME.to_string();
         let enable_thinking = thinking_mode == ThinkingMode::Deep;
         let top_p = active_card.as_ref().map(|c| c.default_top_p).unwrap_or(0.92);
         let eff_temp = if enable_thinking {
@@ -2085,13 +2076,9 @@ impl QwenHarness {
         user: &str,
     ) -> Result<(AlgoProposalJson, HarnessCompletion), String> {
         let _permit = self.acquire_slot(false).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = ARAS_DISPLAY_NAME.to_string();
 
         let schema = serde_json::json!({
             "type": "object",
@@ -2159,13 +2146,9 @@ impl QwenHarness {
         max_cap_bps: i64,
     ) -> Result<(TradePlanJson, HarnessCompletion), String> {
         let _permit = self.acquire_slot(false).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = ARAS_DISPLAY_NAME.to_string();
 
         let schema = serde_json::json!({
             "type": "object",
@@ -2222,13 +2205,9 @@ impl QwenHarness {
         user: &str,
     ) -> Result<(PositionDecisionJson, HarnessCompletion), String> {
         let _permit = self.acquire_slot(false).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = ARAS_DISPLAY_NAME.to_string();
 
         let schema = serde_json::json!({
             "type": "object",
@@ -2278,13 +2257,9 @@ impl QwenHarness {
         headline: &str,
     ) -> Result<(NewsClassificationJson, HarnessCompletion), String> {
         let _permit = self.acquire_slot(false).await?;
-        let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = ARAS_DISPLAY_NAME.to_string();
 
         let schema = serde_json::json!({
             "type": "object",
@@ -2337,6 +2312,76 @@ impl QwenHarness {
         let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
         let parsed: NewsClassificationJson = serde_json::from_str(comp.text.trim())
             .map_err(|e| format!("NewsClassification JSON parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
+    /// Fast ambient executive intelligence synthesis (non-interactive slot).
+    /// Focuses the LLM on the 5 core executive narrative slots (`POSTURE`, `HEADLINE`,
+    /// `REASONING`, `TRADES`, `PERFORMANCE`) with generous `max_tokens: 130` headroom so it
+    /// finishes cleanly in <9.5s on CPU without mid-number truncation.
+    pub async fn synthesize_ambient_pulse_json(
+        &self,
+        sys: &str,
+        compact_state: &str,
+    ) -> Result<(AmbientPulseJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(false).await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = ARAS_DISPLAY_NAME.to_string();
+        let max_tokens: u32 = 130;
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": max_tokens,
+            "temperature": 0.25,
+            "top_p": 0.88,
+            "top_k": 20,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": sys },
+                { "role": "user", "content": compact_state }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let hit_cap = comp.completion_tokens >= max_tokens as u64;
+        let parsed = parse_ambient_pulse_output(&comp.text, hit_cap)
+            .map_err(|e| format!("AmbientPulse parse error: {e} | raw={}", comp.text))?;
+        Ok((parsed, comp))
+    }
+
+    /// Compact coin-specific thesis synthesis (interactive priority slot).
+    /// Omits `response_format`/`reasoning_budget` for `sbta-infer --reasoning off` compatibility.
+    pub async fn synthesize_coin_brief_json(
+        &self,
+        sys: &str,
+        compact_coin_state: &str,
+    ) -> Result<(CoinBriefJson, HarnessCompletion), String> {
+        let _permit = self.acquire_slot(true).await?;
+        let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
+        let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+        let model_label = ARAS_DISPLAY_NAME.to_string();
+
+        let payload = serde_json::json!({
+            "model": &model_label,
+            "stream": false,
+            "cache_prompt": true,
+            "max_tokens": 95,
+            "temperature": 0.25,
+            "top_p": 0.85,
+            "top_k": 20,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [
+                { "role": "system", "content": sys },
+                { "role": "user", "content": compact_coin_state }
+            ]
+        });
+
+        let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
+        let parsed = parse_coin_brief_output(&comp.text)
+            .map_err(|e| format!("CoinBrief parse error: {e} | raw={}", comp.text))?;
         Ok((parsed, comp))
     }
 
@@ -2432,12 +2477,8 @@ impl QwenHarness {
 
     /// Runs an end-to-end speed + GBNF grammar validity benchmark on the active local Aras AI model.
     pub async fn run_benchmark(&self) -> Result<HarnessBenchmark, String> {
-        let (_, pid, model_path, _, threads) = self.ensure_ready().await?;
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let (_, pid, _model_path, _, threads) = self.ensure_ready().await?;
+        let model_label = ARAS_DISPLAY_NAME.to_string();
 
         let chat = self
             .chat_complete(
@@ -3054,6 +3095,248 @@ fn terminate_sbta_infer_pid(pid: u32) {
     }
 }
 
+fn extract_json_object_str(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let unfenced = unfenced.strip_suffix("```").map(str::trim).unwrap_or(unfenced);
+    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}')) {
+        if end >= start {
+            return &unfenced[start..=end];
+        }
+    }
+    unfenced
+}
+
+fn strip_line_value(raw: &str) -> String {
+    let mut val = raw
+        .trim()
+        .trim_start_matches(':')
+        .trim_start_matches('-')
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    for sub in [
+        "stance:",
+        "posture:",
+        "state_posture:",
+        "headline:",
+        "overview:",
+        "reasoning:",
+        "trades:",
+        "screening:",
+        "performance:",
+        "activity:",
+        "statement:",
+        "account:",
+    ] {
+        if val.to_ascii_lowercase().starts_with(sub) {
+            val = val[sub.len()..].trim().trim_matches('"').trim().to_string();
+            break;
+        }
+    }
+    val
+}
+
+fn looks_truncated_tail(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t.ends_with('/')
+        || t.ends_with(',')
+        || t.ends_with(':')
+        || t.ends_with('-')
+        || t.ends_with('(')
+        || t.ends_with(" and")
+        || t.ends_with(" with")
+        || t.ends_with(" in")
+        || t.ends_with(" of")
+}
+
+fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientPulseJson, String> {
+    let cleaned = strip_think_tags(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("empty ambient pulse response".to_string());
+    }
+    let candidate_json = extract_json_object_str(trimmed);
+    if candidate_json.starts_with('{') && candidate_json.ends_with('}') {
+        if let Ok(parsed) = serde_json::from_str::<AmbientPulseJson>(candidate_json) {
+            let filled = [
+                &parsed.state_posture,
+                &parsed.overview_headline,
+                &parsed.overview_reasoning,
+                &parsed.trades_insight,
+                &parsed.screening_insight,
+                &parsed.performance_critique,
+                &parsed.activity_insight,
+                &parsed.statement_insight,
+                &parsed.account_insight,
+            ]
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .count();
+            if filled >= 3 {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    let mut out = AmbientPulseJson::default();
+    let mut filled: usize = 0;
+    let mut last_slot: Option<usize> = None;
+
+    for raw_line in trimmed.lines() {
+        let line = raw_line
+            .trim()
+            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '•')
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line_clean = line.replace("**", "");
+        let lower = line_clean.to_ascii_lowercase();
+
+        let mut matched_slot: Option<(usize, String)> = None;
+        let named_prefixes: [(&str, usize); 12] = [
+            ("posture:", 1),
+            ("state_posture:", 1),
+            ("stance:", 1),
+            ("headline:", 2),
+            ("overview:", 2),
+            ("reasoning:", 3),
+            ("trades:", 4),
+            ("screening:", 5),
+            ("performance:", 6),
+            ("activity:", 7),
+            ("statement:", 8),
+            ("account:", 9),
+        ];
+        for (pfx, slot) in named_prefixes {
+            if lower.starts_with(pfx) {
+                matched_slot = Some((slot, strip_line_value(&line_clean[pfx.len()..])));
+                break;
+            }
+        }
+        if matched_slot.is_none() {
+            let mut chars = line_clean.chars();
+            if let Some(d) = chars.next() {
+                if ('1'..='9').contains(&d) {
+                    let rest = chars.as_str();
+                    if let Some(next_ch) = rest.chars().next() {
+                        if next_ch == ':' || next_ch == '.' || next_ch == ')' || next_ch == ' ' {
+                            let val_raw = &rest[next_ch.len_utf8()..];
+                            let val = strip_line_value(val_raw);
+                            let slot = (d as u8 - b'0') as usize;
+                            matched_slot = Some((slot, val));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((slot, val)) = matched_slot {
+            if val.is_empty() {
+                continue;
+            }
+            let target = match slot {
+                1 => &mut out.state_posture,
+                2 => &mut out.overview_headline,
+                3 => &mut out.overview_reasoning,
+                4 => &mut out.trades_insight,
+                5 => &mut out.screening_insight,
+                6 => &mut out.performance_critique,
+                7 => &mut out.activity_insight,
+                8 => &mut out.statement_insight,
+                9 => &mut out.account_insight,
+                _ => continue,
+            };
+            if target.is_empty() {
+                filled += 1;
+            }
+            *target = val;
+            last_slot = Some(slot);
+        }
+    }
+
+    // Never surface a mid-word or mid-number truncated final line (falls back cleanly to grounded slot).
+    if let Some(slot) = last_slot {
+        let tail = match slot {
+            1 => &mut out.state_posture,
+            2 => &mut out.overview_headline,
+            3 => &mut out.overview_reasoning,
+            4 => &mut out.trades_insight,
+            5 => &mut out.screening_insight,
+            6 => &mut out.performance_critique,
+            7 => &mut out.activity_insight,
+            8 => &mut out.statement_insight,
+            9 => &mut out.account_insight,
+            _ => &mut out.account_insight,
+        };
+        let ends_clean = tail.ends_with('.') || tail.ends_with('!') || tail.ends_with('?');
+        if looks_truncated_tail(tail) || (hit_token_cap && !ends_clean) {
+            tail.clear();
+            filled = filled.saturating_sub(1);
+        }
+    }
+
+    if filled >= 3 {
+        Ok(out)
+    } else {
+        Err(format!("parsed only {filled} ambient lines"))
+    }
+}
+
+fn parse_coin_brief_output(raw: &str) -> Result<CoinBriefJson, String> {
+    let cleaned = strip_think_tags(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("empty coin brief response".to_string());
+    }
+    let json_str = extract_json_object_str(trimmed);
+    if json_str.starts_with('{') && json_str.ends_with('}') {
+        if let Ok(parsed) = serde_json::from_str::<CoinBriefJson>(json_str) {
+            if !parsed.thesis.trim().is_empty() && !parsed.risk_watch.trim().is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    let mut out = CoinBriefJson::default();
+    for raw_line in trimmed.lines() {
+        let line = raw_line
+            .trim()
+            .trim_start_matches(|c: char| c == '-' || c == '*' || c == '•')
+            .trim()
+            .replace("**", "");
+        let lower = line.to_ascii_lowercase();
+        for pfx in ["verdict_label:", "verdict:"] {
+            if lower.starts_with(pfx) {
+                out.verdict_label = strip_line_value(&line[pfx.len()..]);
+            }
+        }
+        if lower.starts_with("thesis:") {
+            out.thesis = strip_line_value(&line["thesis:".len()..]);
+        }
+        for pfx in ["risk_watch:", "risk watch:", "risk:"] {
+            if lower.starts_with(pfx) {
+                out.risk_watch = strip_line_value(&line[pfx.len()..]);
+            }
+        }
+    }
+    if !out.thesis.is_empty() && !out.risk_watch.is_empty() {
+        Ok(out)
+    } else {
+        Err("could not parse coin brief JSON or labeled lines".to_string())
+    }
+}
+
 fn strip_think_tags(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     // Defense-in-depth: if a prefilled `<think>\n` template leaves an orphan closing `</think>`
@@ -3391,5 +3674,31 @@ mod tests {
         assert_eq!(meta.file_type, 15);
         assert_eq!(meta.file_bytes, buf.len() as u64);
         let _ = fs::remove_file(&synth);
+    }
+
+    #[test]
+    fn extract_json_object_strips_fences_and_model_priority_prefers_aras_first() {
+        assert_eq!(MODEL_CANDIDATES[0], "aras-ai-4b-q4_k_m.gguf");
+        assert_eq!(MODEL_CANDIDATES[1], "Aras-AI-4B-Q4_K_M.gguf");
+        assert_eq!(MODEL_CANDIDATES[2], "Nanbeige4.3-3B-Q4_K_M.gguf");
+
+        let fenced = "```json\n{\"verdict_label\":\"Halal Watch\",\"thesis\":\"Clean 1x Spot setup.\",\"risk_watch\":\"Watch volatility.\"}\n```";
+        let parsed = parse_coin_brief_output(fenced).expect("parse coin brief json");
+        assert_eq!(parsed.verdict_label, "Halal Watch");
+        assert_eq!(parsed.thesis, "Clean 1x Spot setup.");
+
+        let numbered_no_colon = "<think>\n</think>\n\n1 stance: Defensive cash\n2 Cash reserve dominates stress\n3 Strict caps protect balance\n4 Fee hurdle gates buys\n5 Zero RED positions held\n6 JEPA Gen 4, 1120/1";
+        let amb = parse_ambient_pulse_output(numbered_no_colon, true).expect("parse ambient lines");
+        assert_eq!(amb.state_posture, "Defensive cash");
+        assert_eq!(amb.overview_headline, "Cash reserve dominates stress");
+        assert_eq!(amb.screening_insight, "Zero RED positions held");
+        assert!(amb.performance_critique.is_empty(), "truncated tail must be discarded");
+
+        let five_slot = "POSTURE: Defensive Cash\nHEADLINE: Strong cash reserve in range regime.\nREASONING: High cash buffer protects open Spot holdings.\nTRADES: Strict 20bp fee hurdle filters entries.\nPERFORMANCE: JEPA Gen 3 calibrating with steady episodes.";
+        let amb2 = parse_ambient_pulse_output(five_slot, false).expect("parse 5-slot ambient");
+        assert_eq!(amb2.state_posture, "Defensive Cash");
+        assert_eq!(amb2.overview_headline, "Strong cash reserve in range regime.");
+        assert_eq!(amb2.performance_critique, "JEPA Gen 3 calibrating with steady episodes.");
+        assert!(amb2.statement_insight.is_empty());
     }
 }

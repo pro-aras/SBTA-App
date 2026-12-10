@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 10;
+pub const TARGET_SCHEMA_VERSION: i32 = 11;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,6 +552,36 @@ pub struct DecisionRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutedSpotTradeRow {
+    pub id: i64,
+    pub ts_iso: String,
+    pub symbol: String,
+    pub side: String,
+    pub action_kind: String,
+    pub qty: f64,
+    pub qty_fmt: String,
+    pub fill_price_usd: f64,
+    pub notional_usd: f64,
+    pub notional_subfils: i64,
+    pub fee_usd: f64,
+    pub realized_pnl_usd: Option<f64>,
+    pub realized_pnl_bps: Option<i64>,
+    pub halal_status: String,
+    pub rationale: String,
+    pub order_ref: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpotTradesSummary {
+    pub total_trades: usize,
+    pub buy_count: usize,
+    pub sell_count: usize,
+    pub realized_pnl_usd: f64,
+    pub open_unrealized_pnl_usd: f64,
+    pub net_total_pnl_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessLayoutConfig {
     pub overview_order: Vec<String>,
     pub hidden_cards: Vec<String>,
@@ -567,6 +597,7 @@ impl Default for HarnessLayoutConfig {
             overview_order: vec![
                 "hero".to_string(),
                 "capital_split".to_string(),
+                "trades".to_string(),
                 "positions".to_string(),
                 "recent_decisions".to_string(),
             ],
@@ -718,6 +749,7 @@ impl LedgerDb {
         };
         db.seed_defaults_if_empty()?;
         db.repair_full_ledger_sums_if_needed()?;
+        db.backfill_executed_spot_trades_if_empty()?;
         Ok(db)
     }
 
@@ -1263,9 +1295,10 @@ impl LedgerDb {
                 .unwrap_or(0);
         }
 
-        // Clear ledger entries & unclassified suspense buckets on fresh takeover so reconciliation starts exact
+        // Clear ledger entries, executed spot trades & unclassified suspense buckets on fresh takeover so reconciliation starts exact
         tx.execute("DELETE FROM ledger_entries", [])
             .map_err(|e| format!("failed resetting ledger entries: {e}"))?;
+        let _ = tx.execute("DELETE FROM executed_spot_trades", []);
         let _ = tx.execute(
             "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', '0')
              ON CONFLICT(k) DO UPDATE SET v = '0'",
@@ -3407,12 +3440,23 @@ impl LedgerDb {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("collect harness_layout failed: {e}"))?;
 
-        let active_cfg = revs
+        let mut active_cfg = revs
             .iter()
             .find(|r| r.active)
             .or_else(|| revs.first())
             .map(|r| r.config.clone())
             .unwrap_or_default();
+        if !active_cfg.overview_order.iter().any(|k| k == "trades") {
+            if let Some(pos) = active_cfg
+                .overview_order
+                .iter()
+                .position(|k| k == "capital_split")
+            {
+                active_cfg.overview_order.insert(pos + 1, "trades".to_string());
+            } else {
+                active_cfg.overview_order.push("trades".to_string());
+            }
+        }
         Ok((active_cfg, revs))
     }
 
@@ -3423,7 +3467,7 @@ impl LedgerDb {
         applied_by: &str,
     ) -> Result<HarnessLayoutRevision, String> {
         // Strict allowlist validation on declarative layout keys
-        let allowed_cards = ["hero", "capital_split", "positions", "recent_decisions"];
+        let allowed_cards = ["hero", "capital_split", "trades", "positions", "recent_decisions"];
         let mut order: Vec<String> = cfg
             .overview_order
             .iter()
@@ -4006,6 +4050,7 @@ impl LedgerDb {
         if !same_network {
             tx.execute("DELETE FROM ledger_entries", [])
                 .map_err(|e| format!("reset entries on network switch: {e}"))?;
+            let _ = tx.execute("DELETE FROM executed_spot_trades", []);
             let _ = tx.execute(
                 "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', '0')
                  ON CONFLICT(k) DO UPDATE SET v = '0'",
@@ -4875,6 +4920,17 @@ impl LedgerDb {
             .optional()
             .map_err(|e| e.to_string())?;
 
+        let halal: String = tx
+            .query_row(
+                "SELECT consensus FROM shariah_audit WHERE symbol = ?1",
+                params![sym],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "GREEN".to_string());
+
         if let Some((old_qty, old_cost)) = existing {
             tx.execute(
                 "UPDATE positions
@@ -4892,16 +4948,6 @@ impl LedgerDb {
             )
             .map_err(|e| e.to_string())?;
         } else {
-            let halal: String = tx
-                .query_row(
-                    "SELECT consensus FROM shariah_audit WHERE symbol = ?1",
-                    params![sym],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "GREEN".to_string());
             tx.execute(
                 "INSERT INTO positions(
                     symbol, qty_sats, cost_basis_total_subfils, market_price_subfils,
@@ -4930,6 +4976,44 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+
+        let trade_qty = (qty_sats.max(0) as f64) / (SATS_PER_UNIT as f64);
+        let trade_qty_fmt = format_sats(qty_sats);
+        let trade_notional_usd = if spent_quote_usd.is_finite() && spent_quote_usd > 0.0 {
+            spent_quote_usd
+        } else {
+            (gross_quote_subfils.max(0) as f64) / (fx * 10_000.0)
+        };
+        let trade_fill_px = if fill_px_usd.is_finite() && fill_px_usd > 0.0 {
+            fill_px_usd
+        } else if trade_qty > 0.0 {
+            trade_notional_usd / trade_qty
+        } else {
+            0.0
+        };
+        let (clean_rationale, order_ref) = extract_order_ref_and_rationale(note);
+        tx.execute(
+            "INSERT INTO executed_spot_trades(
+                ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+             ) VALUES (?1, ?2, 'BUY', 'SPOT_BUY', ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL, ?9, ?10, ?11)",
+            params![
+                now,
+                sym,
+                trade_qty,
+                trade_qty_fmt,
+                trade_fill_px,
+                trade_notional_usd,
+                gross_quote_subfils,
+                fee_usd.max(0.0),
+                halal,
+                clean_rationale,
+                order_ref
+            ],
+        )
+        .map_err(|e| format!("insert executed_spot_trades buy failed: {e}"))?;
+
         let _ = tx.execute(
             "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -4991,15 +5075,30 @@ impl LedgerDb {
             .map_err(|e| format!("spot_sell tx failed: {e}"))?;
         let cfg = read_config_locked(&tx)?;
 
-        let existing: Option<(i64, i64)> = tx
+        let existing: Option<(i64, i64, String)> = tx
             .query_row(
-                "SELECT qty_sats, cost_basis_total_subfils FROM positions WHERE symbol = ?1",
+                "SELECT qty_sats, cost_basis_total_subfils, halal_status FROM positions WHERE symbol = ?1",
                 params![sym],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let (old_qty, old_cost) = existing.unwrap_or((req_qty_sats.max(1), net_proceeds_subfils));
+        let (old_qty, old_cost, pos_halal) =
+            existing.unwrap_or_else(|| (req_qty_sats.max(1), net_proceeds_subfils, String::new()));
+        let halal = if !pos_halal.trim().is_empty() {
+            pos_halal
+        } else {
+            tx.query_row(
+                "SELECT consensus FROM shariah_audit WHERE symbol = ?1",
+                params![sym],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "GREEN".to_string())
+        };
+        let pre_sell_avg_basis_subfils = div_value_by_qty_subfils(old_cost, old_qty);
         let qty_sold = req_qty_sats.min(old_qty).max(0);
         let basis_sold = if qty_sold >= old_qty || old_qty <= 0 {
             old_cost
@@ -5038,6 +5137,55 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+
+        let trade_qty = (qty_sold.max(0) as f64) / (SATS_PER_UNIT as f64);
+        let trade_qty_fmt = format_sats(qty_sold);
+        let trade_notional_usd = (gross_proceeds_subfils.max(0) as f64) / (fx * 10_000.0);
+        let trade_fill_px = if fill_px_usd.is_finite() && fill_px_usd > 0.0 {
+            fill_px_usd
+        } else if trade_qty > 0.0 {
+            trade_notional_usd / trade_qty
+        } else {
+            0.0
+        };
+        let realized_pnl_usd = (((realized as f64) / (fx * 10_000.0)) * 10_000.0).round() / 10_000.0;
+        let basis_for_bps = if basis_sold > 0 {
+            basis_sold
+        } else {
+            mul_qty_price_subfils(qty_sold, pre_sell_avg_basis_subfils)
+        };
+        let realized_pnl_bps = if basis_for_bps > 0 {
+            (((realized as f64) / (basis_for_bps as f64)) * 10_000.0).round() as i64
+        } else {
+            0
+        };
+        let action_kind = classify_sell_action_kind("spot_sell", None, note, new_qty > 0);
+        let (clean_rationale, order_ref) = extract_order_ref_and_rationale(note);
+        tx.execute(
+            "INSERT INTO executed_spot_trades(
+                ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+             ) VALUES (?1, ?2, 'SELL', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                now,
+                sym,
+                action_kind,
+                trade_qty,
+                trade_qty_fmt,
+                trade_fill_px,
+                trade_notional_usd,
+                gross_proceeds_subfils,
+                fee_usd.max(0.0),
+                realized_pnl_usd,
+                realized_pnl_bps,
+                halal,
+                clean_rationale,
+                order_ref
+            ],
+        )
+        .map_err(|e| format!("insert executed_spot_trades sell failed: {e}"))?;
+
         let _ = tx.execute(
             "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -5189,6 +5337,41 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+
+        let uw_qty = (qty_sold.max(0) as f64) / (SATS_PER_UNIT as f64);
+        let uw_notional_usd = (exit_proceeds.max(0) as f64) / (fx * 10_000.0);
+        let uw_fill_px = if uw_qty > 0.0 { uw_notional_usd / uw_qty } else { 0.0 };
+        let uw_pnl_usd = (((trading_pnl_impact as f64) / (fx * 10_000.0)) * 10_000.0).round() / 10_000.0;
+        let uw_pnl_bps = if trading_pnl_impact == 0 {
+            0
+        } else if basis_sold > 0 {
+            (((trading_pnl_impact as f64) / (basis_sold as f64)) * 10_000.0).round() as i64
+        } else {
+            0
+        };
+        let (clean_rationale, order_ref) = extract_order_ref_and_rationale(&summary);
+        tx.execute(
+            "INSERT INTO executed_spot_trades(
+                ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+             ) VALUES (?1, ?2, 'SELL', 'SHARIAH_UNWIND', ?3, ?4, ?5, ?6, ?7, 0.0, ?8, ?9, 'RED', ?10, ?11)",
+            params![
+                now,
+                sym,
+                uw_qty,
+                format_sats(qty_sold),
+                uw_fill_px,
+                uw_notional_usd,
+                exit_proceeds,
+                uw_pnl_usd,
+                uw_pnl_bps,
+                clean_rationale,
+                order_ref
+            ],
+        )
+        .map_err(|e| format!("insert executed_spot_trades unwind failed: {e}"))?;
+
         let _ = tx.execute(
             "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
@@ -5214,6 +5397,437 @@ impl LedgerDb {
             purification_routed_subfils: purification_routed,
             purification_routed_aed: format_subfils(purification_routed),
             summary,
+        })
+    }
+
+    /// One-time idempotent backfill populating `executed_spot_trades` from existing `ledger_entries`
+    /// and/or `decisions` when `executed_spot_trades` is empty (so live accounts show past trades).
+    pub fn backfill_executed_spot_trades_if_empty(&self) -> Result<usize, String> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let existing_cnt: i64 = guard
+            .query_row("SELECT COUNT(*) FROM executed_spot_trades", [], |r| r.get(0))
+            .unwrap_or(0);
+        if existing_cnt > 0 {
+            return Ok(0);
+        }
+
+        let ledger_trade_cnt: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM ledger_entries
+                 WHERE LOWER(tx_type) IN ('spot_buy','spot_sell','compliance_unwind','trade_buy','trade_sell','shariah_unwind')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let dec_trade_cnt: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM decisions
+                 WHERE UPPER(action) IN ('SPOT_BUY','SPOT_SELL','SPOT_TRIM','SPOT_EXIT','SHARIAH_UNWIND','UNWOUND')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if ledger_trade_cnt == 0 && dec_trade_cnt == 0 {
+            return Ok(0);
+        }
+
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("backfill executed_spot_trades tx failed: {e}"))?;
+
+        let mut halal_map: HashMap<String, String> = HashMap::new();
+        {
+            let mut hstmt = tx
+                .prepare("SELECT symbol, consensus FROM shariah_audit")
+                .map_err(|e| format!("prepare shariah_audit for backfill failed: {e}"))?;
+            let hrows = hstmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query shariah_audit for backfill failed: {e}"))?;
+            for row in hrows.flatten() {
+                halal_map.insert(normalize_symbol(&row.0), row.1);
+            }
+        }
+
+        struct HistDecision {
+            ts_iso: String,
+            ts_ms: Option<i64>,
+            symbol: String,
+            action: String,
+            why_acted: String,
+            what_aras_saw: String,
+        }
+        let mut hist_decisions: Vec<HistDecision> = Vec::new();
+        {
+            let mut dstmt = tx
+                .prepare(
+                    "SELECT ts_iso, symbol, action, why_acted, what_aras_saw
+                     FROM decisions
+                     WHERE UPPER(action) IN ('SPOT_BUY','SPOT_SELL','SPOT_TRIM','SPOT_EXIT','SHARIAH_UNWIND','UNWOUND')
+                     ORDER BY id ASC",
+                )
+                .map_err(|e| format!("prepare decisions for backfill failed: {e}"))?;
+            let drows = dstmt
+                .query_map([], |r| {
+                    let ts_iso: String = r.get(0)?;
+                    let symbol: String = r.get(1)?;
+                    let action: String = r.get(2)?;
+                    let why_acted: String = r.get(3)?;
+                    let what_aras_saw: String = r.get(4)?;
+                    let ts_ms = DateTime::parse_from_rfc3339(&ts_iso)
+                        .ok()
+                        .map(|d| d.timestamp_millis());
+                    Ok(HistDecision {
+                        ts_iso,
+                        ts_ms,
+                        symbol: normalize_symbol(&symbol),
+                        action: action.to_ascii_uppercase(),
+                        why_acted,
+                        what_aras_saw,
+                    })
+                })
+                .map_err(|e| format!("query decisions for backfill failed: {e}"))?;
+            for row in drows.flatten() {
+                hist_decisions.push(row);
+            }
+        }
+
+        let mut inserted: usize = 0;
+        const FX_DEFAULT: f64 = 3.6725;
+
+        if ledger_trade_cnt > 0 {
+            let mut used_dec = vec![false; hist_decisions.len()];
+            struct HistLedger {
+                ts_iso: String,
+                tx_type: String,
+                symbol: String,
+                qty_sats: i64,
+                amount_subfils: i64,
+                fee_subfils: i64,
+                pnl_impact_subfils: i64,
+                note: String,
+            }
+            let mut ledger_rows: Vec<HistLedger> = Vec::new();
+            {
+                let mut lstmt = tx
+                    .prepare(
+                        "SELECT ts_iso, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note
+                         FROM ledger_entries
+                         WHERE LOWER(tx_type) IN ('spot_buy','spot_sell','compliance_unwind','trade_buy','trade_sell','shariah_unwind')
+                         ORDER BY id ASC",
+                    )
+                    .map_err(|e| format!("prepare ledger_entries for backfill failed: {e}"))?;
+                let lrows = lstmt
+                    .query_map([], |r| {
+                        Ok(HistLedger {
+                            ts_iso: r.get(0)?,
+                            tx_type: r.get(1)?,
+                            symbol: normalize_symbol(&r.get::<_, String>(2)?),
+                            qty_sats: r.get(3)?,
+                            amount_subfils: r.get(4)?,
+                            fee_subfils: r.get(5)?,
+                            pnl_impact_subfils: r.get(6)?,
+                            note: r.get(7)?,
+                        })
+                    })
+                    .map_err(|e| format!("query ledger_entries for backfill failed: {e}"))?;
+                for row in lrows.flatten() {
+                    ledger_rows.push(row);
+                }
+            }
+
+            for lr in &ledger_rows {
+                let tx_low = lr.tx_type.to_ascii_lowercase();
+                let is_buy = tx_low == "spot_buy" || tx_low == "trade_buy";
+                let is_unwind = tx_low == "compliance_unwind" || tx_low == "shariah_unwind";
+                let lr_ms = DateTime::parse_from_rfc3339(&lr.ts_iso)
+                    .ok()
+                    .map(|d| d.timestamp_millis());
+
+                let mut matched_idx: Option<usize> = None;
+                for (idx, hd) in hist_decisions.iter().enumerate() {
+                    if used_dec[idx] || hd.symbol != lr.symbol {
+                        continue;
+                    }
+                    let dec_is_buy = hd.action == "SPOT_BUY";
+                    let dec_is_unwind = hd.action == "UNWOUND" || hd.action == "SHARIAH_UNWIND";
+                    if is_buy != dec_is_buy || is_unwind != dec_is_unwind {
+                        continue;
+                    }
+                    let close_ts = match (lr_ms, hd.ts_ms) {
+                        (Some(a), Some(b)) => (a - b).abs() <= 15_000,
+                        _ => hd.ts_iso == lr.ts_iso,
+                    };
+                    if close_ts {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                }
+                let matched_dec = matched_idx.map(|i| {
+                    used_dec[i] = true;
+                    &hist_decisions[i]
+                });
+
+                let qty = (lr.qty_sats.max(0) as f64) / (SATS_PER_UNIT as f64);
+                let qty_fmt = format_sats(lr.qty_sats);
+                let fee_usd = (lr.fee_subfils.max(0) as f64) / (FX_DEFAULT * 10_000.0);
+                let notional_subfils = if is_buy {
+                    lr.amount_subfils.saturating_add(lr.fee_subfils).max(0)
+                } else {
+                    lr.amount_subfils.max(0)
+                };
+                let notional_usd = (notional_subfils as f64) / (FX_DEFAULT * 10_000.0);
+                let parsed_px = matched_dec
+                    .and_then(|d| parse_dollar_after(&d.what_aras_saw, "at $"))
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let fill_price_usd = parsed_px.unwrap_or_else(|| {
+                    if qty > 0.0 {
+                        notional_usd / qty
+                    } else {
+                        0.0
+                    }
+                });
+
+                let side = if is_buy { "BUY" } else { "SELL" };
+                let action_kind = if is_buy {
+                    "SPOT_BUY"
+                } else {
+                    classify_sell_action_kind(
+                        &tx_low,
+                        matched_dec.map(|d| d.action.as_str()),
+                        &lr.note,
+                        false,
+                    )
+                };
+
+                let (realized_pnl_usd, realized_pnl_bps): (Option<f64>, Option<i64>) = if is_buy {
+                    (None, None)
+                } else {
+                    let pnl_u = (((lr.pnl_impact_subfils as f64) / (FX_DEFAULT * 10_000.0))
+                        * 10_000.0)
+                        .round()
+                        / 10_000.0;
+                    let basis_sold = lr
+                        .amount_subfils
+                        .saturating_sub(lr.fee_subfils)
+                        .saturating_sub(lr.pnl_impact_subfils);
+                    let bps = if is_unwind && lr.pnl_impact_subfils == 0 {
+                        0
+                    } else if basis_sold > 0 {
+                        (((lr.pnl_impact_subfils as f64) / (basis_sold as f64)) * 10_000.0).round()
+                            as i64
+                    } else {
+                        matched_dec
+                            .and_then(|d| parse_signed_bps(&d.what_aras_saw))
+                            .unwrap_or(0)
+                    };
+                    (Some(pnl_u), Some(bps))
+                };
+
+                let halal_status = if is_unwind {
+                    "RED".to_string()
+                } else {
+                    halal_map
+                        .get(&lr.symbol)
+                        .cloned()
+                        .unwrap_or_else(|| "GREEN".to_string())
+                };
+                let (mut rationale, order_ref) = extract_order_ref_and_rationale(&lr.note);
+                if rationale.is_empty() {
+                    if let Some(d) = matched_dec {
+                        rationale = d.why_acted.trim().to_string();
+                    }
+                }
+
+                tx.execute(
+                    "INSERT INTO executed_spot_trades(
+                        ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                        fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                        realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        lr.ts_iso,
+                        lr.symbol,
+                        side,
+                        action_kind,
+                        qty,
+                        qty_fmt,
+                        fill_price_usd,
+                        notional_usd,
+                        notional_subfils,
+                        fee_usd,
+                        realized_pnl_usd,
+                        realized_pnl_bps,
+                        halal_status,
+                        rationale,
+                        order_ref
+                    ],
+                )
+                .map_err(|e| format!("backfill insert from ledger failed: {e}"))?;
+                inserted += 1;
+            }
+        } else {
+            for hd in &hist_decisions {
+                let is_buy = hd.action == "SPOT_BUY";
+                let is_unwind = hd.action == "UNWOUND" || hd.action == "SHARIAH_UNWIND";
+                let side = if is_buy { "BUY" } else { "SELL" };
+                let action_kind = if is_buy {
+                    "SPOT_BUY"
+                } else {
+                    classify_sell_action_kind("", Some(hd.action.as_str()), &hd.why_acted, false)
+                };
+                let qty = parse_filled_qty(&hd.what_aras_saw).unwrap_or(0.0);
+                let qty_sats = (qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64;
+                let qty_fmt = format_sats(qty_sats);
+                let mut fill_px = parse_dollar_after(&hd.what_aras_saw, "at $").unwrap_or(0.0);
+                let mut notional_usd = parse_dollar_after(&hd.what_aras_saw, "($")
+                    .or_else(|| parse_dollar_after(&hd.what_aras_saw, "for $"))
+                    .unwrap_or(0.0);
+                if notional_usd <= 0.0 && qty > 0.0 && fill_px > 0.0 {
+                    notional_usd = qty * fill_px;
+                }
+                if fill_px <= 0.0 && qty > 0.0 && notional_usd > 0.0 {
+                    fill_px = notional_usd / qty;
+                }
+                let notional_subfils = (notional_usd.max(0.0) * FX_DEFAULT * 10_000.0).round() as i64;
+                let (realized_pnl_usd, realized_pnl_bps): (Option<f64>, Option<i64>) = if is_buy {
+                    (None, None)
+                } else {
+                    let bps = parse_signed_bps(&hd.what_aras_saw).unwrap_or(0);
+                    let denom = 1.0 + (bps as f64) / 10_000.0;
+                    let pnl_u = if notional_usd > 0.0 && denom > 0.01 {
+                        let basis = notional_usd / denom;
+                        (((notional_usd - basis) * 10_000.0).round()) / 10_000.0
+                    } else {
+                        0.0
+                    };
+                    (Some(pnl_u), Some(bps))
+                };
+                let halal_status = if is_unwind {
+                    "RED".to_string()
+                } else {
+                    halal_map
+                        .get(&hd.symbol)
+                        .cloned()
+                        .unwrap_or_else(|| "GREEN".to_string())
+                };
+                let (rationale, order_ref) = extract_order_ref_and_rationale(&hd.why_acted);
+                tx.execute(
+                    "INSERT INTO executed_spot_trades(
+                        ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                        fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                        realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0.0, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        hd.ts_iso,
+                        hd.symbol,
+                        side,
+                        action_kind,
+                        qty,
+                        qty_fmt,
+                        fill_px,
+                        notional_usd,
+                        notional_subfils,
+                        realized_pnl_usd,
+                        realized_pnl_bps,
+                        halal_status,
+                        rationale,
+                        order_ref
+                    ],
+                )
+                .map_err(|e| format!("backfill insert from decisions failed: {e}"))?;
+                inserted += 1;
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("commit executed_spot_trades backfill failed: {e}"))?;
+        Ok(inserted)
+    }
+
+    pub fn list_executed_spot_trades(&self, limit: usize) -> Result<Vec<ExecutedSpotTradeRow>, String> {
+        let lim = limit.clamp(1, 500) as i64;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, symbol, side, action_kind, qty, qty_fmt,
+                        fill_price_usd, notional_usd, notional_subfils, fee_usd,
+                        realized_pnl_usd, realized_pnl_bps, halal_status, rationale, order_ref
+                 FROM executed_spot_trades
+                 ORDER BY ts_iso DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare list_executed_spot_trades failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![lim], |r| {
+                Ok(ExecutedSpotTradeRow {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    symbol: r.get(2)?,
+                    side: r.get(3)?,
+                    action_kind: r.get(4)?,
+                    qty: r.get(5)?,
+                    qty_fmt: r.get(6)?,
+                    fill_price_usd: r.get(7)?,
+                    notional_usd: r.get(8)?,
+                    notional_subfils: r.get(9)?,
+                    fee_usd: r.get(10)?,
+                    realized_pnl_usd: r.get(11)?,
+                    realized_pnl_bps: r.get(12)?,
+                    halal_status: r.get(13)?,
+                    rationale: r.get(14)?,
+                    order_ref: r.get(15)?,
+                })
+            })
+            .map_err(|e| format!("query list_executed_spot_trades failed: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect list_executed_spot_trades failed: {e}"))?;
+        Ok(rows)
+    }
+
+    pub fn compute_spot_trades_summary(&self, usd_to_aed: f64) -> Result<SpotTradesSummary, String> {
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let (total_trades, buy_count, sell_count, realized_sum, buy_fees_sum): (i64, i64, i64, f64, f64) = guard
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN UPPER(side) = 'BUY' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN UPPER(side) = 'SELL' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN realized_pnl_usd IS NOT NULL THEN realized_pnl_usd ELSE 0.0 END), 0.0),
+                        COALESCE(SUM(CASE WHEN UPPER(side) = 'BUY' THEN fee_usd ELSE 0.0 END), 0.0)
+                 FROM executed_spot_trades",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(|e| format!("query executed_spot_trades summary failed: {e}"))?;
+
+        let positions = read_positions_locked(&guard)?;
+        let open_unrealized_subfils: i64 = positions
+            .iter()
+            .fold(0_i64, |acc, p| acc.saturating_add(p.pnl_subfils));
+        let open_unrealized_pnl_usd = (open_unrealized_subfils as f64) / (fx * 10_000.0);
+        let realized_pnl_usd = realized_sum - buy_fees_sum;
+        let net_total_pnl_usd = realized_pnl_usd + open_unrealized_pnl_usd;
+
+        Ok(SpotTradesSummary {
+            total_trades: total_trades.max(0) as usize,
+            buy_count: buy_count.max(0) as usize,
+            sell_count: sell_count.max(0) as usize,
+            realized_pnl_usd: (realized_pnl_usd * 100.0).round() / 100.0,
+            open_unrealized_pnl_usd: (open_unrealized_pnl_usd * 100.0).round() / 100.0,
+            net_total_pnl_usd: (net_total_pnl_usd * 100.0).round() / 100.0,
         })
     }
 
@@ -6134,7 +6748,157 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v9->v10 failed: {e}"))?;
     }
+    if current_ver < 11 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS executed_spot_trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                action_kind TEXT NOT NULL,
+                qty REAL NOT NULL,
+                qty_fmt TEXT NOT NULL,
+                fill_price_usd REAL NOT NULL,
+                notional_usd REAL NOT NULL,
+                notional_subfils INTEGER NOT NULL,
+                fee_usd REAL NOT NULL DEFAULT 0.0,
+                realized_pnl_usd REAL,
+                realized_pnl_bps INTEGER,
+                halal_status TEXT NOT NULL DEFAULT 'GREEN',
+                rationale TEXT NOT NULL DEFAULT '',
+                order_ref TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_executed_spot_trades_ts
+                ON executed_spot_trades(ts_iso DESC, id DESC);
+            PRAGMA user_version = 11;",
+        )
+        .map_err(|e| format!("migration v10->v11 failed: {e}"))?;
+    }
     Ok(())
+}
+
+fn extract_order_ref_and_rationale(note: &str) -> (String, String) {
+    let trimmed = note.trim();
+    if let Some(idx) = trimmed.rfind("(Order #") {
+        let before = trimmed[..idx].trim();
+        let after = &trimmed[idx + 1..];
+        let order_ref = after
+            .find(')')
+            .map(|end| after[..end].trim().to_string())
+            .unwrap_or_else(|| after.trim().to_string());
+        return (before.to_string(), order_ref);
+    }
+    if let Some(idx) = trimmed.rfind("Order #") {
+        let rest = &trimmed[idx..];
+        let token_len = rest
+            .char_indices()
+            .skip(7)
+            .find(|(_, c)| !c.is_ascii_alphanumeric() && *c != '_' && *c != '-')
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len());
+        let order_ref = rest[..token_len].trim().to_string();
+        let before = trimmed[..idx]
+            .trim()
+            .trim_end_matches("Executed live Spot unwind")
+            .trim()
+            .to_string();
+        return (before, order_ref);
+    }
+    (trimmed.to_string(), String::new())
+}
+
+fn classify_sell_action_kind(
+    tx_type: &str,
+    decision_action: Option<&str>,
+    note: &str,
+    partial_remaining: bool,
+) -> &'static str {
+    let tx_low = tx_type.to_ascii_lowercase();
+    if tx_low == "compliance_unwind" || tx_low == "shariah_unwind" {
+        return "SHARIAH_UNWIND";
+    }
+    if let Some(act) = decision_action {
+        let a = act.to_ascii_uppercase();
+        if a == "UNWOUND" || a == "SHARIAH_UNWIND" {
+            return "SHARIAH_UNWIND";
+        }
+        if a == "SPOT_TRIM" {
+            return "SPOT_TRIM";
+        }
+        if a == "SPOT_EXIT" {
+            return "SPOT_EXIT";
+        }
+    }
+    let low = note.to_ascii_lowercase();
+    if partial_remaining || low.contains("trim") || low.contains("scaled out") {
+        return "SPOT_TRIM";
+    }
+    if low.contains("stop-loss")
+        || low.contains("protective exit")
+        || low.contains("take-profit")
+        || low.contains("evolved exit")
+    {
+        return "SPOT_EXIT";
+    }
+    "SPOT_SELL"
+}
+
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            seen_digit = true;
+            i += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    s[start..i].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_dollar_after(text: &str, marker: &str) -> Option<f64> {
+    let idx = text.find(marker)?;
+    parse_leading_f64(&text[idx + marker.len()..])
+}
+
+fn parse_filled_qty(text: &str) -> Option<f64> {
+    for marker in ["Filled ", "Sold ", "Bought "] {
+        if let Some(idx) = text.find(marker) {
+            if let Some(v) = parse_leading_f64(&text[idx + marker.len()..]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_signed_bps(text: &str) -> Option<i64> {
+    for marker in ["net ", "Net "] {
+        if let Some(idx) = text.find(marker) {
+            let tail = &text[idx + marker.len()..];
+            if let Some(v) = parse_leading_f64(tail) {
+                return Some(v.round() as i64);
+            }
+        }
+    }
+    None
 }
 
 fn read_config_locked(conn: &Connection) -> Result<AccountConfigRow, String> {
@@ -6972,6 +7736,140 @@ mod tests {
             "Expected full 440-entry realized P&L without LIMIT 200 truncation, got {}",
             st_many.reconciliation.trading_pnl_aed
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn executed_spot_trades_buy_sell_records_exact_pnl_and_zero_discrepancy() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_exec_trades_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+        assert_eq!(db.schema_version()?, TARGET_SCHEMA_VERSION);
+
+        db.apply_takeover(&TakeoverRequest {
+            base_currency: "AED".to_string(),
+            cash_balance_aed: Some("100000.0000".to_string()),
+            cash_balance_subfils: None,
+            nisab_standard: "silver_595g".to_string(),
+            hawl_day: 1,
+            positions: Vec::new(),
+        })?;
+
+        let fx = 3.6725;
+        // 1. Buy 2.0 ETH @ $2,000 ($4,000 spent, $0 fee)
+        db.record_executed_spot_buy(
+            "ETHUSDT",
+            2.0,
+            4000.0,
+            0.0,
+            2000.0,
+            fx,
+            250,
+            500,
+            "JEPA starter entry. (Order #10001)",
+        )?;
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 2. Partial trim 1.0 ETH @ $2,100 ($2,100 net, $0 fee) -> +$100 (+500 bps)
+        db.record_executed_spot_sell(
+            "ETHUSDT",
+            1.0,
+            2100.0,
+            0.0,
+            2100.0,
+            fx,
+            "Scaled out 50% at halfway target. (Order #10002)",
+        )?;
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 3. Final exit 1.0 ETH @ $1,900 ($1,900 net, $0 fee) -> -$100 (-500 bps)
+        db.record_executed_spot_sell(
+            "ETHUSDT",
+            1.0,
+            1900.0,
+            0.0,
+            1900.0,
+            fx,
+            "Hard Spot stop-loss respected to protect capital. (Order #10003)",
+        )?;
+        let stmt = db.compute_statement()?;
+        assert_eq!(stmt.reconciliation.discrepancy_subfils, 0);
+        assert_eq!(stmt.reconciliation.discrepancy_aed, "0.0000");
+
+        let rows = db.list_executed_spot_trades(20)?;
+        assert_eq!(rows.len(), 3);
+        // Ordered newest first (ts_iso DESC, id DESC)
+        assert_eq!(rows[0].side, "SELL");
+        assert_eq!(rows[0].action_kind, "SPOT_EXIT");
+        assert_eq!(rows[0].order_ref, "Order #10003");
+        assert_eq!(rows[0].realized_pnl_usd, Some(-100.0));
+        assert_eq!(rows[0].realized_pnl_bps, Some(-500));
+
+        assert_eq!(rows[1].side, "SELL");
+        assert_eq!(rows[1].action_kind, "SPOT_TRIM");
+        assert_eq!(rows[1].order_ref, "Order #10002");
+        assert_eq!(rows[1].realized_pnl_usd, Some(100.0));
+        assert_eq!(rows[1].realized_pnl_bps, Some(500));
+
+        assert_eq!(rows[2].side, "BUY");
+        assert_eq!(rows[2].action_kind, "SPOT_BUY");
+        assert_eq!(rows[2].order_ref, "Order #10001");
+        assert_eq!(rows[2].realized_pnl_usd, None);
+        assert_eq!(rows[2].realized_pnl_bps, None);
+
+        let sum = db.compute_spot_trades_summary(fx)?;
+        assert_eq!(sum.total_trades, 3);
+        assert_eq!(sum.buy_count, 1);
+        assert_eq!(sum.sell_count, 2);
+        assert!((sum.realized_pnl_usd - 0.0).abs() < 0.01);
+        assert!((sum.open_unrealized_pnl_usd - 0.0).abs() < 0.01);
+        assert!((sum.net_total_pnl_usd - 0.0).abs() < 0.01);
+
+        // 4. Buy 1.0 BTC @ $50,000 then sell @ $52,500 (+$2,500, +500 bps)
+        db.record_executed_spot_buy(
+            "BTCUSDT",
+            1.0,
+            50_000.0,
+            0.0,
+            50_000.0,
+            fx,
+            300,
+            600,
+            "Momentum breakout buy. (Order #10004)",
+        )?;
+        db.record_executed_spot_sell(
+            "BTCUSDT",
+            1.0,
+            52_500.0,
+            0.0,
+            52_500.0,
+            fx,
+            "Full take-profit target reached. (Order #10005)",
+        )?;
+        let sum2 = db.compute_spot_trades_summary(fx)?;
+        assert_eq!(sum2.total_trades, 5);
+        assert_eq!(sum2.buy_count, 2);
+        assert_eq!(sum2.sell_count, 3);
+        assert!((sum2.realized_pnl_usd - 2500.0).abs() < 0.05);
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 5. Verify idempotent backfill from historical ledger_entries when executed_spot_trades is empty
+        {
+            let guard = db.conn.lock().map_err(|_| "lock poisoned".to_string())?;
+            guard
+                .execute("DELETE FROM executed_spot_trades", [])
+                .map_err(|e| e.to_string())?;
+        }
+        assert!(db.list_executed_spot_trades(10)?.is_empty());
+        let bf_count = db.backfill_executed_spot_trades_if_empty()?;
+        assert_eq!(bf_count, 5);
+        assert_eq!(db.backfill_executed_spot_trades_if_empty()?, 0);
+        let rows_after_bf = db.list_executed_spot_trades(20)?;
+        assert_eq!(rows_after_bf.len(), 5);
+        assert_eq!(rows_after_bf[0].symbol, "BTCUSDT");
+        assert_eq!(rows_after_bf[0].side, "SELL");
+        assert_eq!(rows_after_bf[0].realized_pnl_bps, Some(500));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
