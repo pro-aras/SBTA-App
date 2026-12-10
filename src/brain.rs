@@ -2934,22 +2934,28 @@ pub fn render_scoped_turn_state(
     if !snap.recent_decisions.is_empty() {
         lines.push(format!(
             "RecentDecisions: {}",
-            snap.recent_decisions.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_decisions.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
         ));
     }
     if !snap.recent_post_mortems.is_empty() {
         lines.push(format!(
             "RecentLessons: {}",
-            snap.recent_post_mortems.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_post_mortems.iter().take(1).cloned().collect::<Vec<_>>().join(" | ")
         ));
     }
     if !snap.recent_news.is_empty() {
         lines.push(format!(
             "NewsRadar: {}",
-            snap.recent_news.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_news.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
         ));
     }
-    let mems = ledger.list_user_memories(8).unwrap_or_default();
+    let mems: Vec<_> = ledger
+        .list_user_memories(16)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.source != "system_sync")
+        .take(5)
+        .collect();
     if !mems.is_empty() {
         let mem_s: Vec<String> = mems.into_iter().map(|m| format!("{}: {}", m.key, m.value)).collect();
         lines.push(format!("UserPreferences: {}", mem_s.join(" | ")));
@@ -3057,11 +3063,12 @@ fn build_clean_history(
     for m in rows {
         if m.mode == "secret_redacted"
             || m.mode == "off_topic_web"
+            || m.mode == "proactive_companion"
             || m.content.starts_with("Aras AI local model is warming up.")
         {
             continue;
         }
-        let clipped: String = m.content.trim().chars().take(500).collect();
+        let clipped: String = m.content.trim().chars().take(300).collect();
         if clipped.is_empty() {
             continue;
         }
@@ -3077,8 +3084,8 @@ fn build_clean_history(
         }
     }
 
-    if filtered.len() > 20 {
-        let start = filtered.len() - 20;
+    if filtered.len() > 8 {
+        let start = filtered.len() - 8;
         filtered.drain(..start);
     }
     while filtered.first().map(|(r, _)| r.as_str()) == Some("assistant") {

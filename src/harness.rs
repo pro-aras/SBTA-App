@@ -406,7 +406,7 @@ impl QwenHarness {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(180))
             .user_agent("SBTAHarness/3.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
