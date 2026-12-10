@@ -1654,7 +1654,7 @@ impl BrainEngine {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
                 let enable_thinking = thinking_mode == ThinkingMode::Deep;
-                let max_toks = if enable_thinking { 1400 } else { 260 };
+                let max_toks = if enable_thinking { 1400 } else { 340 };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()
                     && !chat_cfg.model_name.trim().is_empty()
@@ -1761,7 +1761,7 @@ impl BrainEngine {
                 let max_toks = if thinking_mode == ThinkingMode::Deep {
                     1400
                 } else {
-                    260
+                    340
                 };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()

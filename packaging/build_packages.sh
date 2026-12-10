@@ -300,11 +300,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Fixed Live Binance Spot API key verification so valid Spot-only keys with withdrawals turned off verify cleanly on the first try",
-    "Removed the validation-bypass toggle and locked trading execution strictly to live-verified 1x Spot keys with withdrawals disabled",
-    "Connecting a Live Official Binance key always keeps trading safely paused until you explicitly confirm activation",
-    "Added automatic two-line API Key and Secret paste splitting and instant wrong-network detection between Live Spot and Testnet",
-    "Includes verified self-evolving Aras AI Gen 3 continuous multi-horizon forecasting (seconds to weeks) and daily 4-source Halal screening"
+    "Added high-intelligence on-device reasoning with Quick Reply and Deep Analysis modes plus instant switching between local AI brains",
+    "Unified live context across Aras AI, Market Memory, and Spot execution so chat understands your active screen, open coin, balances, and compliance state automatically",
+    "Introduced a guided four-step exchange key setup flow with one-click non-compliant coin unwinding and automatic balance reconciliation",
+    "Added built-in public IP change detection with instant Telegram alerts and one-click Chat ID detection so dynamic home connections keep working smoothly",
+    "Replaced floating corner popups with an organized Notification Center separating Important alerts from Settings and Activity"
   ],
   "artifacts": [
     {

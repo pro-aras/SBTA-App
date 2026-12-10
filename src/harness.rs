@@ -3358,12 +3358,38 @@ mod tests {
         assert!(inspect_gguf_header(&bad).is_none());
         let _ = fs::remove_file(&bad);
 
-        let nb = Path::new("/data/SBTA/models/Nanbeige4.3-3B-Q4_K_M.gguf");
-        if nb.is_file() {
-            let meta = inspect_gguf_header(nb).expect("Nanbeige4.3-3B GGUF header must parse");
-            assert_eq!(meta.architecture, "nanbeige");
-            assert_eq!(meta.num_loops, 2);
-            assert!(meta.file_bytes > 2_000_000_000);
-        }
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&4u64.to_le_bytes()); // kv_count
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "nanbeige");
+        push_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "Nanbeige 4.3");
+        push_str(&mut buf, "nanbeige.num_loops");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut buf, "general.file_type");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&15u32.to_le_bytes());
+
+        let synth =
+            std::env::temp_dir().join(format!("sbta_synth_nanbeige_{}.gguf", rand::random::<u64>()));
+        fs::write(&synth, &buf).expect("write synthetic gguf");
+        let meta = inspect_gguf_header(&synth).expect("synthetic Nanbeige GGUF header must parse");
+        assert_eq!(meta.version, 3);
+        assert_eq!(meta.architecture, "nanbeige");
+        assert_eq!(meta.name, "Nanbeige 4.3");
+        assert_eq!(meta.num_loops, 2);
+        assert_eq!(meta.file_type, 15);
+        assert_eq!(meta.file_bytes, buf.len() as u64);
+        let _ = fs::remove_file(&synth);
     }
 }

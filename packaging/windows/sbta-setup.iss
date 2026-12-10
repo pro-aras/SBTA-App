@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.4"
+  #define MyAppVersion "3.2.5"
 #endif
 
 [Setup]
@@ -38,6 +38,7 @@ Source: "..\..\target\release\sbta-live.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "..\..\assets\aras-jepa-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "{tmp}\Nanbeige4.3-3B-Q4_K_M.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "{tmp}\aras-ai-4b-q4_k_m.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\sbta-logo.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,6 +59,9 @@ var
 function HasLocalArasModel(): Boolean;
 begin
   Result :=
+    FileExists(ExpandConstant('{app}\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
+    FileExists(ExpandConstant('{localappdata}\sbta\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
+    FileExists(ExpandConstant('{userappdata}\sbta\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
     FileExists(ExpandConstant('{app}\models\aras-ai-4b-q4_k_m.gguf')) or
     FileExists(ExpandConstant('{localappdata}\sbta\models\aras-ai-4b-q4_k_m.gguf')) or
     FileExists(ExpandConstant('{userappdata}\sbta\models\aras-ai-4b-q4_k_m.gguf')) or
@@ -84,9 +88,9 @@ begin
   if (CurPageID = wpReady) and (not HasLocalArasModel()) then begin
     DownloadPage.Clear;
     DownloadPage.Add(
-      'https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf',
-      'aras-ai-4b-q4_k_m.gguf',
-      '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
+      'https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf',
+      'Nanbeige4.3-3B-Q4_K_M.gguf',
+      ''
     );
     DownloadPage.ShowBaseNameInsteadOfUrl := True;
     DownloadPage.Show;
