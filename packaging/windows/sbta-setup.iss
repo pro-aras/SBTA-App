@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.5"
+  #define MyAppVersion "3.2.6"
 #endif
 
 [Setup]
@@ -88,9 +88,9 @@ begin
   if (CurPageID = wpReady) and (not HasLocalArasModel()) then begin
     DownloadPage.Clear;
     DownloadPage.Add(
-      'https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf',
-      'Nanbeige4.3-3B-Q4_K_M.gguf',
-      ''
+      'https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf',
+      'aras-ai-4b-q4_k_m.gguf',
+      '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
     );
     DownloadPage.ShowBaseNameInsteadOfUrl := True;
     DownloadPage.Show;

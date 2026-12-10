@@ -43,15 +43,17 @@ Your funds never leave your own Binance Spot account. API keys are encrypted loc
 
 - **100% 1x Spot Shariah Discipline:** Strictly direct Spot ownership. Margin, leverage, perpetual futures, short selling, and interest-bearing lending are automatically blocked before any order can be prepared.
 - **Daily Four-Source Shariah Consensus:** Evaluates coins across **SC Malaysia SAC**, **Fasset**, **Sharlife**, and **SharifBot (AAOIFI)**, clearly separating `Compliant`, `Under Review`, and `Excluded` assets with instant cycle controls.
-- **Alive, Private On-Device Aras AI:** Runs completely on your machine with Quick Reply and Deep Analysis reasoning modes, instant switching between local AI brains, unified live awareness of your active screen, open coin, balances, and compliance state, safe dashboard layout customization (with instant Undo), and zero cloud prompts.
+- **Ambient On-Device Aras AI:** Runs privately in the background with zero cloud prompts, surfacing live, zero-wait intelligence across Overview, Shariah Screening, Coin Detail, Performance, Activity, Statement, and Account using your verified balances, open coin, positions, and compliance state.
+- **Buy & Sell Trades Ledger Card:** Dedicated Spot trade history card with side filters, vivid emerald and crimson P&L indicators, plain-English trade rationales, and responsive stacked cards on smaller viewports.
+- **Native Three-Step In-App Updates:** Built-in software updates with live download progress, cryptographic release verification, automatic pre-update backup, and one-click restart.
 - **Public IP Watch & Instant Telegram Alerts:** Automatically monitors your home or office public IP address, offers one-click Telegram Chat ID detection, and sends an immediate alert with your new IP whenever it changes so your Binance API whitelist stays up to date.
 - **Autonomous Finance Management + Optional Manual Caps:** Aras AI can autonomously decide what Halal Spot positions to hold, trim, buy, or park in cash while always obeying immutable Shariah and exchange safety rules. You can switch to Manual Override in **Account** at any time to enforce fixed allocation, reserve, and drawdown ceilings.
 - **Exact Financial Accounting & 354-Day Lunar Zakat:** Separates pure Spot trading performance from personal or card withdrawals with zero rounding drift, tracks your 354-day lunar Hawl cycle against Silver (595g) or Gold (85g) Nisab thresholds (`2.5%` lunar / `2.577%` solar), and calculates charity purification if a held coin changes status.
 - **Unified Self-Evolving Spot Engine:** Operates directly on whatever Binance Spot account you connect (Binance Spot Testnet or Official Binance), verifying strategy updates out-of-sample net of fees, unwinding non-compliant holdings cleanly, and recording every fill directly in your portfolio ledger.
-- **Encrypted Local Vault & Automatic Key Protection:** Exchange credentials stay encrypted on your own device, never leave your computer, and are automatically protected if accidentally pasted into chat.
+- **Encrypted Local Vault & Automatic Key Protection:** Exchange credentials stay encrypted on your own device, never leave your computer, and remain protected locally without ever reaching external servers.
 - **Guided Four-Step Exchange Key Onboarding & Organized Notification Center:** Connect Testnet or Live Binance Spot keys step by step (key validation, operating mode with one-click non-compliant coin unwinding, automatic calibration, and IP alert setup), with an organized Notification Center separating Important alerts from Settings and Activity.
 - **Built-In Device Continuity:** Optional **Keep Computer Awake** (native OS sleep protection that releases cleanly on exit) and hardware-agnostic **Auto Network Recovery** that detects your active network adapter and refreshes stalled connections without rebooting.
-- **Refined Desktop Experience:** Smooth native desktop window controls, Light / Dark / Auto themes, multi-currency conversion, live News Radar (CoinDesk, CoinTelegraph, Decrypt, Binance), and double-verification safety locks for execution controls.
+- **Refined Multi-Device Desktop Experience:** Smooth native desktop window controls, Light / Dark / Auto themes, concentric rounded surfaces, multi-currency conversion, live News Radar (CoinDesk, CoinTelegraph, Decrypt, Binance), and double-verification safety locks for execution controls.
 
 ---
 
@@ -92,7 +94,7 @@ Download the latest signed desktop package from the [SBTA Website](https://shari
 
 ```bash
 sudo apt update
-sudo apt install ./sbta_3.2.5_amd64.deb
+sudo apt install ./sbta_3.2.6_amd64.deb
 ```
 
 Launch **SBTA** from your application menu or run `sbta-live` in a terminal. First launch opens the full-screen guided onboarding wizard automatically.
@@ -105,14 +107,14 @@ For non-Debian Linux distributions or user-only installs without `sudo`:
 
 ```bash
 tar -xzf sbta-linux-x64.tar.gz
-cd sbta-3.2.5-linux-x64
+cd sbta-3.2.6-linux-x64
 ./install-user.sh
 sbta-live
 ```
 
 ### Option 3: Windows Setup Wizard (`.exe`) & macOS Disk Image (`.dmg`)
 
-Native Windows double-click Setup Wizard (`SBTA-3.2.5-Windows-x64-Setup.exe`) and macOS Apple Silicon (`.dmg`) installers are built automatically via the cross-platform GitHub Release pipeline and published on the [GitHub Releases](https://github.com/pro-aras/SBTA-App/releases) page.
+Native Windows double-click Setup Wizard (`SBTA-3.2.6-Windows-x64-Setup.exe`) and macOS (`.dmg`) installers are built automatically via the cross-platform GitHub Release pipeline and published on the [GitHub Releases](https://github.com/pro-aras/SBTA-App/releases) page.
 
 ---
 
@@ -150,8 +152,8 @@ When you are ready to monitor your real Binance Spot portfolio:
 
 - **Zero Cloud Custody:** Your crypto remains inside your own Binance account at all times. SBTA connects directly from your computer to Binance over encrypted TLS.
 - **Encrypted Local Key Vault:** Exchange keys are encrypted on your own computer, never exposed over external networks, and never shared with cloud AI services.
-- **Automatic Credential Protection:** If an API key or secret is accidentally pasted into Aras AI chat, SBTA intercepts and secures it locally before processing.
-- **Verified Software Updates:** Software update checks cryptographically verify release signatures and package integrity before applying updates.
+- **Automatic Credential Protection:** Exchange API keys and secrets are validated locally, stored strictly inside your encrypted local vault, and never sent to external AI services or third-party servers.
+- **Native Three-Step Verified Updates:** Built-in software updates display live download progress, cryptographically verify release signatures and package integrity, create an automatic backup before applying changes, and restart cleanly in one click.
 - **Zero Telemetry & Zero Trackers:** No analytics SDKs, no remote crash reporters, and no external ad trackers.
 
 ---
@@ -200,7 +202,7 @@ Optional headless local web mode: `./target/release/sbta-live --headless --port 
 
 ### Local Inference Runtime & Model Setup (Source Builds)
 
-Prebuilt desktop installers bundle the local inference worker automatically. When building from source, build the inference server binary as `~/.local/bin/sbta-infer` and place the local reasoning GGUF model in `~/.local/share/sbta/models/Nanbeige4.3-3B-Q4_K_M.gguf` (overridable via `SBTA_MODEL_PATH` / `SBTA_MODELS_DIR`).
+Prebuilt desktop installers bundle the local inference worker automatically. When building from source, build the inference server binary as `~/.local/bin/sbta-infer` and place the local reasoning GGUF model in `~/.local/share/sbta/models/aras-ai-4b-q4_k_m.gguf` (overridable via `SBTA_MODEL_PATH` / `SBTA_MODELS_DIR`).
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/llama.cpp.git
@@ -208,8 +210,8 @@ cmake -S llama.cpp -B llama.cpp/build -DLLAMA_CURL=OFF
 cmake --build llama.cpp/build --target llama-server -j
 mkdir -p ~/.local/bin ~/.local/share/sbta/models
 install -m 0755 llama.cpp/build/bin/llama-server ~/.local/bin/sbta-infer
-curl -L -o ~/.local/share/sbta/models/Nanbeige4.3-3B-Q4_K_M.gguf \
-  "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf"
+curl -L -o ~/.local/share/sbta/models/aras-ai-4b-q4_k_m.gguf \
+  "https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf"
 ```
 
 ### Source Layout (`#![forbid(unsafe_code)]`)

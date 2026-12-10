@@ -300,11 +300,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Added high-intelligence on-device reasoning with Quick Reply and Deep Analysis modes plus instant switching between local AI brains",
-    "Unified live context across Aras AI, Market Memory, and Spot execution so chat understands your active screen, open coin, balances, and compliance state automatically",
-    "Introduced a guided four-step exchange key setup flow with one-click non-compliant coin unwinding and automatic balance reconciliation",
-    "Added built-in public IP change detection with instant Telegram alerts and one-click Chat ID detection so dynamic home connections keep working smoothly",
-    "Replaced floating corner popups with an organized Notification Center separating Important alerts from Settings and Activity"
+    "Introduced live ambient Aras AI intelligence across Overview, Shariah Screening, Coin Detail, Performance, Activity, Statement, and Account",
+    "Added a prominent Buy and Sell Trades ledger card with side filters, vivid emerald and crimson P&L, and plain-English trade rationales",
+    "Added native three-step in-app software updates with live download progress, cryptographic verification, automatic backup, and one-click restart",
+    "Streamlined the workspace by replacing the chat drawer with instant, zero-wait background intelligence and unified Aras AI identity",
+    "Refined multi-device responsive alignment, mobile stacked trade cards, and concentric rounded corners across Dark and Light modes"
   ],
   "artifacts": [
     {
