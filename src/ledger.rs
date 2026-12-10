@@ -3109,7 +3109,7 @@ impl LedgerDb {
     }
 
     /// Inserts a non-duplicate notification if no matching `(kind, title)` notification was created
-    /// within `dedup_window_secs` (or remains unresolved with identical message).
+    /// within `dedup_window_secs` while still unresolved (ignoring volatile live price changes in `message`).
     pub fn insert_dedup_notification(
         &self,
         kind: &str,
@@ -3125,9 +3125,9 @@ impl LedgerDb {
         let existing: Option<(String, i64)> = guard
             .query_row(
                 "SELECT created_utc, resolved FROM notifications
-                 WHERE kind = ?1 AND title = ?2 AND message = ?3
+                 WHERE kind = ?1 AND title = ?2
                  ORDER BY id DESC LIMIT 1",
-                params![kind, title, message],
+                params![kind, title],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()

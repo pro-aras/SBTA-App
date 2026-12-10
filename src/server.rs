@@ -809,7 +809,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }
         });
 
-        // Automatic daily 4-source Shariah screening refresh (checks at 20s after boot, then hourly)
+        // Automatic daily live Shariah screening refresh (checks at 20s after boot, then hourly)
         #[cfg(not(test))]
         {
             let st_shariah = Arc::clone(&state);
@@ -2368,7 +2368,7 @@ async fn api_shariah_audit(State(st): State<Arc<AppState>>) -> Response {
             "schedule": audit.schedule,
             "last_audit_iso": audit.last_audit_iso,
             "next_audit_iso": audit.next_audit_iso,
-            "sources": ["SC Malaysia SAC", "Fasset", "Sharlife", "SharifBot AAOIFI"],
+            "sources": ["SC Malaysia SAC", "SharifBot AAOIFI", "Curated Shariah Baseline"],
             "source_notes": notes,
             "tokens": audit.tokens,
             "unwind_log": audit.unwind_log
@@ -2428,7 +2428,7 @@ async fn api_shariah_audit_run(State(st): State<Arc<AppState>>) -> Response {
                 "schedule": audit.schedule,
                 "last_audit_iso": audit.last_audit_iso,
                 "next_audit_iso": audit.next_audit_iso,
-                "sources": ["SC Malaysia SAC", "Fasset", "Sharlife", "SharifBot AAOIFI"],
+                "sources": ["SC Malaysia SAC", "SharifBot AAOIFI", "Curated Shariah Baseline"],
                 "tokens": audit.tokens,
                 "unwind_log": audit.unwind_log
             }))

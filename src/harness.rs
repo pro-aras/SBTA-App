@@ -941,6 +941,20 @@ impl QwenHarness {
                         "Download ended early ({written} of {total_expected} bytes)"
                     ));
                 }
+                if target_filename.eq_ignore_ascii_case(DEFAULT_MODEL_FILENAME) {
+                    let verify_path = part_path.clone();
+                    let sha_res = tokio::task::spawn_blocking(move || {
+                        crate::updater::verify_file_sha256(&verify_path, DEFAULT_MODEL_SHA256)
+                    })
+                    .await
+                    .map_err(|e| format!("Model integrity check task failed: {e}"))?;
+                    if let Err(err) = sha_res {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(format!(
+                            "AI model integrity check failed and partial file was removed: {err}"
+                        ));
+                    }
+                }
                 if final_path.exists() {
                     let _ = fs::remove_file(&final_path);
                 }

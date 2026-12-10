@@ -1580,13 +1580,14 @@ impl SpotEngine {
                 let is_red = red_set.contains(&sym_u) || pos.halal_status.eq_ignore_ascii_case("RED");
                 let val_usd = (pos.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
                 if is_red && pos.qty_sats > 0 && val_usd >= MIN_UNWIND_USD {
+                    let title = format!("Action needed: {sym_u} flagged non-compliant");
                     let msg = format!(
                         "{sym_u} (${val_usd:.2}) is flagged non-compliant under live Shariah screening. All new buys are blocked automatically; review and confirm liquidation manually from the Shariah tab if you wish to sell."
                     );
                     let _ = ledger.insert_dedup_notification(
                         "shariah_red_review",
                         "warn",
-                        "Action needed: non-compliant holding detected",
+                        &title,
                         &msg,
                         24 * 3600,
                     );
