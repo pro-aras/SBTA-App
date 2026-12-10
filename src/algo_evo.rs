@@ -59,7 +59,7 @@ pub const MAX_TOTAL_NODES: usize = 32;
 pub const MIN_REAL_BARS_FOR_WF: usize = 120;
 pub const FEATURE_WARMUP_BARS: usize = 30;
 pub const WALK_FORWARD_FOLDS: usize = 3;
-pub const NULL_PERMUTATIONS: usize = 99;
+pub const NULL_PERMUTATIONS: usize = 199;
 pub const MDL_FREE_NODES: usize = 6;
 pub const MDL_PENALTY_PER_NODE_BPS: f64 = 3.5;
 pub const MIN_OOS_NET_RETURN_BPS: i64 = 25;
@@ -3028,7 +3028,7 @@ impl Default for EvolutionConfig {
             min_oos_trades: 6,
             max_drawdown_bps: MAX_ALLOWED_DRAWDOWN_BPS,
             min_folds_passed: 2,
-            oos_screen_top_k: 4,
+            oos_screen_top_k: 3,
         }
     }
 }
@@ -3239,15 +3239,14 @@ pub fn evolve_archive_on_bundles(
             .map(|c| c.metrics.fitness_score)
             .unwrap_or(f64::NEG_INFINITY);
 
-        let is_bear_niche =
-            active_niche.trend == TrendRegime::Downtrend && m.buy_and_hold_bps <= -150;
+        let is_bear_niche = m.buy_and_hold_bps <= -100;
         let eff_min_trades = if is_bear_niche { 4 } else { cfg.min_oos_trades };
         let economic_hurdle = if is_bear_niche {
             (m.oos_net_return_bps >= MIN_OOS_NET_RETURN_BPS && m.oos_sharpe >= 0.65)
                 || (m.oos_net_return_bps >= -40
                     && m.max_drawdown_bps <= 400
-                    && m.oos_net_return_bps >= m.frozen_twin_bps + 60
-                    && m.oos_net_return_bps >= m.buy_and_hold_bps + 200)
+                    && m.oos_net_return_bps >= m.frozen_twin_bps + 40
+                    && m.oos_net_return_bps >= m.buy_and_hold_bps + 150)
         } else {
             m.oos_net_return_bps >= MIN_OOS_NET_RETURN_BPS && m.oos_sharpe >= 0.65
         };
@@ -4308,7 +4307,7 @@ mod tests {
             min_oos_trades: 6,
             max_drawdown_bps: 800,
             min_folds_passed: 2,
-            oos_screen_top_k: 4,
+            oos_screen_top_k: 3,
         };
 
         // 1. Across multiple pure random-walk series, evolution MUST NOT promote false noise!

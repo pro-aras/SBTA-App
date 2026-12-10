@@ -947,6 +947,9 @@ async fn api_state(State(st): State<Arc<AppState>>) -> Response {
 
 async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>) -> Response {
     let cal = recalibrate_live(&st.ledger, &st.vault, &st.brain).await;
+    if cal.status == "active" {
+        st.ledger.reset_drawdown_hwm_anchor();
+    }
     st.brain
         .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
     st.brain.invalidate_briefing_cache();
@@ -2905,10 +2908,19 @@ async fn api_vault_store(
                 let tickers = fetch_tickers_for_snapshot(binance_snap, is_testnet_prov).await;
                 let fx = st.brain.get_fx_rates(false).await;
                 let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-                if let Ok((pos_n, _)) = st
-                    .ledger
-                    .sync_live_binance_balances(binance_snap, &tickers, usd_to_aed)
-                {
+                let key_fp = format!(
+                    "{}:{}",
+                    res.handle.provider,
+                    res.handle.masked_hint
+                );
+                if let Ok((pos_n, _)) = st.ledger.sync_live_binance_balances_with_origin(
+                    binance_snap,
+                    &tickers,
+                    usd_to_aed,
+                    crate::ledger::SyncOrigin::InitialKeyBind {
+                        key_fingerprint: key_fp,
+                    },
+                ) {
                     let now_iso = Utc::now().to_rfc3339();
                     st.record_auto_sync(
                         true,
@@ -3826,7 +3838,7 @@ async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
     let fx = st.brain.cached_fx_or_default();
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
     match SpotEngine::unwind_all_red_holdings(&st.ledger, &st.vault, &st.brain).await {
-        Ok((unwound, skipped)) => {
+        Ok(report) => {
             st.brain.invalidate_briefing_cache();
             st.broadcast_event(json!({
                 "type": "state_changed",
@@ -3839,9 +3851,12 @@ async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
-                    "unwound_count": unwound.len(),
-                    "unwound": unwound,
-                    "skipped": skipped,
+                    "unwound_count": report.unwound.len(),
+                    "unwound": report.unwound,
+                    "skipped": report.skipped,
+                    "dust_ignored": report.dust_ignored,
+                    "quarantined": report.quarantined,
+                    "total_recovered_usd": report.total_recovered_usd,
                     "status": status,
                     "state": state_json
                 })),

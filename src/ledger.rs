@@ -609,6 +609,21 @@ pub struct EquitySnapshotRow {
     pub net_flow_usd: f64,
 }
 
+#[derive(Debug, Clone)]
+pub enum SyncOrigin {
+    PeriodicPoll,
+    InitialKeyBind { key_fingerprint: String },
+    PostInternalExecution { reason: &'static str },
+}
+
+#[derive(Debug, Clone, Default)]
+struct LedgerFlowTotals {
+    net_deposits: i64,
+    card_outflows: i64,
+    dust_sweeps: i64,
+    realized_trading_pnl: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerformanceSummary {
     pub ok: bool,
@@ -616,12 +631,18 @@ pub struct PerformanceSummary {
     pub twr_pct: f64,
     pub btc_benchmark_pct: f64,
     pub max_drawdown_pct: f64,
+    #[serde(default)]
+    pub active_drawdown_pct: f64,
     pub total_decisions: i64,
     pub total_trades: i64,
     pub blocked_risks: i64,
     pub shariah_compliant_100pct: bool,
     #[serde(default)]
     pub held_red_count: i64,
+    #[serde(default)]
+    pub tradable_held_red_count: i64,
+    #[serde(default)]
+    pub quarantined_or_dust_red_count: i64,
     pub snapshots: Vec<EquitySnapshotRow>,
     pub weekly_summary: String,
 }
@@ -696,7 +717,149 @@ impl LedgerDb {
             conn: Mutex::new(conn),
         };
         db.seed_defaults_if_empty()?;
+        db.repair_full_ledger_sums_if_needed()?;
         Ok(db)
+    }
+
+    /// Idempotent one-time reconciliation upgrade when switching statement/sync sums from
+    /// legacy `LIMIT 200` to full-history SQL aggregation across all `ledger_entries`.
+    /// Preserves exact `0.0000` discrepancy immediately on existing databases and seeds
+    /// `dd_hwm_anchor_ts_iso` for active-era drawdown tracking.
+    fn repair_full_ledger_sums_if_needed(&self) -> Result<(), String> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+
+        let existing_anchor: Option<String> = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'dd_hwm_anchor_ts_iso'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|s: &String| !s.trim().is_empty());
+        if existing_anchor.is_none() {
+            // Anchor active drawdown tracking to the latest calibration or most recent snapshot
+            // so legacy pre-arming drawdowns do not permanently lock live risk breakers.
+            let default_anchor: String = guard
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = 'autonomous_calibration_json'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("updated_at_iso")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| now.clone());
+            let _ = guard.execute(
+                "INSERT INTO app_meta(k, v) VALUES('dd_hwm_anchor_ts_iso', ?1)
+                 ON CONFLICT(k) DO NOTHING",
+                params![default_anchor],
+            );
+        }
+
+        let already_done: String = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'repaired_full_ledger_sums_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if already_done == "1" {
+            return Ok(());
+        }
+
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("full ledger sum migration tx failed: {e}"))?;
+        let cfg = read_config_locked(&tx)?;
+        if cfg.initialized {
+            let entry_cnt: i64 = tx
+                .query_row("SELECT COUNT(*) FROM ledger_entries", [], |r| r.get(0))
+                .unwrap_or(0);
+            if entry_cnt > 200 {
+                let totals = sum_all_ledger_totals_locked(&tx)?;
+                let total_basis_subfils: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(SUM(cost_basis_total_subfils), 0) FROM positions",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let pending_out: i64 = tx
+                    .query_row(
+                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0);
+                let pending_in: i64 = tx
+                    .query_row(
+                        "SELECT v FROM app_meta WHERE k = 'pending_unclassified_inflow_subfils'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0)
+                    .max(0);
+
+                let lhs_after = cfg
+                    .cash_balance_subfils
+                    .saturating_add(total_basis_subfils)
+                    .saturating_sub(cfg.purification_owed_subfils);
+                let rhs_full = cfg
+                    .starting_capital_subfils
+                    .saturating_add(totals.net_deposits)
+                    .saturating_add(totals.realized_trading_pnl)
+                    .saturating_sub(totals.card_outflows)
+                    .saturating_sub(pending_out)
+                    .saturating_add(pending_in)
+                    .saturating_add(totals.dust_sweeps);
+                let delta = lhs_after.saturating_sub(rhs_full);
+                if delta != 0 {
+                    let next_start = cfg.starting_capital_subfils.saturating_add(delta).max(0);
+                    let _ = tx.execute(
+                        "UPDATE account_config SET starting_capital_subfils = ?1 WHERE id = 1",
+                        params![next_start],
+                    );
+                }
+            }
+        }
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('repaired_full_ledger_sums_v1', '1')
+             ON CONFLICT(k) DO UPDATE SET v = '1'",
+            [],
+        );
+        tx.commit()
+            .map_err(|e| format!("full ledger sum migration commit failed: {e}"))?;
+        Ok(())
+    }
+
+    pub fn reset_drawdown_hwm_anchor(&self) {
+        let now = Utc::now().to_rfc3339();
+        let _ = self.set_meta("dd_hwm_anchor_ts_iso", &now);
     }
 
     pub fn db_path(&self) -> &Path {
@@ -1150,25 +1313,12 @@ impl LedgerDb {
         let cfg = read_config_locked(&guard)?;
         let positions = read_positions_locked(&guard)?;
         let entries = read_entries_locked(&guard)?;
+        let totals = sum_all_ledger_totals_locked(&guard)?;
 
-        let mut net_deposits = 0_i64;
-        let mut card_outflows = 0_i64;
-        let mut dust_sweeps = 0_i64;
-        let mut realized_trading_pnl = 0_i64;
-
-        for e in &entries {
-            match e.tx_type.as_str() {
-                "deposit" => net_deposits = net_deposits.saturating_add(e.amount_subfils),
-                "card_spend" | "cash_withdrawal" | "external_transfer" => {
-                    card_outflows = card_outflows.saturating_add(e.amount_subfils)
-                }
-                "dust_sweep" => dust_sweeps = dust_sweeps.saturating_add(e.amount_subfils),
-                _ => {}
-            }
-            if e.layer == "trading" {
-                realized_trading_pnl = realized_trading_pnl.saturating_add(e.pnl_impact_subfils);
-            }
-        }
+        let net_deposits = totals.net_deposits;
+        let card_outflows = totals.card_outflows;
+        let dust_sweeps = totals.dust_sweeps;
+        let realized_trading_pnl = totals.realized_trading_pnl;
 
         let pending_outflow: i64 = guard
             .query_row(
@@ -3426,6 +3576,16 @@ impl LedgerDb {
         tickers: &[LiveTickerRow],
         usd_to_aed: f64,
     ) -> Result<(usize, f64), String> {
+        self.sync_live_binance_balances_with_origin(snap, tickers, usd_to_aed, SyncOrigin::PeriodicPoll)
+    }
+
+    pub fn sync_live_binance_balances_with_origin(
+        &self,
+        snap: &BinanceAccountSnapshot,
+        tickers: &[LiveTickerRow],
+        usd_to_aed: f64,
+        origin: SyncOrigin,
+    ) -> Result<(usize, f64), String> {
         let price_map: HashMap<String, f64> = tickers
             .iter()
             .map(|t| (t.symbol.to_ascii_uppercase(), t.price))
@@ -3651,7 +3811,47 @@ impl LedgerDb {
         }
 
         let mut raw_net_flow_usd = 0.0_f64;
-        if same_network && !prev_raw_assets.is_empty() {
+        let mut any_unpriced_delta = false;
+        let is_post_internal = matches!(origin, SyncOrigin::PostInternalExecution { .. });
+        let is_key_bind_rebaseline = match &origin {
+            SyncOrigin::InitialKeyBind { key_fingerprint } => {
+                let prev_fp: String = tx
+                    .query_row(
+                        "SELECT v FROM app_meta WHERE k = 'active_key_fingerprint'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let _ = tx.execute(
+                    "INSERT INTO app_meta(k, v) VALUES('active_key_fingerprint', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![key_fingerprint],
+                );
+                !same_network || (!key_fingerprint.is_empty() && prev_fp != *key_fingerprint)
+            }
+            _ => false,
+        };
+        let within_recent_internal_exec = {
+            let last_exec_s: String = tx
+                .query_row(
+                    "SELECT v FROM app_meta WHERE k = 'last_internal_exec_iso'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            chrono::DateTime::parse_from_rfc3339(&last_exec_s)
+                .ok()
+                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().abs() <= 180)
+                .unwrap_or(false)
+        };
+
+        if same_network && !prev_raw_assets.is_empty() && !is_post_internal && !is_key_bind_rebaseline {
             let prev_cash_sats = *prev_raw_assets.get(RAW_CASH_ASSET_KEY).unwrap_or(&0);
             let delta_cash_usd =
                 ((cur_cash_sats.saturating_sub(prev_cash_sats)) as f64) / (SATS_PER_UNIT as f64);
@@ -3690,25 +3890,38 @@ impl LedgerDb {
                     .unwrap_or(0.0);
                 if px_usd > 0.0 {
                     sum_coin_delta_usd += ((dq as f64) / (SATS_PER_UNIT as f64)) * px_usd;
+                } else {
+                    any_unpriced_delta = true;
                 }
             }
 
+            let trade_slippage_tol = if within_recent_internal_exec { 0.14 } else { 0.035 };
+            let trade_flat_tol = if within_recent_internal_exec { 12.0 } else { 1.50 };
             let is_internal_trade = delta_cash_usd != 0.0
                 && sum_coin_delta_usd != 0.0
                 && (delta_cash_usd * sum_coin_delta_usd) < 0.0
                 && (delta_cash_usd + sum_coin_delta_usd).abs()
-                    <= 0.035 * delta_cash_usd.abs().max(sum_coin_delta_usd.abs()) + 1.50;
+                    <= trade_slippage_tol * delta_cash_usd.abs().max(sum_coin_delta_usd.abs()) + trade_flat_tol;
 
-            if !is_internal_trade {
-                raw_net_flow_usd = delta_cash_usd + sum_coin_delta_usd;
+            let net_candidate = delta_cash_usd + sum_coin_delta_usd;
+            let recent_exec_residual = within_recent_internal_exec && net_candidate.abs() <= 25.0;
+
+            if !any_unpriced_delta && !is_internal_trade && !recent_exec_residual {
+                raw_net_flow_usd = net_candidate;
             }
         }
 
         let mut confirmed_flow_usd = 0.0_f64;
         let mut awaiting_flow_confirmation = false;
-        let mut should_commit_raw_balances = true;
+        let mut should_commit_raw_balances = !any_unpriced_delta;
 
-        if same_network && !prev_raw_assets.is_empty() && raw_net_flow_usd.abs() >= 1.00 {
+        if same_network
+            && !prev_raw_assets.is_empty()
+            && !is_post_internal
+            && !is_key_bind_rebaseline
+            && !any_unpriced_delta
+            && raw_net_flow_usd.abs() >= 1.00
+        {
             let cur_sign: i8 = if raw_net_flow_usd < 0.0 { -1 } else { 1 };
             let prev_cand: Option<PendingFlowCandidate> = tx
                 .query_row(
@@ -3721,30 +3934,21 @@ impl LedgerDb {
                 .flatten()
                 .and_then(|s| serde_json::from_str::<PendingFlowCandidate>(&s).ok());
 
-            if let Some(c) = prev_cand {
-                if c.network == snap.network && c.sign == cur_sign {
-                    confirmed_flow_usd = raw_net_flow_usd;
-                    let _ = tx.execute(
-                        "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
-                        [],
-                    );
-                } else {
-                    let next_cand = PendingFlowCandidate {
-                        network: snap.network.clone(),
-                        sign: cur_sign,
-                        usd: (raw_net_flow_usd * 100.0).round() / 100.0,
-                        first_seen_iso: now.clone(),
-                    };
-                    if let Ok(js) = serde_json::to_string(&next_cand) {
-                        let _ = tx.execute(
-                            "INSERT INTO app_meta(k, v) VALUES('pending_flow_candidate_json', ?1)
-                             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                            params![js],
-                        );
-                    }
-                    awaiting_flow_confirmation = true;
-                    should_commit_raw_balances = false;
-                }
+            let mag_consistent = prev_cand
+                .as_ref()
+                .map(|c| {
+                    c.network == snap.network
+                        && c.sign == cur_sign
+                        && (raw_net_flow_usd - c.usd).abs() <= (0.25 * c.usd.abs()).max(2.50)
+                })
+                .unwrap_or(false);
+
+            if mag_consistent {
+                confirmed_flow_usd = raw_net_flow_usd;
+                let _ = tx.execute(
+                    "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
+                    [],
+                );
             } else {
                 let next_cand = PendingFlowCandidate {
                     network: snap.network.clone(),
@@ -3762,10 +3966,18 @@ impl LedgerDb {
                 awaiting_flow_confirmation = true;
                 should_commit_raw_balances = false;
             }
-        } else {
+        } else if !any_unpriced_delta {
             let _ = tx.execute(
                 "DELETE FROM app_meta WHERE k = 'pending_flow_candidate_json'",
                 [],
+            );
+        }
+
+        if is_key_bind_rebaseline {
+            let _ = tx.execute(
+                "INSERT INTO app_meta(k, v) VALUES('dd_hwm_anchor_ts_iso', ?1)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![now],
             );
         }
 
@@ -3812,24 +4024,11 @@ impl LedgerDb {
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let existing_entries = read_entries_locked(&tx).unwrap_or_default();
-            let mut e_net_dep = 0_i64;
-            let mut e_card_out = 0_i64;
-            let mut e_dust = 0_i64;
-            let mut e_realized = 0_i64;
-            for e in &existing_entries {
-                match e.tx_type.as_str() {
-                    "deposit" => e_net_dep = e_net_dep.saturating_add(e.amount_subfils),
-                    "card_spend" | "cash_withdrawal" | "external_transfer" => {
-                        e_card_out = e_card_out.saturating_add(e.amount_subfils)
-                    }
-                    "dust_sweep" => e_dust = e_dust.saturating_add(e.amount_subfils),
-                    _ => {}
-                }
-                if e.layer == "trading" {
-                    e_realized = e_realized.saturating_add(e.pnl_impact_subfils);
-                }
-            }
+            let totals = sum_all_ledger_totals_locked(&tx).unwrap_or_default();
+            let e_net_dep = totals.net_deposits;
+            let e_card_out = totals.card_outflows;
+            let e_dust = totals.dust_sweeps;
+            let e_realized = totals.realized_trading_pnl;
             let cur_out: i64 = tx
                 .query_row(
                     "SELECT v FROM app_meta WHERE k = 'pending_unclassified_outflow_subfils'",
@@ -3868,6 +4067,70 @@ impl LedgerDb {
             let exact_gap = lhs_after.saturating_sub(rhs_before);
 
             if confirmed_flow_usd.abs() >= 1.00 {
+                // Self-healing transient bounce guard: if an unresolved opposite-sign mismatch of
+                // matching magnitude arrived within the last 30 minutes, auto-cancel both cleanly
+                // instead of showing contradictory drop + deposit alerts.
+                let opp_kind = if confirmed_flow_subfils < 0 {
+                    "balance_mismatch_inflow"
+                } else {
+                    "balance_mismatch_outflow"
+                };
+                let opp_match: Option<(i64, f64, i64, String)> = tx
+                    .query_row(
+                        "SELECT id, amount_usd, amount_subfils, created_utc
+                         FROM notifications
+                         WHERE kind = ?1 AND resolved = 0
+                         ORDER BY id DESC LIMIT 1",
+                        params![opp_kind],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let bounced_pair = opp_match.and_then(|(nid, n_usd, n_sub, n_iso)| {
+                    let recent = chrono::DateTime::parse_from_rfc3339(&n_iso)
+                        .ok()
+                        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().abs() <= 1800)
+                        .unwrap_or(false);
+                    let mag_match =
+                        (confirmed_flow_usd.abs() - n_usd.abs()).abs() <= (0.25 * n_usd.abs()).max(2.50);
+                    if recent && mag_match {
+                        Some((nid, n_sub))
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some((opp_id, opp_sub)) = bounced_pair {
+                    let _ = tx.execute(
+                        "UPDATE notifications
+                         SET resolved = 1, read = 1, requires_prompt = 0,
+                             resolution_kind = 'auto_reconciled_transient_bounce',
+                             resolution_note = 'Self-healed equal-and-opposite exchange snapshot bounce automatically.'
+                         WHERE id = ?1",
+                        params![opp_id],
+                    );
+                    let residual_gap = if confirmed_flow_subfils < 0 {
+                        let next_in = cur_in.saturating_sub(opp_sub).max(0);
+                        let _ = tx.execute(
+                            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', ?1)
+                             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            params![next_in.to_string()],
+                        );
+                        exact_gap.saturating_add(cur_in.saturating_sub(next_in))
+                    } else {
+                        let next_out = cur_out.saturating_sub(opp_sub).max(0);
+                        let _ = tx.execute(
+                            "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_outflow_subfils', ?1)
+                             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                            params![next_out.to_string()],
+                        );
+                        exact_gap.saturating_sub(cur_out.saturating_sub(next_out))
+                    };
+                    if residual_gap != 0 {
+                        starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
+                    }
+                } else {
                 let abs_sub = confirmed_flow_subfils.abs();
                 let abs_usd = (confirmed_flow_usd.abs() * 100.0).round() / 100.0;
                 let residual_gap = if confirmed_flow_subfils < 0 {
@@ -3909,6 +4172,7 @@ impl LedgerDb {
                 };
                 if residual_gap != 0 {
                     starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
+                }
                 }
             } else if exact_gap != 0 {
                 starting_cap = prev_start_subfils.saturating_add(exact_gap).max(0);
@@ -4111,10 +4375,10 @@ impl LedgerDb {
         let mut stmt = guard
             .prepare(
                 "SELECT id, ts_iso, equity_usd, btc_price_usd, net_flow_usd
-                 FROM equity_snapshots ORDER BY id ASC LIMIT 200",
+                 FROM equity_snapshots ORDER BY id ASC",
             )
             .map_err(|e| format!("prepare equity_snapshots failed: {e}"))?;
-        let snapshots = stmt
+        let all_snapshots = stmt
             .query_map([], |r| {
                 Ok(EquitySnapshotRow {
                     id: r.get(0)?,
@@ -4145,22 +4409,51 @@ impl LedgerDb {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let held_red_count: i64 = guard
+        let now_iso = Utc::now().to_rfc3339();
+        let total_red_rows: i64 = guard
             .query_row(
-                "SELECT COUNT(*) FROM positions
-                 WHERE qty_sats > 0
-                   AND UPPER(halal_status) = 'RED'
-                   AND ((CAST(qty_sats AS REAL) * CAST(market_price_subfils AS REAL)) / 100000000.0) >= 180000.0",
+                "SELECT COUNT(*) FROM positions WHERE qty_sats > 0 AND UPPER(halal_status) = 'RED'",
                 [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let tradable_held_red_count: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM positions p
+                 WHERE p.qty_sats > 0
+                   AND UPPER(p.halal_status) = 'RED'
+                   AND ((CAST(p.qty_sats AS REAL) * CAST(p.market_price_subfils AS REAL)) / 100000000.0) >= 180000.0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM symbol_cooldowns c
+                       WHERE c.symbol = p.symbol
+                         AND c.cooldown_until_iso > ?1
+                         AND (c.reason LIKE '%SYMBOL_NOT_TRADING%' OR c.reason LIKE '%BELOW_MIN%' OR c.reason LIKE '%LOT_SIZE%' OR c.reason LIKE '%NOTIONAL%')
+                   )",
+                params![now_iso],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let quarantined_or_dust_red_count = (total_red_rows - tradable_held_red_count).max(0);
+        let held_red_count = tradable_held_red_count;
         let shariah_compliant_100pct = held_red_count == 0;
+
+        let anchor_iso: String = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'dd_hwm_anchor_ts_iso'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
 
         let mut twr_mult = 1.0_f64;
         let mut peak_mult = 1.0_f64;
         let mut max_dd = 0.0_f64;
-        for w in snapshots.windows(2) {
+        let mut active_peak_mult: Option<f64> = None;
+        let mut active_dd = 0.0_f64;
+        for w in all_snapshots.windows(2) {
             let prev_eq = w[0].equity_usd;
             if prev_eq > 0.0 {
                 let step_r = (w[1].equity_usd - w[1].net_flow_usd) / prev_eq;
@@ -4173,23 +4466,37 @@ impl LedgerDb {
                     if dd > max_dd {
                         max_dd = dd;
                     }
+                    if anchor_iso.is_empty() || w[1].ts_iso >= anchor_iso {
+                        let ap = active_peak_mult.map(|p| p.max(twr_mult)).unwrap_or(twr_mult);
+                        active_peak_mult = Some(ap);
+                        active_dd = ((ap - twr_mult) / ap * 100.0).max(0.0);
+                    }
                 }
             }
         }
         let twr_pct = (twr_mult - 1.0) * 100.0;
-        let btc_benchmark_pct = if snapshots.len() >= 2
-            && snapshots[0].btc_price_usd > 0.0
-            && snapshots[snapshots.len() - 1].btc_price_usd > 0.0
+        let btc_benchmark_pct = if all_snapshots.len() >= 2
+            && all_snapshots[0].btc_price_usd > 0.0
+            && all_snapshots[all_snapshots.len() - 1].btc_price_usd > 0.0
         {
-            ((snapshots[snapshots.len() - 1].btc_price_usd / snapshots[0].btc_price_usd) - 1.0)
+            ((all_snapshots[all_snapshots.len() - 1].btc_price_usd / all_snapshots[0].btc_price_usd)
+                - 1.0)
                 * 100.0
         } else {
             0.0
         };
 
-        let has_history = snapshots.len() >= 2;
+        let total_snap_count = all_snapshots.len();
+        let has_history = total_snap_count >= 2;
+        let snapshots = downsample_equity_snapshots(&all_snapshots, 360);
         let compliance_phrase = if shariah_compliant_100pct {
-            "100% Spot-only Shariah compliant".to_string()
+            if quarantined_or_dust_red_count > 0 {
+                format!(
+                    "100% Spot-only Shariah compliant ({quarantined_or_dust_red_count} sub-$5/halted dust excluded)"
+                )
+            } else {
+                "100% Spot-only Shariah compliant".to_string()
+            }
         } else {
             format!("{held_red_count} non-compliant holding(s) pending unwind")
         };
@@ -4198,11 +4505,12 @@ impl LedgerDb {
                 .to_string()
         } else {
             format!(
-                "Verified flow-adjusted return is {:+.2}% vs BTC {:+.2}% across {} snapshots (max drawdown {:.2}%, {} decisions logged, {}).",
+                "Verified flow-adjusted return is {:+.2}% vs BTC {:+.2}% across {} snapshots (max drawdown {:.2}%, active drawdown {:.2}%, {} decisions logged, {}).",
                 twr_pct,
                 btc_benchmark_pct,
-                snapshots.len(),
+                total_snap_count,
                 max_dd,
+                active_dd,
                 total_decisions,
                 compliance_phrase
             )
@@ -4214,11 +4522,14 @@ impl LedgerDb {
             twr_pct: (twr_pct * 100.0).round() / 100.0,
             btc_benchmark_pct: (btc_benchmark_pct * 100.0).round() / 100.0,
             max_drawdown_pct: (max_dd * 100.0).round() / 100.0,
+            active_drawdown_pct: (active_dd * 100.0).round() / 100.0,
             total_decisions,
             total_trades,
             blocked_risks,
             shariah_compliant_100pct,
             held_red_count,
+            tradable_held_red_count,
+            quarantined_or_dust_red_count,
             snapshots,
             weekly_summary,
         })
@@ -4619,6 +4930,11 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![now],
+        );
         adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), qty_sats, -spent_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
@@ -4722,6 +5038,11 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![now],
+        );
         adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), -qty_sold, net_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
@@ -4778,11 +5099,21 @@ impl LedgerDb {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let (qty_sats, cost_basis) = pos.unwrap_or((
-            (sold_base_qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64,
-            exit_proceeds,
-        ));
-        let net_delta = exit_proceeds.saturating_sub(cost_basis);
+        let req_qty_sats = (sold_base_qty.max(0.0) * SATS_PER_UNIT as f64).round() as i64;
+        let (old_qty, old_cost) = pos.unwrap_or((req_qty_sats.max(1), exit_proceeds));
+        let qty_sold = if req_qty_sats > 0 {
+            req_qty_sats.min(old_qty).max(0)
+        } else {
+            old_qty
+        };
+        let basis_sold = if qty_sold >= old_qty || old_qty <= 0 {
+            old_cost
+        } else {
+            ((old_cost as i128 * qty_sold as i128) / (old_qty as i128)) as i64
+        };
+        let new_qty = old_qty.saturating_sub(qty_sold);
+        let new_cost = old_cost.saturating_sub(basis_sold);
+        let net_delta = exit_proceeds.saturating_sub(basis_sold);
         let (outcome, purification_routed, trading_pnl_impact, summary) = if net_delta > 0 {
             (
                 "impure_gain_purified".to_string(),
@@ -4790,9 +5121,9 @@ impl LedgerDb {
                 0_i64,
                 format!(
                     "Unwound non-compliant {sym} ({}) for {} AED (basis {} AED); routed {} AED impure gain to purification. {}",
-                    format_sats(qty_sats),
+                    format_sats(qty_sold),
                     format_subfils(exit_proceeds),
-                    format_subfils(cost_basis),
+                    format_subfils(basis_sold),
                     format_subfils(net_delta),
                     reason
                 ),
@@ -4804,18 +5135,26 @@ impl LedgerDb {
                 net_delta,
                 format!(
                     "Unwound non-compliant {sym} ({}) for {} AED (basis {} AED); accepted capital loss ({} AED) with 0.0000 AED purification owed. {}",
-                    format_sats(qty_sats),
+                    format_sats(qty_sold),
                     format_subfils(exit_proceeds),
-                    format_subfils(cost_basis),
+                    format_subfils(basis_sold),
                     format_subfils(net_delta),
                     reason
                 ),
             )
         };
 
-        tx.execute("DELETE FROM positions WHERE symbol = ?1", params![sym])
+        if new_qty == 0 {
+            tx.execute("DELETE FROM positions WHERE symbol = ?1", params![sym])
+                .map_err(|e| e.to_string())?;
+            let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![sym]);
+        } else {
+            tx.execute(
+                "UPDATE positions SET qty_sats = ?1, cost_basis_total_subfils = ?2 WHERE symbol = ?3",
+                params![new_qty, new_cost, sym],
+            )
             .map_err(|e| e.to_string())?;
-        let _ = tx.execute("DELETE FROM position_meta WHERE symbol = ?1", params![sym]);
+        }
         tx.execute(
             "UPDATE account_config
              SET cash_balance_subfils = cash_balance_subfils + ?1,
@@ -4827,7 +5166,7 @@ impl LedgerDb {
         tx.execute(
             "INSERT INTO ledger_entries(ts_iso, layer, tx_type, symbol, qty_sats, amount_subfils, fee_subfils, pnl_impact_subfils, note)
              VALUES (?1, 'trading', 'compliance_unwind', ?2, ?3, ?4, 0, ?5, ?6)",
-            params![now, sym, qty_sats, exit_proceeds, trading_pnl_impact, summary],
+            params![now, sym, qty_sold, exit_proceeds, trading_pnl_impact, summary],
         )
         .map_err(|e| e.to_string())?;
         tx.execute(
@@ -4839,8 +5178,8 @@ impl LedgerDb {
             params![
                 now,
                 sym,
-                qty_sats,
-                cost_basis,
+                qty_sold,
+                basis_sold,
                 exit_proceeds,
                 net_delta,
                 outcome,
@@ -4850,7 +5189,12 @@ impl LedgerDb {
         )
         .map_err(|e| e.to_string())?;
         let id = tx.last_insert_rowid();
-        adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), -qty_sats, net_quote_usd.max(0.0), &now);
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![now],
+        );
+        adjust_raw_exchange_balance_locked(&tx, &base_asset(&sym), -qty_sold, net_quote_usd.max(0.0), &now);
         tx.commit().map_err(|e| e.to_string())?;
 
         Ok(UnwindEvent {
@@ -4858,10 +5202,10 @@ impl LedgerDb {
             ts_iso: now,
             symbol: sym,
             open_buys_cancelled: 0,
-            exited_qty_sats: qty_sats,
-            exited_qty_fmt: format_sats(qty_sats),
-            cost_basis_subfils: cost_basis,
-            cost_basis_aed: format_subfils(cost_basis),
+            exited_qty_sats: qty_sold,
+            exited_qty_fmt: format_sats(qty_sold),
+            cost_basis_subfils: basis_sold,
+            cost_basis_aed: format_subfils(basis_sold),
             exit_proceeds_subfils: exit_proceeds,
             exit_proceeds_aed: format_subfils(exit_proceeds),
             net_delta_subfils: net_delta,
@@ -5901,6 +6245,75 @@ fn read_entries_locked(conn: &Connection) -> Result<Vec<LedgerEntryView>, String
     Ok(rows)
 }
 
+fn sum_all_ledger_totals_locked(conn: &Connection) -> Result<LedgerFlowTotals, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT tx_type, layer, COALESCE(SUM(amount_subfils), 0), COALESCE(SUM(pnl_impact_subfils), 0)
+             FROM ledger_entries
+             GROUP BY tx_type, layer",
+        )
+        .map_err(|e| format!("prepare ledger_entries sum failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|e| format!("query ledger_entries sum failed: {e}"))?;
+
+    let mut out = LedgerFlowTotals::default();
+    for row in rows.flatten() {
+        let (tx_type, layer, sum_amt, sum_pnl) = row;
+        match tx_type.as_str() {
+            "deposit" => out.net_deposits = out.net_deposits.saturating_add(sum_amt),
+            "card_spend" | "cash_withdrawal" | "external_transfer" => {
+                out.card_outflows = out.card_outflows.saturating_add(sum_amt)
+            }
+            "dust_sweep" => out.dust_sweeps = out.dust_sweeps.saturating_add(sum_amt),
+            _ => {}
+        }
+        if layer == "trading" {
+            out.realized_trading_pnl = out.realized_trading_pnl.saturating_add(sum_pnl);
+        }
+    }
+    Ok(out)
+}
+
+fn downsample_equity_snapshots(
+    all: &[EquitySnapshotRow],
+    max_points: usize,
+) -> Vec<EquitySnapshotRow> {
+    let n = all.len();
+    if n <= max_points || max_points < 4 {
+        return all.to_vec();
+    }
+    let mut keep = std::collections::BTreeSet::new();
+    keep.insert(0usize);
+    keep.insert(n - 1);
+    let mut max_idx = 0usize;
+    let mut min_idx = 0usize;
+    for (i, s) in all.iter().enumerate() {
+        if s.equity_usd > all[max_idx].equity_usd {
+            max_idx = i;
+        }
+        if s.equity_usd < all[min_idx].equity_usd {
+            min_idx = i;
+        }
+    }
+    keep.insert(max_idx);
+    keep.insert(min_idx);
+    let step = (n - 1) as f64 / (max_points.saturating_sub(4).max(2) as f64);
+    let mut pos = 0.0_f64;
+    while (pos.round() as usize) < n {
+        keep.insert(pos.round() as usize);
+        pos += step;
+    }
+    keep.into_iter().map(|i| all[i].clone()).collect()
+}
+
 fn resolve_amount_subfils(req: &LedgerEntryRequest) -> Result<i64, String> {
     match (req.amount_subfils, req.amount_aed.as_deref()) {
         (Some(v), _) => Ok(v),
@@ -6447,6 +6860,118 @@ mod tests {
         db.update_jepa_hypothesis_probation(hyps[0].id, 12, 1.75, "demoted")?;
         let hyps2 = db.list_jepa_hypotheses(10)?;
         assert_eq!(hyps2[0].status, "demoted");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn full_history_sums_partial_red_unwind_and_post_exec_sync_stay_zero_discrepancy() -> Result<(), String> {
+        use crate::binance::{BinanceAccountSnapshot, BinanceBalanceRow, LiveTickerRow};
+
+        let dir = std::env::temp_dir().join(format!("sbta_stage1_integrity_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        let mk_snap = |bals: Vec<(&str, &str)>| BinanceAccountSnapshot {
+            ok: true,
+            network: "binance_testnet".to_string(),
+            base_url: "https://testnet.binance.vision".to_string(),
+            can_trade: true,
+            account_type: "SPOT".to_string(),
+            is_spot_account: true,
+            spot_only: true,
+            withdrawals_disabled: true,
+            test_order_verified: true,
+            server_time_ms: 1_764_690_000_000,
+            balances: bals
+                .into_iter()
+                .map(|(a, f)| BinanceBalanceRow {
+                    asset: a.to_string(),
+                    free: f.to_string(),
+                    locked: "0.0".to_string(),
+                })
+                .collect(),
+            note: "test".to_string(),
+        };
+        let mk_tick = |sym: &str, px: f64| LiveTickerRow {
+            symbol: sym.to_string(),
+            price: px,
+            change_24h_pct: 0.0,
+        };
+
+        // 1. Bind key with USDT + a RED coin (AAVE)
+        db.sync_live_binance_balances_with_origin(
+            &mk_snap(vec![("USDT", "10000.0"), ("AAVE", "10.35")]),
+            &[mk_tick("AAVEUSDT", 100.0)],
+            3.6725,
+            SyncOrigin::InitialKeyBind {
+                key_fingerprint: "binance_testnet:abcd...1234".to_string(),
+            },
+        )?;
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 2. Partial lot-size RED unwind (sells 10.0 out of 10.35, leaving 0.35 dust on Binance, with 5% slippage)
+        let ev = db.record_executed_compliance_unwind("AAVEUSDT", 10.0, 950.0, 3.6725, "test unwind")?;
+        assert_eq!(ev.exited_qty_sats, 10 * SATS_PER_UNIT);
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 3. Post-execution sync sees exact remaining 0.35 AAVE dust + 10950 USDT -> ZERO false mismatch alerts!
+        db.sync_live_binance_balances_with_origin(
+            &mk_snap(vec![("USDT", "10950.0"), ("AAVE", "0.35")]),
+            &[mk_tick("AAVEUSDT", 100.0)],
+            3.6725,
+            SyncOrigin::PostInternalExecution {
+                reason: "shariah_red_unwind",
+            },
+        )?;
+        // Follow-up periodic polls must ALSO stay clean (0 false gap notifications)
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "10950.0"), ("AAVE", "0.35")]),
+            &[mk_tick("AAVEUSDT", 100.0)],
+            3.6725,
+        )?;
+        db.sync_live_binance_balances(
+            &mk_snap(vec![("USDT", "10950.0"), ("AAVE", "0.35")]),
+            &[mk_tick("AAVEUSDT", 100.0)],
+            3.6725,
+        )?;
+        assert!(
+            db.list_notifications(10)?.is_empty(),
+            "Partial lot-size RED unwind followed by sync must NEVER trigger false balance alerts"
+        );
+        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+
+        // 4. Verify >220 ledger entries still sum across ALL rows (no LIMIT 200 truncation)
+        for i in 0..220 {
+            let _ = db.record_executed_spot_buy(
+                "BTCUSDT",
+                0.001,
+                100.0,
+                0.10,
+                100_000.0,
+                3.6725,
+                200,
+                400,
+                &format!("buy {i}"),
+            )?;
+            let _ = db.record_executed_spot_sell(
+                "BTCUSDT",
+                0.001,
+                101.0,
+                0.10,
+                101_000.0,
+                3.6725,
+                &format!("sell {i}"),
+            )?;
+        }
+        let st_many = db.compute_statement()?;
+        assert_eq!(st_many.reconciliation.discrepancy_subfils, 0);
+        // Net realized across 220 * +$0.80 (~2.938 AED) - $50 unwind loss (~-183.6 AED) = ~+462 AED (> 400 AED)
+        assert!(
+            st_many.reconciliation.trading_pnl_subfils > 4_000_000,
+            "Expected full 440-entry realized P&L without LIMIT 200 truncation, got {}",
+            st_many.reconciliation.trading_pnl_aed
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

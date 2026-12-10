@@ -136,6 +136,9 @@ pub struct BrainEngine {
     http: reqwest::Client,
     cmm: Mutex<CmmEngine>,
     cmm_hydrated: AtomicBool,
+    last_cmm_signals: Mutex<HashMap<String, CmmStepSignal>>,
+    last_jepa_decisions: Mutex<HashMap<String, CounterfactualDecision>>,
+    last_cycle_blocks: Mutex<HashMap<String, String>>,
     jepa: Mutex<JepaEngine>,
     jepa_hydrated: AtomicBool,
     cached_news: Mutex<Option<CachedNews>>,
@@ -157,6 +160,9 @@ impl BrainEngine {
             http,
             cmm: Mutex::new(CmmEngine::load_default()),
             cmm_hydrated: AtomicBool::new(false),
+            last_cmm_signals: Mutex::new(HashMap::new()),
+            last_jepa_decisions: Mutex::new(HashMap::new()),
+            last_cycle_blocks: Mutex::new(HashMap::new()),
             jepa: Mutex::new(JepaEngine::load_default()),
             jepa_hydrated: AtomicBool::new(false),
             cached_news: Mutex::new(None),
@@ -213,33 +219,86 @@ impl BrainEngine {
         symbol: &str,
         obs_seq: &[[f32; 12]],
     ) -> Option<CmmStepSignal> {
+        self.step_cmm_symbol_bars_dedup(ledger, symbol, obs_seq, 0)
+    }
+
+    /// Bar-timestamp-deduplicated CMM step: avoids stepping 6x/hour on the same 1h bar while
+    /// keeping live per-symbol `CmmStepSignal` cached in RAM for `EcosystemBus` and chat.
+    pub fn step_cmm_symbol_bars_dedup(
+        &self,
+        ledger: &LedgerDb,
+        symbol: &str,
+        obs_seq: &[[f32; 12]],
+        latest_bar_ts_ms: i64,
+    ) -> Option<CmmStepSignal> {
         if obs_seq.is_empty() {
             return None;
         }
         self.ensure_cmm_hydrated(ledger);
-        let (sig, states_snapshot) = {
+        let sym_u = symbol.to_ascii_uppercase();
+        let (sig, dirty, states_snapshot) = {
             let mut guard = self.cmm.lock().ok()?;
             if !guard.is_trained() {
                 return None;
             }
-            let sym_u = symbol.to_ascii_uppercase();
-            let already_steps = guard
-                .export_states()
-                .get(&sym_u)
-                .map(|s| s.step_count)
-                .unwrap_or(0);
-            let mut last_sig = None;
-            if already_steps == 0 {
-                for obs in obs_seq {
-                    last_sig = guard.step_symbol(&sym_u, obs);
-                }
-            } else if let Some(obs) = obs_seq.last() {
-                last_sig = guard.step_symbol(&sym_u, obs);
-            }
-            (last_sig, guard.export_states())
+            let (s, stepped) = guard.step_symbol_dedup(&sym_u, obs_seq, latest_bar_ts_ms)?;
+            let snap = if stepped {
+                Some(guard.export_states())
+            } else {
+                None
+            };
+            (s, stepped, snap)
         };
-        let _ = ledger.save_cmm_states(&states_snapshot);
-        sig
+        if let Ok(mut map) = self.last_cmm_signals.lock() {
+            map.insert(sym_u, sig.clone());
+        }
+        if dirty {
+            if let Some(states) = states_snapshot {
+                let _ = ledger.save_cmm_states(&states);
+            }
+        }
+        Some(sig)
+    }
+
+    pub fn latest_cmm_signals(&self, ledger: &LedgerDb) -> HashMap<String, CmmStepSignal> {
+        self.ensure_cmm_hydrated(ledger);
+        let mut out = self
+            .cmm
+            .lock()
+            .map(|g| g.cached_signals())
+            .unwrap_or_default();
+        if let Ok(map) = self.last_cmm_signals.lock() {
+            for (k, v) in map.iter() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
+    }
+
+    pub fn record_jepa_symbol_decision(&self, dec: &CounterfactualDecision) {
+        if let Ok(mut map) = self.last_jepa_decisions.lock() {
+            map.insert(dec.symbol.to_ascii_uppercase(), dec.clone());
+        }
+    }
+
+    pub fn latest_jepa_decisions(&self) -> HashMap<String, CounterfactualDecision> {
+        self.last_jepa_decisions
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn replace_cycle_block_reasons(&self, blocks: HashMap<String, String>) {
+        if let Ok(mut map) = self.last_cycle_blocks.lock() {
+            *map = blocks;
+        }
+    }
+
+    pub fn latest_cycle_block_reasons(&self) -> HashMap<String, String> {
+        self.last_cycle_blocks
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     fn ensure_jepa_hydrated(&self, ledger: &LedgerDb) {
@@ -2925,16 +2984,28 @@ mod tests {
 }
 
 fn compute_hydrated_jepa_rmse(episodes: &[crate::ledger::JepaEfferenceEpisodeRow]) -> Option<f64> {
-    let valid: Vec<&crate::ledger::JepaEfferenceEpisodeRow> = episodes
+    let valid_all: Vec<&crate::ledger::JepaEfferenceEpisodeRow> = episodes
         .iter()
         .rev()
         .filter(|ep| ep.resolved && !(ep.realized_net_bps == 0 && ep.symbol.ends_with("BUSDT")))
         .collect();
-    if valid.len() < 4 {
+    if valid_all.len() < 4 {
         return None;
     }
+    // Prefer exposed active episodes (HOLD/BUY/TRIM/EXIT) so zero-error WAIT_CASH episodes
+    // do not artificially depress exposed forecast uncertainty; fall back to all valid when < 4.
+    let exposed: Vec<&crate::ledger::JepaEfferenceEpisodeRow> = valid_all
+        .iter()
+        .copied()
+        .filter(|ep| !ep.chosen_action.eq_ignore_ascii_case("WAIT_CASH"))
+        .collect();
+    let sample = if exposed.len() >= 4 {
+        &exposed
+    } else {
+        &valid_all
+    };
     let mut rmse = 65.0_f64;
-    for ep in valid {
+    for ep in sample {
         let err = ((ep.realized_net_bps - ep.pred_ret_bps) as f64)
             .abs()
             .min(450.0);

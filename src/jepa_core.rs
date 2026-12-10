@@ -3213,9 +3213,9 @@ pub fn train_jepa_weights(
             let ret_end = (d + 1) * PRED_HID_DIM;
             adam_step(&mut weights.predictor.w1, &g_pw1, &mut m_pw1, &mut v_pw1, lr_decay, 2.0e-3, step_t);
             adam_step(&mut weights.predictor.b1, &g_pb1, &mut m_pb1, &mut v_pb1, lr_decay, 0.0, step_t);
-            // Rows 0..48 (delta_z world model): light wd=8e-4; Row 48 (return head): Grinold-Kahn Gauss-Markov ridge wd=7.1 + zero intercept; Rows 49..51 (dd/sigma): wd=8e-4
+            // Rows 0..48 (delta_z world model): light wd=8e-4; Row 48 (return head): calibrated ridge wd=2.5e-2 (prevents collapse while maintaining shrinkage) + zero intercept; Rows 49..51 (dd/sigma): wd=8e-4
             adam_step(&mut weights.predictor.w2[..lat_end], &g_pw2[..lat_end], &mut m_pw2[..lat_end], &mut v_pw2[..lat_end], lr_decay, 8.0e-4, step_t);
-            adam_step(&mut weights.predictor.w2[lat_end..ret_end], &g_pw2[lat_end..ret_end], &mut m_pw2[lat_end..ret_end], &mut v_pw2[lat_end..ret_end], lr_decay * 0.50, 7.1, step_t);
+            adam_step(&mut weights.predictor.w2[lat_end..ret_end], &g_pw2[lat_end..ret_end], &mut m_pw2[lat_end..ret_end], &mut v_pw2[lat_end..ret_end], lr_decay * 0.85, 2.5e-2, step_t);
             adam_step(&mut weights.predictor.w2[ret_end..], &g_pw2[ret_end..], &mut m_pw2[ret_end..], &mut v_pw2[ret_end..], lr_decay, 8.0e-4, step_t);
             adam_step(&mut weights.predictor.b2[..d], &g_pb2[..d], &mut m_pb2[..d], &mut v_pb2[..d], lr_decay, 0.0, step_t);
             weights.predictor.b2[d] = 0.0;
@@ -4068,6 +4068,122 @@ pub fn verify_shadow_and_promote_multiscale(
             }
         }
         (shadow, shadow_hyps, newly_added_hyps)
+    } else if incumbent.trained && !candidate_hyps.is_empty() {
+        // Independent hypothesis falsification on incumbent weights: valid causal hypotheses
+        // should not be permanently trapped waiting for a neural weight promotion if they
+        // independently beat incumbent OOS net by >= +3 bps with Holm-Bonferroni p_holm < 0.05.
+        let mut inc_hyps = clean_active_hyps.clone();
+        let eval_inc_with = |hyps_eval: &[CausalHypothesis]| {
+            let mut nets = Vec::new();
+            let mut dds = Vec::new();
+            let mut trades = 0usize;
+            let mut p_series: Vec<PairHoldoutSeries> = Vec::with_capacity(panel.len());
+            for (sym, bars) in panel {
+                let mut s_pos = Vec::new();
+                let mut s_ret1 = Vec::new();
+                let mut s_p4 = Vec::new();
+                let mut s_r4 = Vec::new();
+                let mut s_pdd4 = Vec::new();
+                let mut s_rdd4 = Vec::new();
+                for f in 0..3 {
+                    let fs = holdout_start + f * fold_len;
+                    let fe = if f == 2 {
+                        holdout_end
+                    } else {
+                        (fs + fold_len).min(holdout_end)
+                    };
+                    if fe <= fs + 16 {
+                        continue;
+                    }
+                    let st = simulate_jepa_on_window(
+                        incumbent,
+                        sym,
+                        bars,
+                        btc_bars,
+                        &panel_refs,
+                        fs,
+                        fe,
+                        hyps_eval,
+                    );
+                    nets.push(st.net_bps);
+                    dds.push(st.max_dd_bps);
+                    trades += st.trades;
+                    s_pos.extend(st.bar_positions);
+                    s_ret1.extend(st.bar_returns);
+                    s_p4.extend(st.pred_4h_bps);
+                    s_r4.extend(st.real_4h_bps);
+                    s_pdd4.extend(st.pred_dd_4h_bps);
+                    s_rdd4.extend(st.real_dd_4h_bps);
+                }
+                p_series.push(PairHoldoutSeries {
+                    pos: s_pos,
+                    ret1: s_ret1,
+                    p4: s_p4,
+                    r4: s_r4,
+                    p_dd4: s_pdd4,
+                    r_dd4: s_rdd4,
+                });
+            }
+            (
+                mean(&nets),
+                dds.iter().copied().fold(0.0_f64, f64::max),
+                trades,
+                p_series,
+            )
+        };
+        let (mut cur_inc_oos, mut cur_inc_dd, _, _) = eval_inc_with(&inc_hyps);
+        let valid_cands: Vec<&CausalHypothesis> = candidate_hyps
+            .iter()
+            .filter(|ch| {
+                ch.is_domain_valid()
+                    && !inc_hyps.iter().any(|h| {
+                        h.factor == ch.factor && h.regime_idx == ch.regime_idx && h.op == ch.op
+                    })
+            })
+            .collect();
+        let m_hyp = valid_cands.len().max(1) as f64;
+        let mut inc_added = 0usize;
+        for ch in valid_cands {
+            let mut trial = inc_hyps.clone();
+            let mut active_copy = ch.clone();
+            active_copy.status = "active".to_string();
+            trial.push(active_copy.clone());
+            let (t_oos, t_dd, t_trades, t_series) = eval_inc_with(&trial);
+            let gain = t_oos - cur_inc_oos;
+            if gain >= 3.0 && t_dd <= cur_inc_dd + 3.0 && t_trades >= 2 {
+                let min_len = t_series
+                    .iter()
+                    .map(|s| s.pos.len().min(s.ret1.len()))
+                    .min()
+                    .unwrap_or(0);
+                let p_raw = if min_len > 48 {
+                    let min_sh = 24usize.min(min_len / 4).max(4);
+                    let max_sh = min_len.saturating_sub(min_sh).max(min_sh + 1);
+                    let obs_net = eval_panel_shifted_exposure(&t_series, 0);
+                    let mut ex = 0usize;
+                    for _ in 0..n_shifts {
+                        let sh =
+                            min_sh + null_rng.gen_range_usize(max_sh.saturating_sub(min_sh).max(1));
+                        if eval_panel_shifted_exposure(&t_series, sh) >= obs_net {
+                            ex += 1;
+                        }
+                    }
+                    ((ex + 1) as f64) / ((n_shifts + 1) as f64)
+                } else {
+                    1.0
+                };
+                let p_hyp_holm = (p_raw * m_hyp).min(1.0);
+                if p_hyp_holm < 0.05 {
+                    active_copy.oos_gain_bps = gain.round() as i64;
+                    active_copy.p_holm = (p_hyp_holm * 10000.0).round() / 10000.0;
+                    inc_hyps.push(active_copy);
+                    cur_inc_oos = t_oos;
+                    cur_inc_dd = t_dd;
+                    inc_added += 1;
+                }
+            }
+        }
+        (incumbent.clone(), inc_hyps, inc_added)
     } else {
         (incumbent.clone(), active_hyps.to_vec(), 0)
     };

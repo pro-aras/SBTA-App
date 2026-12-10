@@ -38,7 +38,7 @@ use crate::jepa_core::{
 };
 use crate::ledger::{
     ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb,
-    NewJepaEfferenceEpisode, PositionMetaRow,
+    NewJepaEfferenceEpisode, PositionMetaRow, SyncOrigin,
 };
 use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest, UnwindEvent};
 use crate::vault::VaultManager;
@@ -51,6 +51,22 @@ const MIN_TRADE_USD: f64 = 20.0;
 const MIN_UNWIND_USD: f64 = 5.0;
 const MAX_NEW_ENTRIES_PER_CYCLE: usize = 3;
 const MAX_RED_UNWINDS_PER_CYCLE: usize = 8;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UnwindDustItem {
+    pub symbol: String,
+    pub value_usd: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UnwindBatchReport {
+    pub unwound: Vec<UnwindEvent>,
+    pub skipped: Vec<String>,
+    pub dust_ignored: Vec<UnwindDustItem>,
+    pub quarantined: Vec<UnwindDustItem>,
+    pub total_recovered_usd: f64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JepaStatusSummary {
@@ -1034,7 +1050,7 @@ impl SpotEngine {
         ledger: &LedgerDb,
         vault: &VaultManager,
         brain: &BrainEngine,
-    ) -> Result<(Vec<UnwindEvent>, Vec<String>), String> {
+    ) -> Result<UnwindBatchReport, String> {
         let profile = ledger.get_profile().unwrap_or_default();
         let is_testnet = profile.account_environment != "live";
         let Some((ak, sk)) = vault
@@ -1047,7 +1063,7 @@ impl SpotEngine {
         let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
         let (_, red_set, _, _, _) = Self::resolve_candidate_universe(ledger, &profile.ai_mode);
         let mut exited_set = HashSet::new();
-        let (unwound, skipped) = Self::unwind_red_holdings_inner(
+        let report = Self::unwind_red_holdings_inner(
             ledger,
             &ak,
             &sk,
@@ -1055,14 +1071,24 @@ impl SpotEngine {
             &red_set,
             usd_to_aed,
             &profile.account_environment,
-            16,
+            100,
             &mut exited_set,
         )
         .await;
-        if !unwound.is_empty() {
-            let _ = Self::sync_account_now(ledger, &ak, &sk, is_testnet, usd_to_aed).await;
+        if !report.unwound.is_empty() || !report.quarantined.is_empty() {
+            let _ = Self::sync_account_now_with_origin(
+                ledger,
+                &ak,
+                &sk,
+                is_testnet,
+                usd_to_aed,
+                SyncOrigin::PostInternalExecution {
+                    reason: "shariah_red_unwind",
+                },
+            )
+            .await;
         }
-        Ok((unwound, skipped))
+        Ok(report)
     }
 
     /// Runs one complete unified Spot cycle directly on the connected Binance API account.
@@ -1312,13 +1338,16 @@ impl SpotEngine {
             let _ = brain.step_jepa_market_regime(&m_obs, btc_candles_1h[last_btc_idx].ts_ms);
         }
 
-        // Compute trained Market Memory (CMM) signals
+        // Compute trained Market Memory (CMM) signals (bar-timestamp deduplicated: 1 step per closed 1h bar)
         let mut cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
         if cmm_trained {
             for (snap, _) in &quants {
                 if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
                     let obs_seq = build_cmm_obs_seq(c1h, &btc_candles_1h);
-                    if let Some(sig) = brain.step_cmm_symbol_bars(ledger, &snap.symbol, &obs_seq) {
+                    let latest_ts = c1h.last().map(|b| b.ts_ms).unwrap_or(0);
+                    if let Some(sig) =
+                        brain.step_cmm_symbol_bars_dedup(ledger, &snap.symbol, &obs_seq, latest_ts)
+                    {
                         cmm_lookup.insert(snap.symbol.clone(), sig);
                     }
                 }
@@ -1376,13 +1405,17 @@ impl SpotEngine {
             Vec::new()
         };
         let live_regime = classify_market_regime(&btc_feats);
-        let active_genome: StrategyGenome = archive
+        let promoted_champ = archive
             .niches
             .get(&live_regime)
-            .or_else(|| archive.active_champion())
+            .or_else(|| archive.active_champion());
+        let has_promoted_evo_champion = promoted_champ.is_some();
+        let active_genome: StrategyGenome = promoted_champ
             .map(|c| c.genome.clone())
             .unwrap_or_else(|| frozen_baseline_genome("BTCUSDT", "1h"));
 
+        // Never let unpromoted `frozen_baseline_genome` initiate live buys — it is strictly a
+        // benchmark null control until an AlgoEvo champion passes out-of-sample promotion gates.
         let mut evo_signal_map: HashMap<String, (bool, bool, f64)> = HashMap::new();
         for (snap, news_sig) in &quants {
             if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
@@ -1398,11 +1431,16 @@ impl SpotEngine {
                 };
                 let feats = compute_causal_features(&b);
                 if let Some(last_feat) = feats.last() {
-                    evo_signal_map
-                        .insert(snap.symbol.clone(), active_genome.evaluate_bar(last_feat));
+                    let (raw_en, raw_ex, sz) = active_genome.evaluate_bar(last_feat);
+                    evo_signal_map.insert(
+                        snap.symbol.clone(),
+                        (has_promoted_evo_champion && raw_en, raw_ex, sz),
+                    );
                 }
             }
         }
+
+        let mut cycle_blocks: HashMap<String, String> = HashMap::new();
 
         // Strict fail-closed execution gate: advisory, paused, or read-only/unverified keys NEVER place orders
         let has_trade_capable_key = vault
@@ -1418,7 +1456,7 @@ impl SpotEngine {
             let mut exited_this_cycle: HashSet<String> = HashSet::new();
 
             // Phase A: Automatically unwind held Shariah RED coins on the connected API
-            let (unwound_reds, _skipped_reds) = Self::unwind_red_holdings_inner(
+            let red_report = Self::unwind_red_holdings_inner(
                 ledger,
                 &ak,
                 &sk,
@@ -1430,7 +1468,7 @@ impl SpotEngine {
                 &mut exited_this_cycle,
             )
             .await;
-            if !unwound_reds.is_empty() {
+            if !red_report.unwound.is_empty() {
                 any_order_placed = true;
             }
 
@@ -1997,10 +2035,27 @@ impl SpotEngine {
             let perf_now = ledger.compute_performance().ok();
             let dd_pause_hit = perf_now
                 .as_ref()
-                .map(|p| p.max_drawdown_pct >= active_drawdown_pause_pct)
+                .map(|p| p.active_drawdown_pct >= active_drawdown_pause_pct)
                 .unwrap_or(false);
             let _ = ledger.set_meta("engine_daily_stop_hit", if daily_stop_hit { "1" } else { "0" });
             let _ = ledger.set_meta("engine_dd_pause_hit", if dd_pause_hit { "1" } else { "0" });
+
+            if daily_stop_hit {
+                cycle_blocks.insert(
+                    "_GLOBAL".to_string(),
+                    format!(
+                        "Daily loss stop active ({day_loss_pct:.2}% >= {active_daily_loss_stop_pct:.1}%)"
+                    ),
+                );
+            } else if dd_pause_hit {
+                let active_dd = perf_now.as_ref().map(|p| p.active_drawdown_pct).unwrap_or(0.0);
+                cycle_blocks.insert(
+                    "_GLOBAL".to_string(),
+                    format!(
+                        "Active drawdown pause triggered ({active_dd:.2}% >= {active_drawdown_pause_pct:.1}%)"
+                    ),
+                );
+            }
 
             if let Some(ref bdec) = best_phase_b_decision {
                 if let Ok(js) = serde_json::to_string(bdec) {
@@ -2028,16 +2083,29 @@ impl SpotEngine {
                         break;
                     }
                     let sym = &snap.symbol;
-                    if !green_set.contains(sym)
-                        || excluded_set.contains(sym)
-                        || red_set.contains(sym)
-                        || exited_this_cycle.contains(sym)
-                        || ledger.is_symbol_on_cooldown(sym, Utc::now())
-                    {
+                    if red_set.contains(sym) {
+                        cycle_blocks.insert(sym.clone(), "Shariah RED veto (non-compliant)".to_string());
+                        continue;
+                    }
+                    if excluded_set.contains(sym) {
+                        cycle_blocks.insert(sym.clone(), "User-excluded coin".to_string());
+                        continue;
+                    }
+                    if !green_set.contains(sym) {
+                        cycle_blocks.insert(sym.clone(), "Not in verified GREEN Shariah universe".to_string());
+                        continue;
+                    }
+                    if exited_this_cycle.contains(sym) {
+                        cycle_blocks.insert(sym.clone(), "Exited earlier in this cycle".to_string());
+                        continue;
+                    }
+                    if ledger.is_symbol_on_cooldown(sym, Utc::now()) {
+                        cycle_blocks.insert(sym.clone(), "Active post-exit cooldown".to_string());
                         continue;
                     }
                     // Skip symbols already held in the API account
                     if held_usd_map.get(sym).copied().unwrap_or(0.0) >= 15.0 {
+                        cycle_blocks.insert(sym.clone(), "Already held in Spot portfolio".to_string());
                         continue;
                     }
                     // Layer 1 immutable Shariah Pre-Trade Veto
@@ -2053,14 +2121,16 @@ impl SpotEngine {
                         &red_set,
                     );
                     if !veto.allowed {
+                        cycle_blocks.insert(sym.clone(), format!("Pre-trade veto: {}", veto.reason));
                         continue;
                     }
 
                     let cmm_sig = cmm_lookup.get(sym);
-                    let entry_blocked_external = entry_blocked_by_news(news_sig)
-                        || cmm_sig
-                            .map(|cs| cs.trained && cs.risk_off_score >= 0.68)
-                            .unwrap_or(false);
+                    let news_blocked = entry_blocked_by_news(news_sig);
+                    let cmm_risk_blocked = cmm_sig
+                        .map(|cs| cs.trained && cs.risk_off_score >= 0.52 && cs.conviction <= -0.12)
+                        .unwrap_or(false);
+                    let entry_blocked_external = news_blocked || cmm_risk_blocked;
 
                     // Pure-Rust Aras JEPA-Core 2-step counterfactual branching & Fractional Kelly (0 LLM calls!)
                     // Always step perception & counterfactual planning on moving GREEN pairs even when
@@ -2094,6 +2164,7 @@ impl SpotEngine {
                     });
 
                     if let Some((ref obs_e, ref jdec)) = jepa_eval {
+                        brain.record_jepa_symbol_decision(jdec);
                         let should_replace = best_cycle_jepa_decision
                             .as_ref()
                             .map(|prev| {
@@ -2149,6 +2220,16 @@ impl SpotEngine {
                     }
 
                     if entry_blocked_external {
+                        let reason = if news_blocked {
+                            format!(
+                                "Bearish news shock gate (intensity {}/10)",
+                                news_sig.intensity
+                            )
+                        } else {
+                            let ro = cmm_sig.map(|c| c.risk_off_score * 100.0).unwrap_or(0.0);
+                            format!("Market Memory defensive risk-off ({ro:.0}%)")
+                        };
+                        cycle_blocks.insert(sym.clone(), reason);
                         continue;
                     }
 
@@ -2159,9 +2240,10 @@ impl SpotEngine {
                     let cmm_bull_confirm = cmm_sig
                         .map(|cs| {
                             cs.trained
-                                && cs.bull_edge_prob >= 0.64
-                                && cs.risk_off_score < 0.30
-                                && snap.net_edge_bps >= 20
+                                && cs.bull_edge_prob >= 0.50
+                                && cs.conviction >= 0.12
+                                && cs.risk_off_score < 0.28
+                                && snap.net_edge_bps >= 24
                         })
                         .unwrap_or(false);
                     let jepa_buy_fires = jepa_eval
@@ -2179,6 +2261,25 @@ impl SpotEngine {
                         .unwrap_or(false);
 
                     if !jepa_buy_fires && ((!evo_entry_fires && !cmm_bull_confirm) || jepa_blocked) {
+                        let reason = if let Some((_, ref jd)) = jepa_eval {
+                            if jd.blocked_by_no_trade_zone {
+                                format!(
+                                    "JEPA Bellman fee hurdle (edge {:+} bps over {}, staying WAIT_CASH)",
+                                    jd.bellman_edge_bps, jd.chosen_horizon_label
+                                )
+                            } else {
+                                format!(
+                                    "JEPA chose {} ({}, pred {:+} bps, {} regime)",
+                                    jd.chosen_action.label(),
+                                    jd.chosen_horizon_label,
+                                    jd.pred_net_bps,
+                                    jd.regime.dominant_label
+                                )
+                            }
+                        } else {
+                            "No validated entry signal fired".to_string()
+                        };
+                        cycle_blocks.insert(sym.clone(), reason);
                         continue;
                     }
 
@@ -2194,44 +2295,49 @@ impl SpotEngine {
                     let evo_alloc_bps = ((active_genome.risk.max_alloc_bps as f64) * evo_size_frac)
                         .round() as i64;
 
-                    let (should_buy, alloc_bps, reserve_floor_pct, sl_bps, tp_bps, up_plan, down_plan, rationale) =
-                        if let Some((_, ref jdec)) = jepa_eval {
-                            if jepa_buy_fires {
-                                let sl = jdec.stop_loss_bps.clamp(120, 600);
-                                let tp = jdec.take_profit_bps.max(sl + 120).clamp(240, 2000);
-                                let alloc = jdec
-                                    .target_alloc_bps
-                                    .clamp(250, (active_max_coin_pct * 100.0) as i64);
-                                (
-                                    true,
-                                    alloc,
-                                    active_reserve_floor_pct,
-                                    sl,
-                                    tp,
-                                    "Scale out 50% at halfway target and trail stop above breakeven."
-                                        .to_string(),
-                                    "Exit cleanly at adaptive volatility stop-loss.".to_string(),
-                                    jdec.rationale.clone(),
-                                )
+                    let jepa_gen_now = brain.jepa_weights_meta(ledger).0;
+                    let (
+                        should_buy,
+                        alloc_bps,
+                        reserve_floor_pct,
+                        sl_bps,
+                        tp_bps,
+                        up_plan,
+                        down_plan,
+                        rationale,
+                        entry_algo_family,
+                    ) = if let Some((_, ref jdec)) = jepa_eval {
+                        if jepa_buy_fires {
+                            let sl_cap = if jdec.chosen_horizon_sec <= 14_400 {
+                                600
+                            } else if jdec.chosen_horizon_sec <= 86_400 {
+                                780
                             } else {
-                                (
-                                    evo_entry_fires || cmm_bull_confirm,
-                                    evo_alloc_bps.clamp(350, (active_max_coin_pct * 100.0) as i64),
-                                    active_reserve_floor_pct,
-                                    evo_sl_bps,
-                                    evo_tp_bps,
-                                    "Scale out 50% at halfway target and trail stop above breakeven."
-                                        .to_string(),
-                                    "Exit cleanly at adaptive volatility stop-loss.".to_string(),
-                                    format!(
-                                        "Verified Gen {} {} rule triggered under {} regime.",
-                                        active_genome.generation,
-                                        sym,
-                                        jdec.regime.dominant_label
-                                    ),
-                                )
-                            }
+                                950
+                            };
+                            let sl = jdec.stop_loss_bps.clamp(120, sl_cap);
+                            let tp = jdec.take_profit_bps.max(sl + 120).clamp(240, 2400);
+                            let alloc = jdec
+                                .target_alloc_bps
+                                .clamp(250, (active_max_coin_pct * 100.0) as i64);
+                            (
+                                true,
+                                alloc,
+                                active_reserve_floor_pct,
+                                sl,
+                                tp,
+                                "Scale out 50% at halfway target and trail stop above breakeven."
+                                    .to_string(),
+                                "Exit cleanly at adaptive volatility stop-loss.".to_string(),
+                                jdec.rationale.clone(),
+                                format!("aras_jepa_gen_{jepa_gen_now}"),
+                            )
                         } else {
+                            let fam = if evo_entry_fires {
+                                format!("evolved_gen_{}", active_genome.generation)
+                            } else {
+                                "aras_cmm_v1".to_string()
+                            };
                             (
                                 evo_entry_fires || cmm_bull_confirm,
                                 evo_alloc_bps.clamp(350, (active_max_coin_pct * 100.0) as i64),
@@ -2241,14 +2347,52 @@ impl SpotEngine {
                                 "Scale out 50% at halfway target and trail stop above breakeven."
                                     .to_string(),
                                 "Exit cleanly at adaptive volatility stop-loss.".to_string(),
+                                if evo_entry_fires {
+                                    format!(
+                                        "Verified Gen {} {} rule triggered under {} regime.",
+                                        active_genome.generation, sym, jdec.regime.dominant_label
+                                    )
+                                } else {
+                                    format!(
+                                        "Market Memory bullish edge confirmation on {} under {} regime.",
+                                        sym, jdec.regime.dominant_label
+                                    )
+                                },
+                                fam,
+                            )
+                        }
+                    } else {
+                        let fam = if evo_entry_fires {
+                            format!("evolved_gen_{}", active_genome.generation)
+                        } else {
+                            "aras_cmm_v1".to_string()
+                        };
+                        (
+                            evo_entry_fires || cmm_bull_confirm,
+                            evo_alloc_bps.clamp(350, (active_max_coin_pct * 100.0) as i64),
+                            active_reserve_floor_pct,
+                            evo_sl_bps,
+                            evo_tp_bps,
+                            "Scale out 50% at halfway target and trail stop above breakeven."
+                                .to_string(),
+                            "Exit cleanly at adaptive volatility stop-loss.".to_string(),
+                            if evo_entry_fires {
                                 format!(
                                     "Verified Gen {} {} rule triggered on live Spot candles ({} regime).",
                                     active_genome.generation,
                                     sym,
                                     live_regime.display_label()
-                                ),
-                            )
-                        };
+                                )
+                            } else {
+                                format!(
+                                    "Market Memory bullish edge confirmation on {} ({} regime).",
+                                    sym,
+                                    live_regime.display_label()
+                                )
+                            },
+                            fam,
+                        )
+                    };
 
                     if !should_buy {
                         continue;
@@ -2272,6 +2416,12 @@ impl SpotEngine {
                     };
                     let notional = desired.min(spendable);
                     if notional < MIN_TRADE_USD {
+                        cycle_blocks.insert(
+                            sym.clone(),
+                            format!(
+                                "Cash reserve floor protection ({reserve_floor_pct:.1}% floor leaves ${spendable:.2} spendable < ${MIN_TRADE_USD:.0})"
+                            ),
+                        );
                         continue;
                     }
 
@@ -2317,7 +2467,7 @@ impl SpotEngine {
                                 take_profit_bps: tp_bps,
                                 scaled_half: false,
                                 entry_btc_px: btc_px,
-                                algo_family: format!("evolved_gen_{}", active_genome.generation),
+                                algo_family: entry_algo_family,
                                 news_regime: news_sig.news_type.clone(),
                                 next_move_if_up: up_plan,
                                 next_move_if_down: down_plan,
@@ -2381,12 +2531,33 @@ impl SpotEngine {
 
             // Phase D: Re-sync live API balances right after order execution to guarantee 0.0000 match
             if any_order_placed {
-                let _ = Self::sync_account_now(ledger, &ak, &sk, is_testnet, usd_to_aed).await;
+                let _ = Self::sync_account_now_with_origin(
+                    ledger,
+                    &ak,
+                    &sk,
+                    is_testnet,
+                    usd_to_aed,
+                    SyncOrigin::PostInternalExecution {
+                        reason: "spot_engine_cycle",
+                    },
+                )
+                .await;
             }
         } else {
-            // Even when paused or advisory, still evaluate top Halal pair with JEPA for live telemetry
+            cycle_blocks.insert(
+                "_GLOBAL".to_string(),
+                if profile.bot_paused {
+                    "Execution is paused by user".to_string()
+                } else if is_advisory {
+                    "Monitoring Only (Advisory) mode active".to_string()
+                } else {
+                    "Awaiting trade-capable Spot API key".to_string()
+                },
+            );
+            // Even when paused or advisory, still evaluate top Halal pairs with JEPA for live telemetry
             // and rate-limited counterfactual episode tracking (zero exchange orders placed!)
-            for (snap, news_sig) in quants.iter().take(2) {
+            let mut logged_paused_ep = false;
+            for (snap, news_sig) in quants.iter().take(6) {
                 if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
                     let ms_p = MultiScaleBars {
                         bars_1s: candles_1s_map.get(&snap.symbol).map(Vec::as_slice).unwrap_or(&[]),
@@ -2412,38 +2583,51 @@ impl SpotEngine {
                             snap.atr_14_bps,
                             &active_jepa_hyps,
                         ) {
-                            if let Ok(js) = serde_json::to_string(&jdec) {
-                                let _ = ledger.set_meta("jepa_latest_decision_json", &js);
+                            brain.record_jepa_symbol_decision(&jdec);
+                            if jdec.blocked_by_no_trade_zone {
+                                cycle_blocks.insert(
+                                    snap.symbol.clone(),
+                                    format!(
+                                        "JEPA Bellman fee hurdle (edge {:+} bps over {})",
+                                        jdec.bellman_edge_bps, jdec.chosen_horizon_label
+                                    ),
+                                );
                             }
-                            let h_sec = jdec.chosen_horizon_sec.max(1) as i64;
-                            let dedup_sec = h_sec.clamp(30, 3600);
-                            if !ledger.has_recent_jepa_episode(&snap.symbol, jdec.chosen_action.code(), dedup_sec) {
-                                let h_hrs = ((h_sec + 1800) / 3600).max(0);
-                                let due_iso = (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
-                                let _ = ledger.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
-                                    committed_iso: now_iso.clone(),
-                                    due_iso,
-                                    symbol: snap.symbol.clone(),
-                                    horizon_sec: h_sec,
-                                    horizon_hours: h_hrs,
-                                    chosen_action: jdec.chosen_action.code().to_string(),
-                                    entry_px_usd: snap.price,
-                                    btc_entry_px_usd: btc_px,
-                                    obs_json: serde_json::to_string(&obs_e.to_vec()).unwrap_or_else(|_| "[]".to_string()),
-                                    regime_idx: jdec.regime.dominant_idx as i64,
-                                    regime_label: jdec.regime.dominant_label.clone(),
-                                    pred_ret_bps: jdec.pred_net_bps,
-                                    pred_dd_bps: jdec.pred_dd_bps,
-                                    pred_sigma_bps: jdec.pred_sigma_bps,
-                                    branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
-                                });
+                            if !logged_paused_ep {
+                                if let Ok(js) = serde_json::to_string(&jdec) {
+                                    let _ = ledger.set_meta("jepa_latest_decision_json", &js);
+                                }
+                                let h_sec = jdec.chosen_horizon_sec.max(1) as i64;
+                                let dedup_sec = h_sec.clamp(30, 3600);
+                                if !ledger.has_recent_jepa_episode(&snap.symbol, jdec.chosen_action.code(), dedup_sec) {
+                                    let h_hrs = ((h_sec + 1800) / 3600).max(0);
+                                    let due_iso = (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
+                                    let _ = ledger.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
+                                        committed_iso: now_iso.clone(),
+                                        due_iso,
+                                        symbol: snap.symbol.clone(),
+                                        horizon_sec: h_sec,
+                                        horizon_hours: h_hrs,
+                                        chosen_action: jdec.chosen_action.code().to_string(),
+                                        entry_px_usd: snap.price,
+                                        btc_entry_px_usd: btc_px,
+                                        obs_json: serde_json::to_string(&obs_e.to_vec()).unwrap_or_else(|_| "[]".to_string()),
+                                        regime_idx: jdec.regime.dominant_idx as i64,
+                                        regime_label: jdec.regime.dominant_label.clone(),
+                                        pred_ret_bps: jdec.pred_net_bps,
+                                        pred_dd_bps: jdec.pred_dd_bps,
+                                        pred_sigma_bps: jdec.pred_sigma_bps,
+                                        branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
+                                    });
+                                }
+                                logged_paused_ep = true;
                             }
-                            break;
                         }
                     }
                 }
             }
         }
+        brain.replace_cycle_block_reasons(cycle_blocks);
 
         // Periodic 720-bar strategy evolution (first run when empty, or every 12 cycles)
         if (cycles == 1 && archive.niches.is_empty()) || cycles % 12 == 0 {
@@ -2464,14 +2648,13 @@ impl SpotEngine {
         env_label: &str,
         max_orders: usize,
         exited_this_cycle: &mut HashSet<String>,
-    ) -> (Vec<UnwindEvent>, Vec<String>) {
-        let mut unwound = Vec::new();
-        let mut skipped = Vec::new();
+    ) -> UnwindBatchReport {
+        let mut report = UnwindBatchReport::default();
         let positions = ledger.list_positions().unwrap_or_default();
         let now = Utc::now();
 
         for pos in positions {
-            if unwound.len() >= max_orders {
+            if report.unwound.len() >= max_orders {
                 break;
             }
             let sym = pos.symbol.to_ascii_uppercase();
@@ -2481,9 +2664,21 @@ impl SpotEngine {
             }
             let val_usd = (pos.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
             if val_usd < MIN_UNWIND_USD {
+                report.dust_ignored.push(UnwindDustItem {
+                    symbol: sym,
+                    value_usd: (val_usd * 100.0).round() / 100.0,
+                    reason: format!(
+                        "Below ${MIN_UNWIND_USD:.2} Binance Spot minimum; automatically quarantined and excluded."
+                    ),
+                });
                 continue;
             }
             if ledger.is_symbol_on_cooldown(&sym, now) {
+                report.quarantined.push(UnwindDustItem {
+                    symbol: sym,
+                    value_usd: (val_usd * 100.0).round() / 100.0,
+                    reason: "Exchange market halted or non-tradable; quarantined for 24h and blocked from new buys.".to_string(),
+                });
                 continue;
             }
             let qty = (pos.qty_sats as f64) / 100_000_000.0;
@@ -2499,6 +2694,7 @@ impl SpotEngine {
                     let _ = ledger.set_meta("engine_red_unwound_count", &cur_red.to_string());
                     exited_this_cycle.insert(sym.clone());
                     let _ = ledger.set_symbol_cooldown(&sym, 86_400, "Shariah RED compliance unwind");
+                    report.total_recovered_usd += rec.net_quote_qty.max(0.0);
                     if let Ok(ev) = ledger.record_executed_compliance_unwind(
                         &sym,
                         rec.executed_qty,
@@ -2521,22 +2717,37 @@ impl SpotEngine {
                             "HARAM_UNWOUND",
                             50,
                         );
-                        unwound.push(ev);
+                        report.unwound.push(ev);
                     }
                 }
                 Ok(_) => {
-                    skipped.push(format!("{sym}: zero fill returned by exchange"));
+                    let msg = format!("{sym}: zero fill returned by exchange");
+                    report.skipped.push(msg);
+                    report.quarantined.push(UnwindDustItem {
+                        symbol: sym.clone(),
+                        value_usd: (val_usd * 100.0).round() / 100.0,
+                        reason: "Exchange returned zero fill; quarantined.".to_string(),
+                    });
                     let _ = ledger.set_symbol_cooldown(&sym, 3600, "Exchange returned zero fill");
                 }
                 Err(err) => {
                     let msg = format!("{sym}: {err}");
-                    skipped.push(msg.clone());
-                    let cool = if err.contains("SYMBOL_NOT_TRADING") || err.contains("BELOW_MIN") {
+                    report.skipped.push(msg);
+                    let cool = if err.contains("SYMBOL_NOT_TRADING")
+                        || err.contains("BELOW_MIN")
+                        || err.contains("LOT_SIZE")
+                        || err.contains("NOTIONAL")
+                    {
                         86_400
                     } else {
                         1800
                     };
                     let _ = ledger.set_symbol_cooldown(&sym, cool, &err);
+                    report.quarantined.push(UnwindDustItem {
+                        symbol: sym.clone(),
+                        value_usd: (val_usd * 100.0).round() / 100.0,
+                        reason: format!("Non-tradable on exchange ({err}); quarantined and blocked from buys."),
+                    });
                     let _ = ledger.record_decision(
                         &sym,
                         "VETOED",
@@ -2555,7 +2766,8 @@ impl SpotEngine {
                 }
             }
         }
-        (unwound, skipped)
+        report.total_recovered_usd = (report.total_recovered_usd * 100.0).round() / 100.0;
+        report
     }
 
     async fn sync_account_now(
@@ -2564,6 +2776,25 @@ impl SpotEngine {
         sk: &str,
         is_testnet: bool,
         usd_to_aed: f64,
+    ) -> Result<Vec<crate::binance::LiveTickerRow>, String> {
+        Self::sync_account_now_with_origin(
+            ledger,
+            ak,
+            sk,
+            is_testnet,
+            usd_to_aed,
+            SyncOrigin::PeriodicPoll,
+        )
+        .await
+    }
+
+    async fn sync_account_now_with_origin(
+        ledger: &LedgerDb,
+        ak: &str,
+        sk: &str,
+        is_testnet: bool,
+        usd_to_aed: f64,
+        origin: SyncOrigin,
     ) -> Result<Vec<crate::binance::LiveTickerRow>, String> {
         let snap: BinanceAccountSnapshot = verify_binance_account(ak, sk, is_testnet).await?;
         let mut syms: Vec<String> = vec!["BTCUSDT".to_string()];
@@ -2579,7 +2810,7 @@ impl SpotEngine {
         }
         let refs: Vec<&str> = syms.iter().map(String::as_str).collect();
         let tickers = fetch_live_tickers(&refs, is_testnet).await;
-        let _ = ledger.sync_live_binance_balances(&snap, &tickers, usd_to_aed)?;
+        let _ = ledger.sync_live_binance_balances_with_origin(&snap, &tickers, usd_to_aed, origin)?;
         Ok(tickers)
     }
 

@@ -96,6 +96,10 @@ pub struct CmmRecurrentState {
     pub sync_num: Vec<f32>, // [d]
     pub sync_den: Vec<f32>, // [d]
     pub step_count: u64,
+    #[serde(default)]
+    pub last_bar_ts_ms: i64,
+    #[serde(default)]
+    pub last_signal: Option<CmmStepSignal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,7 +256,59 @@ impl CmmEngine {
             .states
             .entry(symbol.to_ascii_uppercase())
             .or_insert_with(|| init_state(w));
-        Some(cmm_forward_step(w, state, obs))
+        let sig = cmm_forward_step(w, state, obs);
+        state.last_signal = Some(sig.clone());
+        Some(sig)
+    }
+
+    /// Bar-timestamp-deduplicated CMM stepping: avoids stepping 6x/hour on the same open/closed
+    /// 1h candle, returning the cached signal until `latest_bar_ts_ms` advances.
+    pub fn step_symbol_dedup(
+        &mut self,
+        symbol: &str,
+        obs_seq: &[[f32; 12]],
+        latest_bar_ts_ms: i64,
+    ) -> Option<(CmmStepSignal, bool)> {
+        if obs_seq.is_empty() {
+            return None;
+        }
+        let w = self.weights.as_ref()?;
+        let sym_u = symbol.to_ascii_uppercase();
+        if latest_bar_ts_ms > 0 {
+            if let Some(st) = self.states.get(&sym_u) {
+                if st.step_count > 0 && st.last_bar_ts_ms == latest_bar_ts_ms {
+                    if let Some(ref cached) = st.last_signal {
+                        return Some((cached.clone(), false));
+                    }
+                }
+            }
+        }
+        let state = self.states.entry(sym_u).or_insert_with(|| init_state(w));
+        let mut last_sig = None;
+        if state.step_count == 0 {
+            for obs in obs_seq {
+                last_sig = Some(cmm_forward_step(w, state, obs));
+            }
+        } else if let Some(obs) = obs_seq.last() {
+            last_sig = Some(cmm_forward_step(w, state, obs));
+        }
+        if latest_bar_ts_ms > 0 {
+            state.last_bar_ts_ms = latest_bar_ts_ms;
+        }
+        if let Some(ref s) = last_sig {
+            state.last_signal = Some(s.clone());
+        }
+        last_sig.map(|s| (s, true))
+    }
+
+    pub fn cached_signals(&self) -> HashMap<String, CmmStepSignal> {
+        let mut out = HashMap::new();
+        for (sym, st) in &self.states {
+            if let Some(ref sig) = st.last_signal {
+                out.insert(sym.clone(), sig.clone());
+            }
+        }
+        out
     }
 }
 
@@ -265,6 +321,8 @@ pub fn init_state(w: &CmmWeights) -> CmmRecurrentState {
         sync_num: vec![0.0; d],
         sync_den: vec![0.0; d],
         step_count: 0,
+        last_bar_ts_ms: 0,
+        last_signal: None,
     }
 }
 
@@ -935,5 +993,23 @@ mod tests {
         let mut eng2 = CmmEngine::load_default();
         eng2.import_states(exported);
         assert_eq!(eng2.status().tracked_symbols, 1);
+
+        // Bar-timestamp deduplication: repeated calls with the same latest_bar_ts_ms must not advance step_count
+        let obs = [[0.5, 0.8, 1.2, 2.0, 0.4, 1.1, 0.6, 0.3, 0.4, -0.2, 0.5, 0.0]];
+        let (s1, stepped1) = eng2
+            .step_symbol_dedup("ETHUSDT", &obs, 1_765_000_000_000)
+            .expect("first dedup step");
+        assert!(stepped1);
+        assert_eq!(s1.step_count, 1);
+        let (s2, stepped2) = eng2
+            .step_symbol_dedup("ETHUSDT", &obs, 1_765_000_000_000)
+            .expect("cached dedup step");
+        assert!(!stepped2);
+        assert_eq!(s2.step_count, 1);
+        let (s3, stepped3) = eng2
+            .step_symbol_dedup("ETHUSDT", &obs, 1_765_003_600_000)
+            .expect("next hour bar step");
+        assert!(stepped3);
+        assert_eq!(s3.step_count, 2);
     }
 }
