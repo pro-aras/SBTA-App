@@ -5386,10 +5386,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 5C6.4 5 2.3 8.9 1.3 11.4a1.6 1.6 0 0 0 0 1.2C2.3 15.1 6.4 19 12 19s9.7-3.9 10.7-6.4a1.6 1.6 0 0 0 0-1.2C21.7 8.9 17.6 5 12 5zm0 10.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>
                 <span id="privacyToggleLabel">Hide Balances</span>
               </button>
-              <button type="button" class="btn btn-sm" id="pulseBtn" title="Run an immediate Aras AI market scan, Shariah compliance check, and risk guardrail verification">
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M12 2.5l7.5 3.3v5.4c0 4.8-3.1 8.7-7.5 10.3-4.4-1.6-7.5-5.5-7.5-10.3V5.8L12 2.5zm3.6 7.4a.9.9 0 0 0-1.3-1.3l-3.1 3.1-1.4-1.4a.9.9 0 1 0-1.3 1.3l2.05 2.05a.9.9 0 0 0 1.3 0l3.75-3.75z"/></svg>
-                <span>Run AI Check</span>
-              </button>
               <button type="button" class="btn btn-sm btn-primary" id="syncExchangeBtn" title="Immediately refresh your Binance Spot balances and reconcile your ledger right now">
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 0 0-7.75 6h2.1A6 6 0 0 1 16.2 7.8L13.5 10.5H20V4l-2.35 2.35zM6.35 17.65A7.96 7.96 0 0 0 12 20a8 8 0 0 0 7.75-6h-2.1A6 6 0 0 1 7.8 16.2l2.7-2.7H4V20l2.35-2.35z"/></svg>
                 <span>Sync Now</span>
@@ -5557,7 +5553,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <p class="page-sub">Flow-adjusted time-weighted return compared against holding BTC</p>
             </div>
             <div class="head-actions">
-              <button type="button" class="btn btn-sm" id="runAlgoEvoBtn">Test Spot Strategies</button>
+              <span class="pill pill-pos" id="perfAutoBadge">Autonomous · Self-Managed by Aras AI</span>
             </div>
           </div>
 
@@ -5628,8 +5624,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <span class="card-meta" id="strategyEngineMeta">Unified 1x Halal Spot engine on your connected Binance account</span>
               </div>
               <div class="head-actions">
-                <button type="button" class="btn btn-sm" id="runEngineCycleBtn">Run AI Cycle</button>
-                <button type="button" class="btn btn-sm btn-primary" id="runStrategyEvolveBtn">Evolve Rules</button>
+                <span class="pill pill-neutral" id="strategyAutoStatusPill">Automatic Cycle &amp; Evolution Active</span>
               </div>
             </div>
             <div id="perfArasCritiqueSlot"></div>
@@ -10065,30 +10060,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
   });
 
-  $('#pulseBtn').addEventListener('click', async () => {
-    const btn = $('#pulseBtn');
-    btn.disabled = true;
-    try {
-      const env = getAccountEnvironment(app.state);
-      if (hasKeyForEnv(env)) {
-        const res = await apiJson('/api/engine/cycle', { method: 'POST' });
-        if (res.state) app.state = res.state;
-        await loadStatement();
-        renderAll();
-        const st = res.status || {};
-        showToast(`AI Spot cycle #${st.cycles_completed || 1} finished cleanly`, 'pos');
-      } else {
-        const res = await apiJson('/api/pulse', { method: 'POST' });
-        await loadState();
-        showToast(res.checks_passed ? 'AI Check passed cleanly with zero discrepancy' : 'AI Check flagged an alert', res.checks_passed ? 'pos' : 'warn');
-      }
-    } catch (e) {
-      showToast(e.message, 'neg');
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
   async function syncBinanceNow() {
     const btn = $('#syncExchangeBtn');
     btn.disabled = true;
@@ -10609,14 +10580,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
       const gateSlot = $('#engineKeyGateSlot');
       const evoSlot = $('#evoDiscoverySlot');
-      const runCycleBtn = $('#runEngineCycleBtn');
-      const runEvoBtn = $('#runStrategyEvolveBtn');
-
-      if (runCycleBtn) {
-        runCycleBtn.disabled = !hasKey;
-        runCycleBtn.textContent = aiMode === 'advisory' ? 'Run Advisory Scan' : 'Run AI Cycle';
+      const autoPill = $('#strategyAutoStatusPill');
+      if (autoPill) {
+        autoPill.textContent = !hasKey
+          ? 'Connect Key to Activate'
+          : aiMode === 'advisory'
+            ? 'Autonomous Monitoring Only'
+            : 'Automatic Cycle & Evolution Active';
       }
-      if (runEvoBtn) runEvoBtn.disabled = false;
 
       if (!hasKey) {
         if (gateSlot) {
@@ -10678,7 +10649,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           : `${Number(eng.red_unwound_count || 0)} unwound cleanly`;
         const lastLesson = (eng.recent_lessons && eng.recent_lessons[0]) ? eng.recent_lessons[0].lesson : '';
         $('#engineLessonNote').textContent = cleanText(
-          lastLesson || (paused ? `Connected to ${envLbl} (paused). Click Run AI Cycle or activate automation when ready.` : `Operating directly on ${envLbl} across live Spot candles, relative strength, volume, News Radar, and Market Memory.`)
+          lastLesson || (paused ? `Connected to ${envLbl} (paused). Resume automation in Account when ready.` : `Operating autonomously on ${envLbl} across live Spot candles, relative strength, volume, News Radar, and Market Memory.`)
         );
       }
 
@@ -10700,7 +10671,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           const badgeCls = passedNull ? 'pill-pos' : 'pill-warn';
           const badgeTxt = cleanText(evo.null_control_label || (passedNull ? 'Verified Above Random Noise' : 'Below Promotion Threshold'));
           const champSym = evo.active_champion_symbol ? `${evo.active_champion_symbol.replace(/USDT$/, '')} (${evo.active_champion_horizon || '1h'})` : 'Multi-Coin Halal Spot';
-          const ruleSummary = cleanText(evo.champion_rule_summary || evo.status_note || 'Run Evolve Rules to discover and verify Halal Spot entry and exit rules on live Binance candles.');
+          const ruleSummary = cleanText(evo.champion_rule_summary || evo.status_note || 'Aras AI continuously evaluates and verifies Halal Spot rules automatically on live Binance candles.');
           const regimeLabel = cleanText(evo.active_regime_label || humanizeLabel(evo.active_regime_key || 'Balanced Market'));
           const updatedTxt = evo.last_evolution_iso ? `Last verified ${fmtLocalTime(evo.last_evolution_iso)}` : 'Ready for first verification pass';
           const regimeChamps = Array.isArray(evo.regime_champions) ? evo.regime_champions : [];
@@ -11029,79 +11000,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     } catch {}
   }
 
-  $('#runAlgoEvoBtn').addEventListener('click', async () => {
-    const btn = $('#runAlgoEvoBtn');
-    btn.disabled = true;
-    btn.textContent = 'Running Out-of-Sample Tests...';
-    try {
-      await apiJson('/api/sleep/run', { method: 'POST' });
-      await loadAlgorithms();
-      await loadState();
-      showToast('Out-of-sample Spot strategy backtests completed', 'pos');
-    } catch (e) {
-      showToast(e.message, 'neg');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Test Spot Strategies';
-    }
-  });
-
-  if ($('#runEngineCycleBtn')) {
-    $('#runEngineCycleBtn').addEventListener('click', async () => {
-      const env = getAccountEnvironment(app.state);
-      if (!hasKeyForEnv(env)) {
-        openApiKeyRequiredModal(env === 'live' ? 'auto_guarded' : 'testnet');
-        return;
-      }
-      const btn = $('#runEngineCycleBtn');
-      btn.disabled = true;
-      btn.textContent = 'Running...';
-      try {
-        const res = await apiJson('/api/engine/cycle', { method: 'POST' });
-        if (res.state) app.state = res.state;
-        await loadStatement();
-        renderAll();
-        const st = res.status || {};
-        showToast(`Spot engine cycle #${st.cycles_completed || 1} completed`, 'pos');
-      } catch (e) {
-        if (e.code === 'API_KEY_REQUIRED') {
-          openApiKeyRequiredModal(env === 'live' ? 'auto_guarded' : 'testnet');
-        } else {
-          showToast(e.message, 'neg');
-        }
-      } finally {
-        btn.disabled = !hasKeyForEnv(getAccountEnvironment(app.state));
-        btn.textContent = getAiMode(app.state) === 'advisory' ? 'Run Advisory Scan' : 'Run AI Cycle';
-      }
-    });
-  }
-  if ($('#runStrategyEvolveBtn')) {
-    $('#runStrategyEvolveBtn').addEventListener('click', async () => {
-      const btn = $('#runStrategyEvolveBtn');
-      btn.disabled = true;
-      btn.textContent = 'Verifying & Evolving...';
-      try {
-        const jRes = await apiJson('/api/jepa/evolve', { method: 'POST' }).catch(() => null);
-        const res = await apiJson('/api/strategy/evolve', { method: 'POST' });
-        if (res.state) app.state = res.state;
-        else if (jRes && jRes.state) app.state = jRes.state;
-        else await loadState();
-        renderAll();
-        const promoted = Number(res.report?.promoted_count ?? res.promoted ?? 0) + (jRes?.promoted ? 1 : 0);
-        const note = jRes?.report?.summary_note
-          ? cleanText(jRes.report.summary_note)
-          : (res.report?.summary_note
-            ? cleanText(res.report.summary_note)
-            : `Verification complete (${promoted} ${promoted === 1 ? 'upgrade' : 'upgrades'} promoted)`);
-        showToast(note, promoted > 0 ? 'pos' : 'neutral');
-      } catch (e) {
-        showToast(e.message, 'neg');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Evolve Rules';
-      }
-    });
-  }
+  // Execution cycles and strategy evolution run autonomously in the background under Aras JEPA + Aras AI.
 
   // ======================== 5. LIVE NEWS RADAR ========================
   async function loadNews(forceRefresh = false) {
