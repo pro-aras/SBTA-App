@@ -1609,17 +1609,33 @@ impl QwenHarness {
             cmd.arg("--lora").arg(lp);
         }
 
-        let mut child = cmd
+        struct SpawnChildGuard(Option<Child>);
+        impl Drop for SpawnChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let child = cmd
             .spawn()
             .map_err(|e| format!("failed spawning sbta-infer ({}): {e}", bin.display()))?;
         let pid = child.id();
+        let mut child_guard = SpawnChildGuard(Some(child));
         let lora_active = lora_path.is_some();
 
-        // Wait up to 45s for 4B Q4_K_M weights to map into memory on CPU; fail fast if process exits
+        // Wait up to 45s for 3B/4B weights to map into memory on CPU; fail fast if process exits.
+        // If this future is cancelled mid-wait (e.g. client timeout), `child_guard` kills the
+        // abandoned process on Drop so duplicate 3 GB `sbta-infer` workers can never accumulate.
         let mut ready = false;
         for _ in 0..450 {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("sbta-infer exited early with status {status}"));
+            if let Some(ref mut c) = child_guard.0 {
+                if let Ok(Some(status)) = c.try_wait() {
+                    child_guard.0 = None;
+                    return Err(format!("sbta-infer exited early with status {status}"));
+                }
             }
             if self.health_check(port).await {
                 ready = true;
@@ -1629,10 +1645,12 @@ impl QwenHarness {
         }
 
         if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err("sbta-infer did not become healthy within 45s".to_string());
         }
+
+        let Some(child) = child_guard.0.take() else {
+            return Err("sbta-infer child handle missing after health check".to_string());
+        };
 
         let record = SharedInferEndpoint {
             pid,
