@@ -11,9 +11,9 @@ use crate::money::{
     parse_aed_to_subfils, parse_qty_to_sats, SATS_PER_UNIT,
 };
 use crate::shariah::{
-    base_asset, compute_zakat, default_four_source_seed, evaluate_pre_trade_veto, normalize_symbol,
-    HalalTokenRow, PreTradeVetoRequest, PreTradeVetoResult, SeedAuditRow, UnwindEvent,
-    ZakatSummary, HAWL_LUNAR_DAYS,
+    base_asset, compute_zakat_with_options, default_four_source_seed, evaluate_pre_trade_veto,
+    normalize_symbol, HalalTokenRow, PreTradeVetoRequest, PreTradeVetoResult, SeedAuditRow,
+    UnwindEvent, ZakatSummary, DEFAULT_GOLD_AED_PER_G, DEFAULT_SILVER_AED_PER_G, HAWL_LUNAR_DAYS,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 11;
+pub const TARGET_SCHEMA_VERSION: i32 = 12;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,6 +274,10 @@ pub struct ReconciliationView {
     pub expected_total_equity_aed: String,
     pub actual_total_equity_subfils: i64,
     pub actual_total_equity_aed: String,
+    #[serde(default)]
+    pub unreconciled_drift_subfils: i64,
+    #[serde(default)]
+    pub unreconciled_drift_aed: String,
     pub discrepancy_subfils: i64,
     pub discrepancy_aed: String,
     pub exact_match: bool,
@@ -452,7 +456,21 @@ pub struct UserProfile {
     pub pinned_coins: Vec<String>,
     #[serde(default)]
     pub excluded_coins: Vec<String>,
+    #[serde(default)]
+    pub manage_existing_holdings: bool,
+    #[serde(default = "default_zakat_silver_aed_per_g")]
+    pub zakat_silver_aed_per_g: f64,
+    #[serde(default = "default_zakat_gold_aed_per_g")]
+    pub zakat_gold_aed_per_g: f64,
     pub updated_iso: String,
+}
+
+fn default_zakat_silver_aed_per_g() -> f64 {
+    DEFAULT_SILVER_AED_PER_G
+}
+
+fn default_zakat_gold_aed_per_g() -> f64 {
+    DEFAULT_GOLD_AED_PER_G
 }
 
 fn default_autonomy_mode() -> String {
@@ -504,6 +522,9 @@ impl Default for UserProfile {
             ],
             pinned_coins: Vec::new(),
             excluded_coins: Vec::new(),
+            manage_existing_holdings: false,
+            zakat_silver_aed_per_g: DEFAULT_SILVER_AED_PER_G,
+            zakat_gold_aed_per_g: DEFAULT_GOLD_AED_PER_G,
             updated_iso: Utc::now().to_rfc3339(),
         }
     }
@@ -529,6 +550,9 @@ pub struct UpdateProfileRequest {
     pub shariah_strictness: Option<String>,
     pub nisab_standard: Option<String>,
     pub hawl_day: Option<u32>,
+    pub manage_existing_holdings: Option<bool>,
+    pub zakat_silver_aed_per_g: Option<f64>,
+    pub zakat_gold_aed_per_g: Option<f64>,
     pub cycle_coins: Option<Vec<String>>,
     pub watchlist_coins: Option<Vec<String>>,
     pub pinned_coins: Option<Vec<String>>,
@@ -693,6 +717,10 @@ pub struct PositionMetaRow {
     pub next_move_if_down: String,
     pub opened_iso: String,
     pub updated_iso: String,
+    #[serde(default)]
+    pub sbta_managed_qty: f64,
+    #[serde(default)]
+    pub user_opted_in: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -738,7 +766,7 @@ impl LedgerDb {
         if current_ver < TARGET_SCHEMA_VERSION {
             if existed && current_ver > 0 {
                 let bak = vault_dir.join("ledger.sqlite3.bak");
-                let _ = fs::copy(&db_path, &bak);
+                let _ = rotate_and_copy_backup(&conn, &db_path, &bak);
             }
             run_migrations(&conn, current_ver)?;
         }
@@ -908,16 +936,14 @@ impl LedgerDb {
             .map_err(|e| format!("schema version query failed: {e}"))
     }
 
-    /// Creates a consistent SQLite `.bak` snapshot (checkpointing WAL first).
+    /// Creates a consistent SQLite `.bak` snapshot (checkpointing WAL first and rotating prior `.bak` -> `.bak.prev`).
     pub fn snapshot_backup(&self) -> Result<PathBuf, String> {
         let guard = self
             .conn
             .lock()
             .map_err(|_| "ledger mutex poisoned".to_string())?;
-        let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         let bak_path = self.db_path.with_extension("sqlite3.bak");
-        fs::copy(&self.db_path, &bak_path)
-            .map_err(|e| format!("failed creating SQLite backup {}: {e}", bak_path.display()))?;
+        rotate_and_copy_backup(&guard, &self.db_path, &bak_path)?;
         let _ = guard.execute(
             "INSERT INTO app_meta(k, v) VALUES('last_backup_path', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v;",
@@ -1309,7 +1335,24 @@ impl LedgerDb {
              ON CONFLICT(k) DO UPDATE SET v = '0'",
             [],
         );
-        let starting_capital = cash_subfils.saturating_add(total_pos_cost);
+        let _ = tx.execute(
+            "INSERT INTO app_meta(k, v) VALUES('unreconciled_drift_subfils', '0')
+             ON CONFLICT(k) DO UPDATE SET v = '0'",
+            [],
+        );
+        // P0-4: NEVER zero purification_owed_subfils on ledger reset/takeover!
+        let existing_purif: i64 = tx
+            .query_row(
+                "SELECT purification_owed_subfils FROM account_config WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+            .max(0);
+        let starting_capital = cash_subfils
+            .saturating_add(total_pos_cost)
+            .saturating_sub(existing_purif)
+            .max(0);
         tx.execute(
             "UPDATE account_config
              SET initialized = 1,
@@ -1318,8 +1361,7 @@ impl LedgerDb {
                  hawl_day = ?3,
                  hawl_start_iso = ?4,
                  starting_capital_subfils = ?5,
-                 cash_balance_subfils = ?6,
-                 purification_owed_subfils = 0
+                 cash_balance_subfils = ?6
              WHERE id = 1",
             params![
                 currency,
@@ -1378,6 +1420,69 @@ impl LedgerDb {
             .unwrap_or(0)
             .max(0);
 
+        let unreconciled_drift: i64 = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'unreconciled_drift_subfils'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let zakat_silver_rate: f64 = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'zakat_silver_aed_per_g'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.1)
+            .unwrap_or(DEFAULT_SILVER_AED_PER_G);
+        let zakat_gold_rate: f64 = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'zakat_gold_aed_per_g'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 1.0)
+            .unwrap_or(DEFAULT_GOLD_AED_PER_G);
+        let acct_env_meta: String = guard
+            .query_row(
+                "SELECT v FROM app_meta WHERE k = 'account_environment'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let is_testnet = match acct_env_meta.trim().to_ascii_lowercase().as_str() {
+            "live" => false,
+            "testnet" => true,
+            _ => {
+                let exec_mode: String = guard
+                    .query_row(
+                        "SELECT execution_mode FROM user_profile WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "testnet".to_string());
+                exec_mode.eq_ignore_ascii_case("testnet")
+            }
+        };
+
         let mut total_pos_value = 0_i64;
         let mut total_unrealized_pnl = 0_i64;
         for p in &positions {
@@ -1404,12 +1509,20 @@ impl LedgerDb {
             .saturating_add(total_pos_value)
             .saturating_sub(cfg.purification_owed_subfils);
         let discrepancy = actual_total.saturating_sub(expected_total);
+        let effective_drift = if discrepancy != 0 {
+            discrepancy
+        } else {
+            unreconciled_drift
+        };
 
-        let zakat = compute_zakat(
+        let zakat = compute_zakat_with_options(
             &cfg.nisab_standard,
             actual_total,
             cfg.hawl_day,
             cfg.purification_owed_subfils,
+            zakat_silver_rate,
+            zakat_gold_rate,
+            is_testnet,
         );
 
         let recon = ReconciliationView {
@@ -1435,6 +1548,8 @@ impl LedgerDb {
             expected_total_equity_aed: format_subfils(expected_total),
             actual_total_equity_subfils: actual_total,
             actual_total_equity_aed: format_subfils(actual_total),
+            unreconciled_drift_subfils: effective_drift,
+            unreconciled_drift_aed: format_subfils(effective_drift),
             discrepancy_subfils: discrepancy,
             discrepancy_aed: format_subfils(discrepancy),
             exact_match: discrepancy == 0,
@@ -1711,7 +1826,7 @@ impl LedgerDb {
         Ok((view, veto_res))
     }
 
-    /// Returns 4-source Halal screening matrix and unwind audit log.
+    /// Returns live Halal screening matrix (SC Malaysia SAC & SharifBot + curated baseline) and unwind audit log.
     pub fn get_shariah_audit(&self) -> Result<AuditResponse, String> {
         let guard = self
             .conn
@@ -1809,10 +1924,9 @@ impl LedgerDb {
             last_audit_iso: last_audit,
             next_audit_iso: next_audit,
             sources: vec![
-                "IFG".to_string(),
-                "CryptoHalal".to_string(),
-                "Musaffa".to_string(),
-                "AAOIFI".to_string(),
+                "SC Malaysia SAC".to_string(),
+                "SharifBot AAOIFI".to_string(),
+                "Curated Shariah Baseline".to_string(),
             ],
             tokens,
             unwind_log,
@@ -1841,7 +1955,7 @@ impl LedgerDb {
     }
 
     /// Executes Compliance-Flip RED unwind:
-    /// 1. Marks token RED across 4-source Halal screener.
+    /// 1. Marks token RED across the Halal screening matrix.
     /// 2. Cancels all open buy orders for that symbol.
     /// 3. Exits 100% of spot holdings.
     /// 4. Accepts capital loss cleanly (purification=0) OR moves 100% impure post-flip profit
@@ -1864,7 +1978,7 @@ impl LedgerDb {
             .transaction()
             .map_err(|e| format!("failed starting compliance-flip tx: {e}"))?;
 
-        // Mark RED across 4-source screener
+        // Mark RED across Halal screener
         tx.execute(
             "INSERT INTO shariah_audit(symbol, name, consensus, ifg, cryptohalal, musaffa, aaoifi, rationale, last_checked_iso)
              VALUES (?1, ?1, 'RED', 'NOT_HALAL', 'NOT_HALAL', 'NON_COMPLIANT', 'EXCLUDED', 'Compliance flip detected: immediately unwound.', ?2)
@@ -2388,6 +2502,19 @@ impl LedgerDb {
             .unwrap_or_default();
         let keep_awake_enabled = self.get_meta("keep_awake_enabled", "0") == "1";
         let auto_net_refresh_enabled = self.get_meta("auto_net_refresh_enabled", "1") != "0";
+        let manage_existing_holdings = self.get_meta("manage_existing_holdings", "0") == "1";
+        let zakat_silver_aed_per_g = self
+            .get_meta("zakat_silver_aed_per_g", "")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.1)
+            .unwrap_or(DEFAULT_SILVER_AED_PER_G);
+        let zakat_gold_aed_per_g = self
+            .get_meta("zakat_gold_aed_per_g", "")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 1.0)
+            .unwrap_or(DEFAULT_GOLD_AED_PER_G);
         let guard = self
             .conn
             .lock()
@@ -2426,6 +2553,9 @@ impl LedgerDb {
                         watchlist_coins: serde_json::from_str(&wl_s).unwrap_or_default(),
                         pinned_coins: pinned_coins.clone(),
                         excluded_coins: excluded_coins.clone(),
+                        manage_existing_holdings,
+                        zakat_silver_aed_per_g,
+                        zakat_gold_aed_per_g,
                         updated_iso: r.get(13)?,
                     })
                 },
@@ -2478,6 +2608,9 @@ impl LedgerDb {
         out.excluded_coins = excluded_coins;
         out.keep_awake_enabled = keep_awake_enabled;
         out.auto_net_refresh_enabled = auto_net_refresh_enabled;
+        out.manage_existing_holdings = manage_existing_holdings;
+        out.zakat_silver_aed_per_g = zakat_silver_aed_per_g;
+        out.zakat_gold_aed_per_g = zakat_gold_aed_per_g;
         Ok(out)
     }
 
@@ -2564,6 +2697,19 @@ impl LedgerDb {
         }
         if let Some(v) = req.auto_net_refresh_enabled {
             p.auto_net_refresh_enabled = v;
+        }
+        if let Some(v) = req.manage_existing_holdings {
+            p.manage_existing_holdings = v;
+        }
+        if let Some(v) = req.zakat_silver_aed_per_g {
+            if v.is_finite() && v > 0.1 {
+                p.zakat_silver_aed_per_g = ((v.clamp(0.5, 500.0)) * 100.0).round() / 100.0;
+            }
+        }
+        if let Some(v) = req.zakat_gold_aed_per_g {
+            if v.is_finite() && v > 1.0 {
+                p.zakat_gold_aed_per_g = ((v.clamp(10.0, 10_000.0)) * 100.0).round() / 100.0;
+            }
         }
         if let Some(v) = req.bot_paused {
             p.bot_paused = v;
@@ -2739,6 +2885,21 @@ impl LedgerDb {
             "INSERT INTO app_meta(k, v) VALUES('auto_net_refresh_enabled', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![if p.auto_net_refresh_enabled { "1" } else { "0" }],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('manage_existing_holdings', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![if p.manage_existing_holdings { "1" } else { "0" }],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('zakat_silver_aed_per_g', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![format!("{:.2}", p.zakat_silver_aed_per_g)],
+        );
+        let _ = guard.execute(
+            "INSERT INTO app_meta(k, v) VALUES('zakat_gold_aed_per_g', ?1)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![format!("{:.2}", p.zakat_gold_aed_per_g)],
         );
         Ok(p)
     }
@@ -2945,6 +3106,55 @@ impl LedgerDb {
             )
             .map_err(|e| format!("insert notification failed: {e}"))?;
         Ok(guard.last_insert_rowid())
+    }
+
+    /// Inserts a non-duplicate notification if no matching `(kind, title)` notification was created
+    /// within `dedup_window_secs` (or remains unresolved with identical message).
+    pub fn insert_dedup_notification(
+        &self,
+        kind: &str,
+        severity: &str,
+        title: &str,
+        message: &str,
+        dedup_window_secs: i64,
+    ) -> Result<Option<i64>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let existing: Option<(String, i64)> = guard
+            .query_row(
+                "SELECT created_utc, resolved FROM notifications
+                 WHERE kind = ?1 AND title = ?2 AND message = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![kind, title, message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("dedup notification lookup failed: {e}"))?;
+        if let Some((created_iso, resolved)) = existing {
+            if resolved == 0 {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&created_iso) {
+                    let age = (Utc::now() - dt.with_timezone(&Utc)).num_seconds().abs();
+                    if age < dedup_window_secs.max(60) {
+                        return Ok(None);
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        guard
+            .execute(
+                "INSERT INTO notifications(
+                    kind, severity, title, message, amount_usd, amount_subfils,
+                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
+                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0)",
+                params![kind, severity, title, message, now],
+            )
+            .map_err(|e| format!("insert dedup notification failed: {e}"))?;
+        Ok(Some(guard.last_insert_rowid()))
     }
 
     pub fn mark_notifications_read(&self, id: Option<i64>, all: bool) -> Result<usize, String> {
@@ -4052,7 +4262,7 @@ impl LedgerDb {
 
         let confirmed_flow_subfils = (confirmed_flow_usd * fx * 10_000.0).round() as i64;
 
-        let mut starting_cap = if same_network {
+        let starting_cap = if same_network {
             prev_start_subfils
         } else {
             cash_subfils.saturating_add(total_basis_subfils)
@@ -4069,6 +4279,11 @@ impl LedgerDb {
             );
             let _ = tx.execute(
                 "INSERT INTO app_meta(k, v) VALUES('pending_unclassified_inflow_subfils', '0')
+                 ON CONFLICT(k) DO UPDATE SET v = '0'",
+                [],
+            );
+            let _ = tx.execute(
+                "INSERT INTO app_meta(k, v) VALUES('unreconciled_drift_subfils', '0')
                  ON CONFLICT(k) DO UPDATE SET v = '0'",
                 [],
             );
@@ -4183,9 +4398,11 @@ impl LedgerDb {
                         );
                         exact_gap.saturating_sub(cur_out.saturating_sub(next_out))
                     };
-                    if residual_gap != 0 {
-                        starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
-                    }
+                    let _ = tx.execute(
+                        "INSERT INTO app_meta(k, v) VALUES('unreconciled_drift_subfils', ?1)
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        params![residual_gap.to_string()],
+                    );
                 } else {
                 let abs_sub = confirmed_flow_subfils.abs();
                 let abs_usd = (confirmed_flow_usd.abs() * 100.0).round() / 100.0;
@@ -4226,12 +4443,21 @@ impl LedgerDb {
                     );
                     exact_gap.saturating_sub(abs_sub)
                 };
-                if residual_gap != 0 {
-                    starting_cap = prev_start_subfils.saturating_add(residual_gap).max(0);
+                // P0-3: Never silently fold residual gaps into starting_capital_subfils; record honest drift!
+                let _ = tx.execute(
+                    "INSERT INTO app_meta(k, v) VALUES('unreconciled_drift_subfils', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![residual_gap.to_string()],
+                );
                 }
-                }
-            } else if exact_gap != 0 {
-                starting_cap = prev_start_subfils.saturating_add(exact_gap).max(0);
+            } else {
+                // P0-3: Never silently rewrite starting_capital_subfils to mask exchange discrepancies!
+                // Record genuine unclassified discrepancy honestly in unreconciled_drift_subfils.
+                let _ = tx.execute(
+                    "INSERT INTO app_meta(k, v) VALUES('unreconciled_drift_subfils', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![exact_gap.to_string()],
+                );
             }
         }
         tx.execute(
@@ -4617,7 +4843,8 @@ impl LedgerDb {
             .query_row(
                 "SELECT symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
                         scaled_half, entry_btc_px, algo_family, news_regime,
-                        next_move_if_up, next_move_if_down, opened_iso, updated_iso
+                        next_move_if_up, next_move_if_down, opened_iso, updated_iso,
+                        sbta_managed_qty, user_opted_in
                  FROM position_meta WHERE symbol = ?1",
                 params![sym],
                 |r| {
@@ -4635,6 +4862,8 @@ impl LedgerDb {
                         next_move_if_down: r.get(10)?,
                         opened_iso: r.get(11)?,
                         updated_iso: r.get(12)?,
+                        sbta_managed_qty: r.get::<_, f64>(13).unwrap_or(0.0).max(0.0),
+                        user_opted_in: r.get::<_, i64>(14).unwrap_or(0) != 0,
                     })
                 },
             )
@@ -4648,13 +4877,19 @@ impl LedgerDb {
             .conn
             .lock()
             .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let managed_qty = if meta.sbta_managed_qty.is_finite() {
+            meta.sbta_managed_qty.max(0.0)
+        } else {
+            0.0
+        };
         guard
             .execute(
                 "INSERT INTO position_meta(
                     symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
                     scaled_half, entry_btc_px, algo_family, news_regime,
-                    next_move_if_up, next_move_if_down, opened_iso, updated_iso
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                    next_move_if_up, next_move_if_down, opened_iso, updated_iso,
+                    sbta_managed_qty, user_opted_in
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                  ON CONFLICT(symbol) DO UPDATE SET
                     anchor_px_usd = excluded.anchor_px_usd,
                     peak_px_usd = excluded.peak_px_usd,
@@ -4667,7 +4902,9 @@ impl LedgerDb {
                     next_move_if_up = excluded.next_move_if_up,
                     next_move_if_down = excluded.next_move_if_down,
                     opened_iso = excluded.opened_iso,
-                    updated_iso = excluded.updated_iso",
+                    updated_iso = excluded.updated_iso,
+                    sbta_managed_qty = excluded.sbta_managed_qty,
+                    user_opted_in = excluded.user_opted_in",
                 params![
                     sym,
                     meta.anchor_px_usd,
@@ -4682,6 +4919,8 @@ impl LedgerDb {
                     meta.next_move_if_down,
                     meta.opened_iso,
                     meta.updated_iso,
+                    managed_qty,
+                    if meta.user_opted_in { 1_i64 } else { 0_i64 },
                 ],
             )
             .map_err(|e| format!("upsert position_meta failed: {e}"))?;
@@ -5026,6 +5265,13 @@ impl LedgerDb {
         .map_err(|e| format!("insert executed_spot_trades buy failed: {e}"))?;
 
         let _ = tx.execute(
+            "UPDATE position_meta
+             SET sbta_managed_qty = MAX(0.0, sbta_managed_qty) + ?1,
+                 updated_iso = ?2
+             WHERE symbol = ?3",
+            params![net_base_qty.max(0.0), now, sym],
+        );
+        let _ = tx.execute(
             "INSERT INTO app_meta(k, v) VALUES('last_internal_exec_iso', ?1)
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![now],
@@ -5129,6 +5375,13 @@ impl LedgerDb {
                 params![new_qty, new_cost, px_subfils, sym],
             )
             .map_err(|e| e.to_string())?;
+            let _ = tx.execute(
+                "UPDATE position_meta
+                 SET sbta_managed_qty = MAX(0.0, sbta_managed_qty - ?1),
+                     updated_iso = ?2
+                 WHERE symbol = ?3",
+                params![sold_base_qty.max(0.0), now, sym],
+            );
         }
 
         let realized = gross_proceeds_subfils
@@ -6034,12 +6287,12 @@ impl LedgerDb {
         counterfactual_best_action: &str,
         counterfactual_gain_bps: i64,
         plain_lesson: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let guard = self
             .conn
             .lock()
             .map_err(|_| "ledger mutex poisoned".to_string())?;
-        guard
+        let rows = guard
             .execute(
                 "UPDATE jepa_efference_episodes
                  SET resolved = 1,
@@ -6052,7 +6305,7 @@ impl LedgerDb {
                      counterfactual_best_action = ?7,
                      counterfactual_gain_bps = ?8,
                      plain_lesson = ?9
-                 WHERE id = ?10",
+                 WHERE id = ?10 AND resolved = 0",
                 params![
                     resolved_iso,
                     exit_px_usd,
@@ -6067,7 +6320,7 @@ impl LedgerDb {
                 ],
             )
             .map_err(|e| format!("resolve jepa episode {id} failed: {e}"))?;
-        Ok(())
+        Ok(rows > 0)
     }
 
     pub fn list_recent_jepa_episodes(
@@ -6785,7 +7038,71 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v10->v11 failed: {e}"))?;
     }
+    if current_ver < 12 {
+        let has_col = |col_name: &str| -> bool {
+            conn.prepare("PRAGMA table_info(position_meta)")
+                .and_then(|mut s| {
+                    let names: Vec<String> = s
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .flatten()
+                        .collect();
+                    Ok(names.iter().any(|n| n == col_name))
+                })
+                .unwrap_or(false)
+        };
+        if !has_col("sbta_managed_qty") {
+            conn.execute(
+                "ALTER TABLE position_meta ADD COLUMN sbta_managed_qty REAL NOT NULL DEFAULT 0.0",
+                [],
+            )
+            .map_err(|e| format!("migration v11->v12 add sbta_managed_qty failed: {e}"))?;
+        }
+        if !has_col("user_opted_in") {
+            conn.execute(
+                "ALTER TABLE position_meta ADD COLUMN user_opted_in INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("migration v11->v12 add user_opted_in failed: {e}"))?;
+        }
+        conn.execute_batch(
+            "UPDATE position_meta
+             SET sbta_managed_qty = COALESCE(
+                 (SELECT CAST(p.qty_sats AS REAL) / 100000000.0
+                  FROM positions p WHERE p.symbol = position_meta.symbol),
+                 0.0
+             )
+             WHERE algo_family != 'adopted_holding' AND sbta_managed_qty <= 0.0;
+             PRAGMA user_version = 12;",
+        )
+        .map_err(|e| format!("migration v11->v12 backfill failed: {e}"))?;
+    }
     Ok(())
+}
+
+/// P1-6: Checkpoints WAL (`TRUNCATE`), rotates any previous `.bak` -> `.bak.prev`, then copies `db_path` -> `bak_path`.
+fn rotate_and_copy_backup(conn: &Connection, db_path: &Path, bak_path: &Path) -> Result<(), String> {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    if bak_path.exists() {
+        let mut prev_os = bak_path.as_os_str().to_os_string();
+        prev_os.push(".prev");
+        let prev_path = PathBuf::from(prev_os);
+        if fs::rename(bak_path, &prev_path).is_err() {
+            let _ = fs::copy(bak_path, &prev_path);
+        }
+    }
+    fs::copy(db_path, bak_path)
+        .map_err(|e| format!("failed creating SQLite backup {}: {e}", bak_path.display()))?;
+    Ok(())
+}
+
+/// P0-4: Dynamically derives live lunar Hawl day (`1..=354`) from `hawl_start_iso`.
+pub fn derive_live_hawl_day(hawl_start_iso: &str, fallback_day: u32) -> u32 {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(hawl_start_iso) {
+        let days_elapsed = (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0);
+        ((days_elapsed % (HAWL_LUNAR_DAYS as i64)) + 1) as u32
+    } else {
+        fallback_day.clamp(1, HAWL_LUNAR_DAYS)
+    }
 }
 
 fn extract_order_ref_and_rationale(note: &str) -> (String, String) {
@@ -6921,12 +7238,15 @@ fn read_config_locked(conn: &Connection) -> Result<AccountConfigRow, String> {
         |r| {
             let init_i: i64 = r.get(0)?;
             let hawl_i: i64 = r.get(3)?;
+            let hawl_start_iso: String = r.get(4)?;
+            let stored_day = hawl_i.clamp(1, HAWL_LUNAR_DAYS as i64) as u32;
+            let live_hawl_day = derive_live_hawl_day(&hawl_start_iso, stored_day);
             Ok(AccountConfigRow {
                 initialized: init_i != 0,
                 base_currency: r.get(1)?,
                 nisab_standard: r.get(2)?,
-                hawl_day: hawl_i.clamp(1, HAWL_LUNAR_DAYS as i64) as u32,
-                hawl_start_iso: r.get(4)?,
+                hawl_day: live_hawl_day,
+                hawl_start_iso,
                 starting_capital_subfils: r.get(5)?,
                 cash_balance_subfils: r.get(6)?,
                 purification_owed_subfils: r.get(7)?,
@@ -7451,14 +7771,29 @@ mod tests {
         assert_eq!(po, 0.0);
         assert_eq!(pi, 0.0);
 
-        // Internal Spot buy fill (cash -$1000, BTC +$996) must not trigger external gap
+        // Internal Spot buy fill (cash -$1000, BTC +$996) must not trigger external gap notification,
+        // and any unrecorded -$4 fee/slippage drift must be surfaced honestly instead of mutating starting_capital.
+        let start_cap_before_fill = db.compute_statement()?.reconciliation.starting_capital_subfils;
         db.sync_live_binance_balances(
             &mk_snap(vec![("USDT", "302077.90"), ("BTC", "0.0166"), ("LINK", "100.0"), ("SMALL", "10.0")]),
             &[mk_tick("BTCUSDT", 60_000.0), mk_tick("LINKUSDT", 0.8765), mk_tick("SMALLUSDT", 0.052)],
             3.6725,
         )?;
         assert!(db.list_notifications(10)?.is_empty(), "Internal Spot fill must NEVER trigger external gap");
-        assert_eq!(db.compute_statement()?.reconciliation.discrepancy_subfils, 0);
+        let st_after_unrecorded = db.compute_statement()?;
+        assert_eq!(
+            st_after_unrecorded.reconciliation.starting_capital_subfils,
+            start_cap_before_fill,
+            "starting_capital must never be silently rewritten to hide unrecorded slippage"
+        );
+        assert!(
+            st_after_unrecorded.reconciliation.discrepancy_subfils < 0,
+            "unrecorded -$4 slippage must be reported honestly as negative discrepancy"
+        );
+        assert_eq!(
+            st_after_unrecorded.reconciliation.unreconciled_drift_subfils,
+            st_after_unrecorded.reconciliation.discrepancy_subfils
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -7597,7 +7932,7 @@ mod tests {
         assert_eq!(due[0].symbol, "ETHUSDT");
         assert_eq!(due[0].horizon_sec, 15);
 
-        db.resolve_jepa_episode(
+        assert!(db.resolve_jepa_episode(
             ep_id,
             "2026-12-07T12:05:00+00:00",
             2450.0,
@@ -7608,7 +7943,20 @@ mod tests {
             "WAIT_CASH",
             220,
             "Waiting in cash avoided a 2.2% stress drawdown.",
-        )?;
+        )?);
+        // P1-7: Duplicate resolution on the same episode must return Ok(false) (atomic AND resolved = 0 guard)
+        assert!(!db.resolve_jepa_episode(
+            ep_id,
+            "2026-12-07T12:06:00+00:00",
+            2450.0,
+            47800.0,
+            -220,
+            230,
+            "volatility_spike",
+            "WAIT_CASH",
+            220,
+            "Duplicate resolve should be a no-op.",
+        )?);
         let due_after = db.list_due_jepa_episodes("2026-12-07T12:05:00+00:00", 10)?;
         assert!(due_after.is_empty());
         let resolved = db.list_recent_jepa_episodes(10, true)?;
@@ -7881,6 +8229,70 @@ mod tests {
         assert_eq!(rows_after_bf[0].symbol, "BTCUSDT");
         assert_eq!(rows_after_bf[0].side, "SELL");
         assert_eq!(rows_after_bf[0].realized_pnl_bps, Some(500));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hawl_advances_automatically_from_start_iso_and_takeover_preserves_purification() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_hawl_purif_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        // Set hawl_start_iso to 4 days ago -> live hawl_day MUST be 5 without any manual write!
+        let four_days_ago = (Utc::now() - Duration::days(4)).to_rfc3339();
+        {
+            let guard = db.conn.lock().map_err(|_| "lock poisoned".to_string())?;
+            guard
+                .execute(
+                    "UPDATE account_config SET hawl_day = 1, hawl_start_iso = ?1, purification_owed_subfils = 500000 WHERE id = 1",
+                    params![four_days_ago],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let stmt_before = db.compute_statement()?;
+        assert_eq!(stmt_before.zakat.hawl_day, 5, "4 days elapsed must return hawl_day == 5");
+        assert!(stmt_before.zakat.is_estimate);
+        assert!(stmt_before.zakat.is_testnet, "default testnet profile must mark is_testnet=true");
+        assert_eq!(stmt_before.zakat.zakat_due_lunar_subfils, 0);
+        assert_eq!(stmt_before.zakat.purification_owed_subfils, 500_000);
+
+        // Perform takeover -> purification_owed_subfils MUST NOT be erased!
+        db.apply_takeover(&TakeoverRequest {
+            base_currency: "AED".to_string(),
+            cash_balance_aed: Some("10000.0000".to_string()),
+            cash_balance_subfils: None,
+            nisab_standard: "silver_595g".to_string(),
+            hawl_day: 5,
+            positions: vec![],
+        })?;
+        let stmt_after = db.compute_statement()?;
+        assert_eq!(
+            stmt_after.reconciliation.purification_owed_subfils, 500_000,
+            "apply_takeover must preserve purification_owed_subfils"
+        );
+        assert_eq!(stmt_after.reconciliation.discrepancy_subfils, 0);
+
+        // Switching to live + custom silver rate reflects live Zakat due
+        db.update_profile(&UpdateProfileRequest {
+            account_environment: Some("live".to_string()),
+            zakat_silver_aed_per_g: Some(5.0),
+            zakat_gold_aed_per_g: Some(380.0),
+            ..Default::default()
+        })?;
+        let stmt_live = db.compute_statement()?;
+        assert!(!stmt_live.zakat.is_testnet);
+        assert_eq!(stmt_live.zakat.silver_aed_per_g, 5.0);
+        assert_eq!(stmt_live.zakat.gold_aed_per_g, 380.0);
+        assert!(stmt_live.zakat.zakat_due_lunar_subfils > 0);
+
+        // Verify snapshot_backup rotates .bak -> .bak.prev after WAL checkpoint
+        let bak1 = db.snapshot_backup()?;
+        assert!(bak1.exists());
+        let bak2 = db.snapshot_backup()?;
+        assert!(bak2.exists());
+        let prev = dir.join("ledger.sqlite3.bak.prev");
+        assert!(prev.exists(), "second backup must rotate prior .bak to .bak.prev");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

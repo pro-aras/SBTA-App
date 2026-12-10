@@ -31,6 +31,8 @@ pub struct VaultHandlePublic {
     pub verified_at_iso: String,
     pub status: String,
     pub masked_hint: String,
+    #[serde(default)]
+    pub ip_restricted: Option<bool>,
 }
 
 impl VaultHandlePublic {
@@ -154,6 +156,7 @@ pub struct LiveVerificationOutcome {
     pub all_passed: bool,
     pub spot_only: bool,
     pub withdrawals_disabled: bool,
+    pub ip_restricted: Option<bool>,
     pub verified_mode: String,
     pub verification_note: String,
     pub checks: ApiVerificationChecks,
@@ -165,6 +168,7 @@ pub struct StoreSecretResponse {
     pub handle: VaultHandlePublic,
     pub spot_only: bool,
     pub withdrawals_disabled: bool,
+    pub ip_restricted: Option<bool>,
     pub verification_note: String,
     pub checks: ApiVerificationChecks,
     #[serde(skip_serializing)]
@@ -480,7 +484,7 @@ impl VaultManager {
             return Err(("credential too short to store in Vault".to_string(), checks));
         }
 
-        let (all_passed, spot_only, withdrawals_disabled, verified_mode, verification_note, checks, binance_account) =
+        let (all_passed, spot_only, withdrawals_disabled, ip_restricted, verified_mode, verification_note, checks, binance_account) =
             if norm_provider == "binance_testnet" || norm_provider == "binance" {
                 let outcome = verify_binance_credentials_detailed(
                     &norm_provider,
@@ -500,6 +504,7 @@ impl VaultManager {
                     outcome.all_passed,
                     outcome.spot_only,
                     outcome.withdrawals_disabled,
+                    outcome.ip_restricted,
                     outcome.verified_mode,
                     outcome.verification_note,
                     outcome.checks,
@@ -510,6 +515,7 @@ impl VaultManager {
                     true,
                     true,
                     true,
+                    None,
                     "airgapped_local_vault".to_string(),
                     format!("Encrypted {} credential stored in local Vault.", norm_provider),
                     ApiVerificationChecks::all_pending("Non-exchange credential stored locally."),
@@ -566,6 +572,7 @@ impl VaultManager {
             verified_at_iso: Utc::now().to_rfc3339(),
             status,
             masked_hint,
+            ip_restricted,
         };
 
         payload.records.push(StoredSecretRecord {
@@ -580,6 +587,7 @@ impl VaultManager {
             handle,
             spot_only,
             withdrawals_disabled,
+            ip_restricted,
             verification_note,
             checks,
             binance_account,
@@ -702,6 +710,18 @@ impl VaultManager {
 
     /// Stores or replaces an optional custom OpenAI-compatible chat API key in the encrypted Vault.
     /// Plaintext key is NEVER returned in public status responses or passed into AI prompts.
+    /// Returns the `ip_restricted` status (`Some(true)`, `Some(false)`, or `None`) of the active
+    /// verified live Official Binance Spot key, if one is connected.
+    pub fn live_binance_ip_restricted(&self) -> Option<bool> {
+        let payload = self.load_payload().ok()?;
+        for rec in payload.records.iter().rev() {
+            if rec.handle.provider == "binance" && rec.handle.is_verified_active_binance() {
+                return rec.handle.ip_restricted;
+            }
+        }
+        None
+    }
+
     pub fn store_custom_chat_api_key(&self, api_key: &str) -> Result<VaultHandlePublic, String> {
         let clean_owned = sanitize_api_credential(api_key);
         let clean = clean_owned.as_str();
@@ -723,6 +743,7 @@ impl VaultManager {
             verified_at_iso: Utc::now().to_rfc3339(),
             status: "ACTIVE_AIRGAPPED".to_string(),
             masked_hint: mask_secret_tail(clean),
+            ip_restricted: None,
         };
         payload.records.push(StoredSecretRecord {
             handle: handle.clone(),
@@ -800,6 +821,7 @@ impl VaultManager {
             verified_at_iso: Utc::now().to_rfc3339(),
             status: "ACTIVE_AIRGAPPED".to_string(),
             masked_hint: mask_secret_tail(clean_tok),
+            ip_restricted: None,
         };
         payload.records.push(StoredSecretRecord {
             handle: handle.clone(),
@@ -1314,6 +1336,7 @@ struct BinanceApiRestrictions {
     enable_options: bool,
     enable_portfolio_margin: bool,
     enable_spot_trading: bool,
+    ip_restrict: Option<bool>,
 }
 
 async fn fetch_binance_api_restrictions(
@@ -1402,6 +1425,9 @@ async fn fetch_binance_api_restrictions(
                         .get("enableSpotAndMarginTrading")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false);
+                    let ip_restrict = json
+                        .get("ipRestrict")
+                        .and_then(serde_json::Value::as_bool);
 
                     return Ok(BinanceApiRestrictions {
                         enable_withdrawals,
@@ -1410,6 +1436,7 @@ async fn fetch_binance_api_restrictions(
                         enable_options,
                         enable_portfolio_margin,
                         enable_spot_trading,
+                        ip_restrict,
                     });
                 }
                 Err(e) => {
@@ -1486,6 +1513,7 @@ pub async fn verify_binance_credentials_detailed(
             all_passed: false,
             spot_only: !has_margin_marker,
             withdrawals_disabled: !has_withdraw_marker,
+            ip_restricted: None,
             verified_mode: "policy_rejected".to_string(),
             verification_note: note,
             checks,
@@ -1518,6 +1546,7 @@ pub async fn verify_binance_credentials_detailed(
             all_passed: false,
             spot_only: false,
             withdrawals_disabled: false,
+            ip_restricted: None,
             verified_mode: "invalid_input".to_string(),
             verification_note: note,
             checks,
@@ -1532,6 +1561,7 @@ pub async fn verify_binance_credentials_detailed(
             all_passed: false,
             spot_only: false,
             withdrawals_disabled: false,
+            ip_restricted: None,
             verified_mode: "unverified_offline".to_string(),
             verification_note: "Credentials encrypted locally as unverified; live Binance permission checks must pass before syncing or trading.".to_string(),
             checks: ApiVerificationChecks::all_pending("Live Binance verification has not run yet."),
@@ -1594,6 +1624,7 @@ pub async fn verify_binance_credentials_detailed(
                     all_passed: all_ok,
                     spot_only: spot_ok,
                     withdrawals_disabled: wd_ok,
+                    ip_restricted: None,
                     verified_mode: if all_ok {
                         "live_binance_testnet_verified".to_string()
                     } else {
@@ -1644,6 +1675,7 @@ pub async fn verify_binance_credentials_detailed(
                     all_passed: false,
                     spot_only: false,
                     withdrawals_disabled: false,
+                    ip_restricted: None,
                     verified_mode: vmode,
                     verification_note: clean_err,
                     checks,
@@ -1749,6 +1781,7 @@ pub async fn verify_binance_credentials_detailed(
                 all_passed: all_ok,
                 spot_only: spot_ok && margin_ok,
                 withdrawals_disabled: wd_ok,
+                ip_restricted: rest.ip_restrict,
                 verified_mode: if !all_ok {
                     "policy_rejected".to_string()
                 } else if can_spot_trade {
@@ -1803,6 +1836,7 @@ pub async fn verify_binance_credentials_detailed(
                     all_passed: true,
                     spot_only: true,
                     withdrawals_disabled: true,
+                    ip_restricted: None,
                     verified_mode: "binance_spot_readonly_verified".to_string(),
                     verification_note: note,
                     checks,
@@ -1844,6 +1878,7 @@ pub async fn verify_binance_credentials_detailed(
                 all_passed: false,
                 spot_only: false,
                 withdrawals_disabled: false,
+                ip_restricted: None,
                 verified_mode: "restrictions_unverified".to_string(),
                 verification_note: note,
                 checks,
@@ -1890,6 +1925,7 @@ pub async fn verify_binance_credentials_detailed(
                 all_passed: false,
                 spot_only: false,
                 withdrawals_disabled: false,
+                ip_restricted: None,
                 verified_mode: vmode,
                 verification_note: clean_err,
                 checks,
@@ -2083,5 +2119,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn vault_handle_ip_restricted_deserializes_with_backward_compat() {
+        let legacy_json = r#"{
+            "id": "vlt_binance_01",
+            "provider": "binance",
+            "label": "Live Key",
+            "spot_only": true,
+            "withdrawals_disabled": true,
+            "verified_mode": "binance_sapi_live",
+            "verified_at_iso": "2026-12-01T00:00:00Z",
+            "status": "ACTIVE_AIRGAPPED",
+            "masked_hint": "••••1234"
+        }"#;
+        let legacy: VaultHandlePublic = serde_json::from_str(legacy_json).expect("parse legacy");
+        assert_eq!(legacy.ip_restricted, None);
+
+        let unrestricted_json = r#"{
+            "id": "vlt_binance_02",
+            "provider": "binance",
+            "label": "Live Key",
+            "spot_only": true,
+            "withdrawals_disabled": true,
+            "verified_mode": "binance_sapi_live",
+            "verified_at_iso": "2026-12-01T00:00:00Z",
+            "status": "ACTIVE_AIRGAPPED",
+            "masked_hint": "••••5678",
+            "ip_restricted": false
+        }"#;
+        let parsed: VaultHandlePublic = serde_json::from_str(unrestricted_json).expect("parse ip_restricted");
+        assert_eq!(parsed.ip_restricted, Some(false));
     }
 }

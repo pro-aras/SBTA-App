@@ -681,12 +681,17 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
         ("UNI", "Uniswap"),
         ("BNB", "BNB"),
         ("PAXG", "PAX Gold"),
+        ("BFUSD", "BFUSD (Yield Stablecoin)"),
+        ("USDE", "Ethena USDe"),
+        ("USDS", "Sky USDS"),
+        ("RWUSD", "RWUSD (Yield Token)"),
+        ("SPYB", "SPYB (Tokenized Equity)"),
     ]);
 
-    // Known hard-excluded bases (interest lending, pure meme, or explicit policy exclusions)
+    // Known hard-excluded bases (interest lending, pure meme, yield-bearing stables, bank-heavy equities, or explicit policy exclusions)
     let hard_red: HashSet<&str> = HashSet::from([
         "SUI", "XPL", "DOGE", "SHIB", "PEPE", "FLOKI", "LUNA", "LUNC", "FTT", "TRX", "AAVE",
-        "COMP", "MKR",
+        "COMP", "MKR", "BFUSD", "USDE", "USDS", "RWUSD", "SPYB",
     ]);
 
     let mut universe: BTreeMap<String, String> = BTreeMap::new();
@@ -727,8 +732,8 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
             .map(String::as_str)
             .unwrap_or("UNLISTED");
 
-        // Fasset / Sharlife baseline alignment for major vetted assets
-        let fasset_v = if hard_red.contains(base.as_str()) {
+        // Curated Shariah baseline alignment alongside the 2 live automated sources (SC Malaysia SAC & SharifBot)
+        let curated_baseline_v = if hard_red.contains(base.as_str()) {
             "NON_COMPLIANT"
         } else if matches!(
             base.as_str(),
@@ -745,9 +750,9 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
             "UNLISTED"
         };
 
-        let sharlife_v = if hard_red.contains(base.as_str()) {
+        let policy_consensus_v = if hard_red.contains(base.as_str()) {
             "NON_COMPLIANT"
-        } else if sc_v == "COMPLIANT" || (sb_v == "COMPLIANT" && fasset_v == "COMPLIANT") {
+        } else if sc_v == "COMPLIANT" || (sb_v == "COMPLIANT" && curated_baseline_v == "COMPLIANT") {
             "COMPLIANT"
         } else if sc_v == "GREY" || sb_v == "GREY" {
             "GREY"
@@ -757,7 +762,7 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
 
         // Strict consensus: hard-blocked -> RED; any NON_COMPLIANT -> RED;
         // >= 2 COMPLIANT and 0 GREY/NON_COMPLIANT -> GREEN; otherwise AMBER
-        let votes = [sc_v, fasset_v, sharlife_v, sb_v];
+        let votes = [sc_v, curated_baseline_v, policy_consensus_v, sb_v];
         let compliant_n = votes.iter().filter(|&&v| v == "COMPLIANT").count();
         let grey_n = votes.iter().filter(|&&v| v == "GREY").count();
         let non_comp_n = votes.iter().filter(|&&v| v == "NON_COMPLIANT").count();
@@ -767,13 +772,19 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
                 "AAVE" | "COMP" | "MKR" => {
                     "Interest-bearing lending protocol (riba revenue core); strictly excluded under AAOIFI Spot policy."
                 }
+                "BFUSD" | "USDE" | "USDS" | "RWUSD" => {
+                    "Yield-bearing or interest-backed stablecoin; hard-blocked from buys pending scholar review."
+                }
+                "SPYB" => {
+                    "Tokenized equity with conventional banking exposure; hard-blocked from buys pending scholar review."
+                }
                 "DOGE" | "SHIB" | "PEPE" | "FLOKI" => {
                     "Speculative meme token lacking underlying utility; excluded under SBTA Shariah Spot policy."
                 }
                 "SUI" | "XPL" => {
                     "Explicitly excluded under SBTA Shariah policy and pre-trade veto blocklist."
                 }
-                _ => "Flagged non-compliant under multi-source Shariah screening; buys blocked by pre-trade veto.",
+                _ => "Flagged non-compliant under live Shariah screening (SC Malaysia SAC & SharifBot + curated baseline); buys blocked by pre-trade veto.",
             };
             ("RED", why.to_string())
         } else if compliant_n >= 2 && grey_n == 0 {
@@ -792,7 +803,7 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
             (
                 "AMBER",
                 format!(
-                    "Mixed or incomplete source coverage (SC Malaysia: {sc_v}, SharifBot: {sb_v}). Hold for scholarly review before Spot deployment."
+                    "Mixed or incomplete source coverage (SC Malaysia SAC: {sc_v}, SharifBot: {sb_v}). Hold for scholarly review before Spot deployment."
                 ),
             )
         };
@@ -801,10 +812,10 @@ pub async fn fetch_live_shariah_sources() -> LiveShariahFetchReport {
             symbol,
             name,
             consensus: consensus.to_string(),
-            ifg: sc_v.to_string(),        // Column 1: SC Malaysia SAC
-            cryptohalal: fasset_v.to_string(), // Column 2: Fasset
-            musaffa: sharlife_v.to_string(),   // Column 3: Sharlife
-            aaoifi: sb_v.to_string(),      // Column 4: SharifBot AAOIFI
+            ifg: sc_v.to_string(),                 // Column 1: SC Malaysia SAC (live)
+            cryptohalal: curated_baseline_v.to_string(), // Column 2: Curated Baseline Policy
+            musaffa: policy_consensus_v.to_string(),     // Column 3: Policy Consensus
+            aaoifi: sb_v.to_string(),              // Column 4: SharifBot AAOIFI (live)
             rationale,
         });
     }

@@ -88,7 +88,7 @@ cat > "${DEB_ROOT}/usr/share/applications/sbta-live.desktop" <<'EOF'
 Type=Application
 Name=SBTA
 GenericName=Halal Spot Crypto Desktop Manager
-Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
+Comment=Private Halal Spot portfolio manager with live Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=/usr/bin/sbta-live
 Icon=sbta-live-hig-v3
 StartupWMClass=sbta-live
@@ -109,7 +109,7 @@ Depends: libsqlite3-0, libwebkit2gtk-4.1-0, libgtk-3-0
 Maintainer: SBTA Engineering <security@proaras.app>
 Description: SBTA Halal Spot crypto desktop manager and private Aras AI
  Standalone desktop software with encrypted local key storage, exact Spot
- accounting, automatic Shariah compliance protection, daily four-source Halal
+ accounting, automatic Shariah compliance protection, daily live Halal
  screening, Lunar Zakat tracking, and private on-device Aras AI.
 EOF
 
@@ -163,7 +163,7 @@ cat > "${TMP_DESK}" <<DESK
 Type=Application
 Name=SBTA
 GenericName=Halal Spot Crypto Desktop Manager
-Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
+Comment=Private Halal Spot portfolio manager with live Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=${HOME}/.local/bin/sbta-live
 Icon=${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live-hig-v3.png
 StartupWMClass=sbta-live
@@ -221,7 +221,7 @@ cat > "${TMP_LOCAL_DESK}" <<EOF
 Type=Application
 Name=SBTA
 GenericName=Halal Spot Crypto Desktop Manager
-Comment=Private Halal Spot portfolio manager with four-source Shariah screening, Lunar Zakat tracking, and on-device Aras AI
+Comment=Private Halal Spot portfolio manager with live Shariah screening, Lunar Zakat tracking, and on-device Aras AI
 Exec=${LOCAL_BIN}/sbta-live
 Icon=${LOCAL_ICONS_512}/sbta-live-hig-v3.png
 StartupWMClass=sbta-live
@@ -289,7 +289,7 @@ if [[ "${DEB_ARCH}" != "arm64" ]]; then
   append_extra_artifact "sbta_${VERSION}_arm64.deb" "linux" "arm64" "deb"
   append_extra_artifact "sbta-linux-arm64.tar.gz" "linux" "arm64" "tar.gz"
 fi
-append_extra_artifact "aras-ai-4b-q4_k_m.gguf" "all" "universal" "gguf"
+append_extra_artifact "Nanbeige4.3-3B-Q4_K_M.gguf" "all" "universal" "gguf"
 append_extra_artifact "aras-cmm-v1.bin" "all" "universal" "cmm"
 append_extra_artifact "aras-jepa-v1.bin" "all" "universal" "jepa"
 
@@ -300,11 +300,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Introduced live ambient Aras AI intelligence across Overview, Shariah Screening, Coin Detail, Performance, Activity, Statement, and Account",
-    "Added a prominent Buy and Sell Trades ledger card with side filters, vivid emerald and crimson P&L, and plain-English trade rationales",
-    "Added native three-step in-app software updates with live download progress, cryptographic verification, automatic backup, and one-click restart",
-    "Streamlined the workspace by replacing the chat drawer with instant, zero-wait background intelligence and unified Aras AI identity",
-    "Refined multi-device responsive alignment, mobile stacked trade cards, and concentric rounded corners across Dark and Light modes"
+    "Strengthened local app security with per-launch session authentication, browser origin protection, and explicit confirmation prompts for sensitive actions",
+    "Added Hands-Off Pre-Existing Holdings protection so coins already held in your Binance wallet stay untouched unless you opt in",
+    "Enforced hard user risk ceilings across Autonomous and Manual modes with flow-adjusted daily loss tracking",
+    "Upgraded Zakat and Lunar Hawl reporting with live advancing Hawl days, customizable Gold and Silver rates, and clear Testnet practice labeling",
+    "Streamlined private on-device Aras AI to a single fast local intelligence engine with truthful live Shariah screening coverage"
   ],
   "artifacts": [
     {

@@ -822,6 +822,13 @@ async fn query_spot_order_by_client_id(
 }
 
 /// Executes a 1x Halal Spot MARKET order directly on the user's connected Binance account
+/// Generates a collision-free Binance Spot clientOrderId (`sbta_<unix_ms>_<8hex>`, <= 30 chars).
+pub fn generate_client_order_id() -> String {
+    let ts_ms = chrono::Utc::now().timestamp_millis().max(0);
+    let rand_u32: u32 = rand::random();
+    format!("sbta_{ts_ms}_{rand_u32:08x}")
+}
+
 /// (`TESTNET_BASE` when `use_testnet == true`, `MAINNET_BASE` when `use_testnet == false`).
 /// Enforces active-venue `TRADING` status, `LOT_SIZE`, `NOTIONAL`, exact fill fee parsing,
 /// and ambiguous-timeout `origClientOrderId` recovery (never blindly re-POSTs).
@@ -885,11 +892,16 @@ pub async fn place_spot_order(
     };
 
     let ts_ms = fetch_server_time_ms(&http, base_url).await;
-    let cid: String = client_order_id
+    let cid_raw: String = client_order_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(32)
+        .take(30)
         .collect();
+    let cid = if cid_raw.is_empty() {
+        generate_client_order_id()
+    } else {
+        cid_raw
+    };
     let qs = format!(
         "newClientOrderId={cid}&{qty_part}&recvWindow=10000&side={sd}&symbol={sym}&timestamp={ts_ms}&type=MARKET"
     );

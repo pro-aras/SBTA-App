@@ -4356,7 +4356,7 @@ fn build_deterministic_ambient_pulse(
 
     let screening_insight = if snap.tradable_held_red_count > 0 {
         format!(
-            "{} tradable RED holding detected; Shariah protection blocks new buys and queues compliant unwind.",
+            "{} tradable RED holding detected; Shariah protection blocks new buys and awaits your confirmation to unwind.",
             snap.tradable_held_red_count
         )
     } else if snap.quarantined_or_dust_red_count > 0 {
@@ -4365,7 +4365,7 @@ fn build_deterministic_ambient_pulse(
             snap.quarantined_or_dust_red_count
         )
     } else {
-        "Zero RED holdings active; all Spot entries pass 4-source Shariah GREEN consensus first."
+        "Zero RED holdings active; all Spot entries pass live Shariah GREEN consensus first."
             .to_string()
     };
 
@@ -4394,12 +4394,26 @@ fn build_deterministic_ambient_pulse(
         )
     };
 
-    let statement_insight = format!(
-        "Ledger reconciliation discrepancy is {} AED on Hawl day {}/354 with Zakat due {}.",
-        snap.discrepancy_aed,
-        snap.hawl_day,
-        fmt_cur(snap.zakat_due_usd)
-    );
+    let statement_insight = if snap.account_environment != "live" {
+        format!(
+            "Practice Only (Testnet): simulated balances are not zakatable; ledger discrepancy is {} AED.",
+            snap.discrepancy_aed
+        )
+    } else if snap.hawl_day < 354 {
+        format!(
+            "Ledger discrepancy is {} AED on Hawl day {}/354 with estimated Zakat {} (due on Day 354).",
+            snap.discrepancy_aed,
+            snap.hawl_day,
+            fmt_cur(snap.zakat_due_usd)
+        )
+    } else {
+        format!(
+            "Ledger discrepancy is {} AED on Hawl day {}/354 with Zakat due {}.",
+            snap.discrepancy_aed,
+            snap.hawl_day,
+            fmt_cur(snap.zakat_due_usd)
+        )
+    };
 
     let account_insight = if snap.ip_needs_binance_update {
         format!(
@@ -4690,7 +4704,7 @@ fn build_coin_brief_inputs(
         let rat = token_audit
             .map(|t| t.rationale.trim())
             .filter(|s| !s.is_empty())
-            .unwrap_or("4-source Shariah consensus marks this asset non-compliant.");
+            .unwrap_or("Live Shariah consensus marks this asset non-compliant.");
         format!(
             "{sym} is marked RED by Shariah screening and blocked from Spot buys. {rat}"
         )

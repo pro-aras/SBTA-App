@@ -7,8 +7,7 @@ use crate::autonomous::{
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, verify_binance_account,
 };
-use crate::brain::{BrainEngine, NewsFeedResponse, UiContextHint};
-use crate::harness::{StreamChunk, ThinkingMode};
+use crate::brain::{BrainEngine, NewsFeedResponse};
 use crate::ip_monitor::{
     check_and_notify_ip_change, detect_public_ipv4, format_ip_alert_message,
     read_ip_monitor_status, send_telegram_message, verify_telegram_bot_and_chat,
@@ -31,28 +30,23 @@ use crate::vault::{
     verify_binance_credentials_detailed, ApiCheckItem, ApiVerificationChecks, VaultManager,
 };
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        Path, Query, Request, State,
     },
-    http::{header, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse, Response,
-    },
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
 use chrono::Utc;
-use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::convert::Infallible;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 pub const EMBEDDED_UI_HTML: &str = include_str!("../ui/index.html");
 pub const EMBEDDED_LOGO_PNG: &[u8] = include_bytes!("../assets/sbta-logo.png");
@@ -89,6 +83,7 @@ pub struct ActiveSpotPositionView {
 pub struct AppState {
     pub port: u16,
     pub started_at: Instant,
+    session_token: String,
     pub vault: Arc<VaultManager>,
     pub ledger: Arc<LedgerDb>,
     pub brain: BrainEngine,
@@ -96,11 +91,19 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<String>,
     pub engine_cycle_gate: Arc<AsyncMutex<()>>,
     pub exchange_sync_lock: Arc<AsyncMutex<()>>,
+    pub jepa_resolve_lock: Arc<AsyncMutex<()>>,
     pub auto_sync_status: Mutex<AutoSyncStatus>,
 }
 
 impl AppState {
+    pub fn session_token(&self) -> &str {
+        &self.session_token
+    }
+
     pub fn new(port: u16, vault: VaultManager, ledger: LedgerDb) -> Arc<Self> {
+        let mut token_bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token_bytes);
+        let session_token = hex::encode(token_bytes);
         let vault = Arc::new(vault);
         let ledger = Arc::new(ledger);
         sync_installed_binary_version(&ledger);
@@ -136,19 +139,21 @@ impl AppState {
         let saved_model_trim = saved_model_id.trim();
         let is_legacy_picker_id = matches!(
             saved_model_trim,
-            "nanbeige-4.3-3b" | "nanbeige-4.3-3b-hq" | "qwen3-4b"
+            "aras-ai-4b" | "nanbeige-4.3-3b" | "nanbeige-4.3-3b-hq" | "qwen3-4b"
         );
         if is_legacy_picker_id
             && brain
                 .list_local_models()
                 .models
                 .iter()
-                .any(|m| m.id == "aras-ai-4b" && m.installed)
+                .any(|m| m.id == "aras-ai-3b" && m.installed)
         {
-            let _ = ledger.set_meta("active_local_model_id", "aras-ai-4b");
-            brain.hydrate_active_model_id("aras-ai-4b");
-        } else if !saved_model_trim.is_empty() {
+            let _ = ledger.set_meta("active_local_model_id", "aras-ai-3b");
+            brain.hydrate_active_model_id("aras-ai-3b");
+        } else if !saved_model_trim.is_empty() && !is_legacy_picker_id {
             brain.hydrate_active_model_id(saved_model_trim);
+        } else {
+            brain.hydrate_active_model_id("aras-ai-3b");
         }
         let last_loaded_model = ledger.get_meta("engine_last_model_loaded", "");
         let last_loaded_low = last_loaded_model.to_ascii_lowercase();
@@ -164,6 +169,7 @@ impl AppState {
         Arc::new(Self {
             port,
             started_at: Instant::now(),
+            session_token,
             vault,
             ledger,
             brain,
@@ -171,6 +177,7 @@ impl AppState {
             ws_tx,
             engine_cycle_gate: Arc::new(AsyncMutex::new(())),
             exchange_sync_lock: Arc::new(AsyncMutex::new(())),
+            jepa_resolve_lock: Arc::new(AsyncMutex::new(())),
             auto_sync_status: Mutex::new(init_sync),
         })
     }
@@ -665,12 +672,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     .get_profile()
                     .map(|p| p.account_environment != "live")
                     .unwrap_or(true);
+                let _jepa_guard = st_fast_ep.jepa_resolve_lock.lock().await;
                 let resolved = SpotEngine::resolve_due_jepa_episodes(
                     &st_fast_ep.ledger,
                     &st_fast_ep.brain,
                     is_testnet,
                 )
                 .await;
+                drop(_jepa_guard);
                 if resolved > 0 {
                     st_fast_ep.refresh_ecosystem("jepa_post_mortem");
                     st_fast_ep.broadcast_event(json!({
@@ -697,12 +706,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
                 // Always resolve due committed JEPA efference episodes every 5m even when paused/advisory
                 if tick_count % 5 == 0 {
+                    let _jepa_guard = st_engine.jepa_resolve_lock.lock().await;
                     let resolved = SpotEngine::resolve_due_jepa_episodes(
                         &st_engine.ledger,
                         &st_engine.brain,
                         is_testnet,
                     )
                     .await;
+                    drop(_jepa_guard);
                     if resolved > 0 {
                         st_engine.refresh_ecosystem("jepa_post_mortem");
                         st_engine.broadcast_event(json!({
@@ -773,10 +784,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     continue;
                 };
                 let _sync_guard = st_engine.exchange_sync_lock.lock().await;
+                let _jepa_guard = st_engine.jepa_resolve_lock.lock().await;
                 if SpotEngine::run_cycle(&st_engine.ledger, &st_engine.vault, &st_engine.brain)
                     .await
                     .is_ok()
                 {
+                    drop(_jepa_guard);
                     drop(_sync_guard);
                     let auto_cal =
                         resolve_current_calibration(&st_engine.ledger, &st_engine.vault);
@@ -919,14 +932,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vault/verify-preview", post(api_vault_verify_preview))
         .route("/api/vault/store", post(api_vault_store))
         .route("/api/vault/handle/:id", delete(api_vault_delete))
-        .route("/api/chat/history", get(api_chat_history))
-        .route("/api/chat", post(api_chat_post))
-        .route("/api/chat/stream", post(api_chat_stream))
-        .route(
-            "/api/chat/provider",
-            get(api_chat_provider_get).post(api_chat_provider_post),
-        )
-        .route("/api/chat/provider/test", post(api_chat_provider_test))
         .route("/api/aras/briefing", get(api_aras_briefing))
         .route("/api/aras/coin-brief/:symbol", get(api_aras_coin_brief))
         .route("/api/cmm/status", get(api_cmm_status))
@@ -962,13 +967,166 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/updates/install", post(api_updates_install))
         .route("/api/updates/apply", post(api_updates_apply))
         .route("/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_middleware,
+        ))
         .with_state(state)
 }
 
-async fn serve_index() -> impl IntoResponse {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_allowed_host_header(host: &str, bound_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == format!("127.0.0.1:{bound_port}")
+        || h == format!("localhost:{bound_port}")
+        || (bound_port == 80 && (h == "127.0.0.1" || h == "localhost"))
+}
+
+fn is_allowed_origin_header(origin: &str, bound_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{bound_port}")
+        || o == format!("http://localhost:{bound_port}")
+        || (bound_port == 80 && (o == "http://127.0.0.1" || o == "http://localhost"))
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("token=") {
+            let decoded = urlencoding::decode(val)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| val.to_string());
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn security_middleware(
+    State(st): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Strict Host header check (blocks DNS rebinding attacks).
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| is_allowed_host_header(h, st.port))
+        .unwrap_or(false);
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "Forbidden Host header" })),
+        )
+            .into_response();
+    }
+
+    // 2. Strict Origin header check when present (blocks cross-origin CSRF).
+    if let Some(origin_val) = req.headers().get(header::ORIGIN) {
+        let origin_ok = origin_val
+            .to_str()
+            .ok()
+            .map(|o| is_allowed_origin_header(o, st.port))
+            .unwrap_or(false);
+        if !origin_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Forbidden cross-origin request" })),
+            )
+                .into_response();
+        }
+    }
+
+    let path = req.uri().path();
+    let method = req.method().clone();
+
+    // 3. Block cross-site top-level/iframe requests to `/` (`Sec-Fetch-Site: cross-site`).
+    if path == "/" {
+        let is_cross_site = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+            .unwrap_or(false);
+        if is_cross_site {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Cross-site access forbidden" })),
+            )
+                .into_response();
+        }
+    }
+
+    // 4. Per-launch 256-bit session token enforcement on all `/api/*` (except `GET /api/health`) and `/ws`.
+    let is_public_health = path == "/api/health" && method == Method::GET;
+    let requires_token = (path.starts_with("/api/") && !is_public_health) || path == "/ws";
+    if requires_token {
+        let header_token = req
+            .headers()
+            .get("x-sbta-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let allow_query_token =
+            path == "/ws" || (path == "/api/export/trades.csv" && method == Method::GET);
+        let provided = header_token.or_else(|| {
+            if allow_query_token {
+                extract_query_token(req.uri().query())
+            } else {
+                None
+            }
+        });
+        let authed = provided
+            .as_deref()
+            .map(|tok| constant_time_eq(tok.as_bytes(), st.session_token().as_bytes()))
+            .unwrap_or(false);
+        if !authed {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "Unauthorized: missing or invalid SBTA session token"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
+async fn serve_index(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    let meta_tag = format!(
+        "<meta name=\"sbta-token\" content=\"{}\">",
+        st.session_token()
+    );
+    let html = if EMBEDDED_UI_HTML.contains("<head>") {
+        EMBEDDED_UI_HTML.replacen("<head>", &format!("<head>\n{meta_tag}"), 1)
+    } else {
+        format!("{meta_tag}\n{EMBEDDED_UI_HTML}")
+    };
     (
-        [(header::CACHE_CONTROL, "no-store")],
-        Html(EMBEDDED_UI_HTML),
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(html),
     )
 }
 
@@ -992,25 +1150,10 @@ async fn serve_logo_192_png() -> impl IntoResponse {
     )
 }
 
-async fn api_health(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let harness = st.brain.harness_status().await;
-    let ver = st.ledger.get_meta("current_version", APP_VERSION);
-    let schema_ver = st.ledger.schema_version().unwrap_or(0);
-    let bin_path = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "sbta-live".to_string());
+async fn api_health() -> Json<Value> {
     Json(json!({
         "ok": true,
-        "app": "sbta-live",
-        "version": ver,
-        "port": st.port,
-        "vault_dir": st.vault.vault_dir().display().to_string(),
-        "binary_path": bin_path,
-        "vault_separated": st.vault.is_separated(),
-        "db_schema_version": schema_ver,
-        "ollama_connected": harness.connected,
-        "ollama_model": harness.model,
-        "uptime_sec": st.started_at.elapsed().as_secs()
+        "version": APP_VERSION
     }))
 }
 
@@ -1026,9 +1169,30 @@ async fn api_state(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct RecalibrateReq {
+    #[serde(default)]
+    confirm_reset_drawdown: bool,
+}
+
+async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: RecalibrateReq = if body.is_empty() {
+        RecalibrateReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Invalid JSON body: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
     let cal = recalibrate_live(&st.ledger, &st.vault, &st.brain).await;
-    if cal.status == "active" {
+    let drawdown_anchor_reset = cal.status == "active" && req.confirm_reset_drawdown;
+    if drawdown_anchor_reset {
         st.ledger.reset_drawdown_hwm_anchor();
     }
     st.brain
@@ -1043,6 +1207,7 @@ async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>) -> Response
     let state_json = st.build_state_json().await.ok();
     Json(json!({
         "ok": true,
+        "drawdown_anchor_reset": drawdown_anchor_reset,
         "autonomous_state": cal,
         "state": state_json
     }))
@@ -1445,162 +1610,6 @@ async fn api_jepa_evolve(State(st): State<Arc<AppState>>) -> Response {
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatProviderUpdateReq {
-    mode: String,
-    #[serde(default)]
-    endpoint_url: String,
-    #[serde(default)]
-    model_name: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    clear_api_key: bool,
-}
-
-async fn api_chat_provider_get(State(st): State<Arc<AppState>>) -> Response {
-    let cfg = st
-        .ledger
-        .get_chat_provider_config(st.vault.has_custom_chat_api_key());
-    Json(json!({ "ok": true, "chat_provider": cfg })).into_response()
-}
-
-async fn api_chat_provider_post(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatProviderUpdateReq>,
-) -> Response {
-    let mode_norm = if req.mode.trim().eq_ignore_ascii_case("custom") {
-        "custom"
-    } else {
-        "builtin"
-    };
-    if mode_norm == "custom" {
-        let ep = req.endpoint_url.trim();
-        let mdl = req.model_name.trim();
-        if ep.is_empty() || (!ep.starts_with("http://") && !ep.starts_with("https://")) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "ok": false,
-                    "error": "Enter a valid http:// or https:// endpoint URL for your custom chat model."
-                })),
-            )
-                .into_response();
-        }
-        if mdl.is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "ok": false,
-                    "error": "Enter the model name served by your custom chat endpoint."
-                })),
-            )
-                .into_response();
-        }
-    }
-    if req.clear_api_key {
-        let _ = st.vault.clear_custom_chat_api_key();
-    } else if !req.api_key.trim().is_empty() {
-        if let Err(e) = st.vault.store_custom_chat_api_key(req.api_key.trim()) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e })),
-            )
-                .into_response();
-        }
-    }
-    if let Err(e) = st
-        .ledger
-        .set_chat_provider_config(mode_norm, &req.endpoint_url, &req.model_name)
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response();
-    }
-    let cfg = st
-        .ledger
-        .get_chat_provider_config(st.vault.has_custom_chat_api_key());
-    st.broadcast_event(json!({
-        "type": "state_changed",
-        "reason": "chat_provider_updated",
-        "ts_iso": Utc::now().to_rfc3339()
-    }));
-    let state_json = st.build_state_json().await.ok();
-    Json(json!({
-        "ok": true,
-        "chat_provider": cfg,
-        "state": state_json
-    }))
-    .into_response()
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatProviderTestReq {
-    #[serde(default)]
-    endpoint_url: String,
-    #[serde(default)]
-    model_name: String,
-    #[serde(default)]
-    api_key: String,
-}
-
-async fn api_chat_provider_test(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatProviderTestReq>,
-) -> Response {
-    let ep = req.endpoint_url.trim();
-    let mdl = req.model_name.trim();
-    if ep.is_empty() || (!ep.starts_with("http://") && !ep.starts_with("https://")) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "Enter a valid http:// or https:// endpoint URL first."
-            })),
-        )
-            .into_response();
-    }
-    if mdl.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "Enter the model name served by your custom chat endpoint first."
-            })),
-        )
-            .into_response();
-    }
-    let clean_inline = sanitize_api_credential(&req.api_key);
-    let effective_key = if !clean_inline.is_empty() {
-        Some(clean_inline)
-    } else {
-        st.vault.get_custom_chat_api_key().ok().flatten()
-    };
-    match st
-        .brain
-        .test_custom_chat_connection(ep, mdl, effective_key.as_deref())
-        .await
-    {
-        Ok((reply_preview, latency_ms)) => Json(json!({
-            "ok": true,
-            "latency_ms": latency_ms,
-            "reply_preview": reply_preview,
-            "message": format!("Connected cleanly to {mdl} ({latency_ms} ms).")
-        }))
-        .into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": err
-            })),
         )
             .into_response(),
     }
@@ -2202,11 +2211,36 @@ async fn api_export_trades_csv(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn api_takeover(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<TakeoverRequest>,
-) -> Response {
-    if let Err(e) = st.ledger.apply_takeover(&req) {
+#[derive(Debug, Deserialize)]
+struct ConfirmedTakeoverRequest {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(flatten)]
+    inner: TakeoverRequest,
+}
+
+async fn api_takeover(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: ConfirmedTakeoverRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok": false, "error": format!("Invalid takeover JSON: {e}")})),
+            )
+                .into_response();
+        }
+    };
+    if !req.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Explicit confirmation required: pass {\"confirm\": true} to reset/initialize the ledger."
+            })),
+        )
+            .into_response();
+    }
+    if let Err(e) = st.ledger.apply_takeover(&req.inner) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": e})),
@@ -3236,10 +3270,41 @@ async fn api_vault_store(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ConfirmActionReq {
+    #[serde(default)]
+    confirm: bool,
+}
+
 async fn api_vault_delete(
     State(st): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Response {
+    let req: ConfirmActionReq = if body.is_empty() {
+        ConfirmActionReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"ok": false, "error": format!("Invalid JSON body: {e}")})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if !req.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Explicit confirmation required: send {\"confirm\": true} to delete an API credential."
+            })),
+        )
+            .into_response();
+    }
     match st.vault.delete_handle(&id) {
         Ok(_) => {
             let mut auto_paused = false;
@@ -3312,413 +3377,6 @@ async fn api_vault_delete(
         )
             .into_response(),
     }
-}
-
-async fn api_chat_history(State(st): State<Arc<AppState>>) -> Response {
-    let harness = st.brain.harness_status().await;
-    match st.ledger.list_chat_messages() {
-        Ok(messages) => Json(json!({
-            "ok": true,
-            "harness": harness,
-            "ollama": harness,
-            "messages": messages
-        }))
-        .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatPostReq {
-    message: String,
-    #[serde(default)]
-    ui_context: Option<UiContextHint>,
-    #[serde(default)]
-    thinking_mode: Option<String>,
-}
-
-async fn api_chat_post(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatPostReq>,
-) -> Response {
-    let raw = req.message.trim();
-    if raw.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "empty message"})),
-        )
-            .into_response();
-    }
-
-    // STEP 1 (STRICT PRE-AI): Intercept & encrypt secrets BEFORE SQLite or LLM!
-    let intercept = match st.vault.intercept_and_store_secrets(raw).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": e})),
-            )
-                .into_response()
-        }
-    };
-
-    let handle_ids: Vec<String> = intercept
-        .created_handles
-        .iter()
-        .map(|h| h.id.clone())
-        .collect();
-    let secret_intercepted = intercept.redacted_count > 0;
-    let user_mode = if secret_intercepted {
-        "secret_redacted"
-    } else {
-        "user_input"
-    };
-
-    // STEP 2: Persist ONLY the redacted text to SQLite (0 raw secret bytes ever stored!)
-    let user_msg = match st.ledger.append_chat_message(
-        "user",
-        &intercept.redacted_text,
-        user_mode,
-        if secret_intercepted {
-            "pre_ai_interceptor"
-        } else {
-            "user"
-        },
-        intercept.redacted_count as i64,
-        &handle_ids,
-        &[],
-        0,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": e})),
-            )
-                .into_response()
-        }
-    };
-
-    if secret_intercepted {
-        if !handle_ids.is_empty() {
-            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
-            st.brain
-                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
-            st.broadcast_event(json!({
-                "type": "state_changed",
-                "reason": "vault_update",
-                "ts_iso": Utc::now().to_rfc3339()
-            }));
-        }
-        st.broadcast_event(json!({
-            "type": "chat_redaction",
-            "count": intercept.redacted_count,
-            "handles": handle_ids,
-            "ts_iso": Utc::now().to_rfc3339()
-        }));
-    }
-
-    if !secret_intercepted {
-        st.brain
-            .observe_and_personalize_from_chat(&intercept.redacted_text, &st.ledger);
-    }
-
-    // STEP 3: Route redacted message through Aras AI with live BrainEngine cross-module context
-    let thinking_mode = ThinkingMode::from_opt_str(req.thinking_mode.as_deref());
-    let live_ctx = st.brain.live_context();
-    let reply = st
-        .brain
-        .answer_query_with_context(
-            &intercept.redacted_text,
-            secret_intercepted,
-            &handle_ids,
-            &st.ledger,
-            &st.vault,
-            req.ui_context.as_ref(),
-            thinking_mode,
-            Some(&*live_ctx),
-        )
-        .await;
-
-    if reply.layout_updated {
-        st.broadcast_event(json!({
-            "type": "layout_changed",
-            "summary": reply.layout_summary.clone().unwrap_or_default(),
-            "ts_iso": Utc::now().to_rfc3339()
-        }));
-    }
-
-    let assistant_msg = match st.ledger.append_chat_message(
-        "assistant",
-        &reply.content,
-        &reply.mode,
-        &reply.model_used,
-        0,
-        &handle_ids,
-        &reply.citations,
-        reply.memo_bytes_written,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": e})),
-            )
-                .into_response()
-        }
-    };
-
-    Json(json!({
-        "ok": true,
-        "user_message": user_msg,
-        "assistant_message": assistant_msg,
-        "secret_intercepted": secret_intercepted,
-        "redacted_count": intercept.redacted_count,
-        "vault_handles_created": handle_ids,
-        "layout_updated": reply.layout_updated,
-        "layout_summary": reply.layout_summary,
-        "memo_bytes_written": reply.memo_bytes_written,
-        "harness_used": reply.harness_used,
-        "ollama_used": reply.harness_used,
-        "model_used": reply.model_used,
-        "prefill_tok_s": reply.prefill_tok_s,
-        "decode_tok_s": reply.decode_tok_s,
-        "ttft_ms": reply.ttft_ms,
-        "rss_mb": reply.rss_mb
-    }))
-    .into_response()
-}
-
-struct MpscSseStream {
-    rx: mpsc::Receiver<Result<Event, Infallible>>,
-}
-
-impl Stream for MpscSseStream {
-    type Item = Result<Event, Infallible>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-/// True token-by-token SSE chat endpoint (`POST /api/chat/stream`).
-/// Emits:
-/// 1. `data: {"type":"start","user_message":...,"secret_intercepted":...,"redacted_count":...,"vault_handles_created":[...]}`
-/// 2. `data: {"delta":"..."}` (0..N live streamed chunks)
-/// 3. `data: {"done":true,"ok":true,"user_message":...,"assistant_message":...,"layout_updated":...,"layout_summary":..., ...}`
-async fn api_chat_stream(
-    State(st): State<Arc<AppState>>,
-    Json(req): Json<ChatPostReq>,
-) -> Response {
-    let raw = req.message.trim();
-    if raw.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "empty message"})),
-        )
-            .into_response();
-    }
-
-    // STEP 1 (STRICT PRE-AI): Intercept & encrypt secrets BEFORE SQLite or LLM!
-    let intercept = match st.vault.intercept_and_store_secrets(raw).await {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": e})),
-            )
-                .into_response()
-        }
-    };
-
-    let handle_ids: Vec<String> = intercept
-        .created_handles
-        .iter()
-        .map(|h| h.id.clone())
-        .collect();
-    let secret_intercepted = intercept.redacted_count > 0;
-    let user_mode = if secret_intercepted {
-        "secret_redacted"
-    } else {
-        "user_input"
-    };
-
-    // STEP 2: Persist ONLY the redacted text to SQLite BEFORE starting stream!
-    let user_msg = match st.ledger.append_chat_message(
-        "user",
-        &intercept.redacted_text,
-        user_mode,
-        if secret_intercepted {
-            "pre_ai_interceptor"
-        } else {
-            "user"
-        },
-        intercept.redacted_count as i64,
-        &handle_ids,
-        &[],
-        0,
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": e})),
-            )
-                .into_response()
-        }
-    };
-
-    if secret_intercepted {
-        if !handle_ids.is_empty() {
-            let cal = sync_calibration_after_key_change(&st.ledger, &st.vault);
-            st.brain
-                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
-            st.broadcast_event(json!({
-                "type": "state_changed",
-                "reason": "vault_update",
-                "ts_iso": Utc::now().to_rfc3339()
-            }));
-        }
-        st.broadcast_event(json!({
-            "type": "chat_redaction",
-            "count": intercept.redacted_count,
-            "handles": handle_ids,
-            "ts_iso": Utc::now().to_rfc3339()
-        }));
-    }
-
-    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
-    let redacted_text = intercept.redacted_text;
-    let redacted_count = intercept.redacted_count;
-    let ui_context = req.ui_context.clone();
-    let thinking_mode = ThinkingMode::from_opt_str(req.thinking_mode.as_deref());
-    let st_task = Arc::clone(&st);
-
-    if !secret_intercepted {
-        st_task
-            .brain
-            .observe_and_personalize_from_chat(&redacted_text, &st_task.ledger);
-    }
-
-    tokio::spawn(async move {
-        let start_payload = json!({
-            "type": "start",
-            "user_message": &user_msg,
-            "secret_intercepted": secret_intercepted,
-            "redacted_count": redacted_count,
-            "vault_handles_created": &handle_ids
-        });
-        if sse_tx
-            .send(Ok(Event::default().data(start_payload.to_string())))
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(64);
-        let sse_delta_tx = sse_tx.clone();
-        let forwarder = tokio::spawn(async move {
-            while let Some(chunk) = chunk_rx.recv().await {
-                let frame = match chunk {
-                    StreamChunk::Thinking(t) if !t.is_empty() => {
-                        json!({ "thinking_delta": t }).to_string()
-                    }
-                    StreamChunk::Answer(a) if !a.is_empty() => {
-                        json!({ "delta": a }).to_string()
-                    }
-                    _ => continue,
-                };
-                if sse_delta_tx
-                    .send(Ok(Event::default().data(frame)))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        let live_ctx = st_task.brain.live_context();
-        let reply = st_task
-            .brain
-            .answer_query_stream_v2(
-                &redacted_text,
-                secret_intercepted,
-                &handle_ids,
-                &st_task.ledger,
-                &st_task.vault,
-                ui_context.as_ref(),
-                thinking_mode,
-                Some(&*live_ctx),
-                chunk_tx,
-            )
-            .await;
-
-        // Ensure every streamed delta frame is flushed strictly before the final `done` frame
-        let _ = forwarder.await;
-
-        if reply.layout_updated {
-            st_task.broadcast_event(json!({
-                "type": "layout_changed",
-                "summary": reply.layout_summary.clone().unwrap_or_default(),
-                "ts_iso": Utc::now().to_rfc3339()
-            }));
-        }
-
-        match st_task.ledger.append_chat_message(
-            "assistant",
-            &reply.content,
-            &reply.mode,
-            &reply.model_used,
-            0,
-            &handle_ids,
-            &reply.citations,
-            reply.memo_bytes_written,
-        ) {
-            Ok(assistant_msg) => {
-                let done_payload = json!({
-                    "done": true,
-                    "ok": true,
-                    "user_message": user_msg,
-                    "assistant_message": assistant_msg,
-                    "secret_intercepted": secret_intercepted,
-                    "redacted_count": redacted_count,
-                    "vault_handles_created": handle_ids,
-                    "layout_updated": reply.layout_updated,
-                    "layout_summary": reply.layout_summary,
-                    "memo_bytes_written": reply.memo_bytes_written,
-                    "harness_used": reply.harness_used,
-                    "ollama_used": reply.harness_used,
-                    "model_used": reply.model_used,
-                    "prefill_tok_s": reply.prefill_tok_s,
-                    "decode_tok_s": reply.decode_tok_s,
-                    "ttft_ms": reply.ttft_ms,
-                    "rss_mb": reply.rss_mb
-                });
-                let _ = sse_tx
-                    .send(Ok(Event::default().data(done_payload.to_string())))
-                    .await;
-            }
-            Err(e) => {
-                let err_payload = json!({
-                    "error": e,
-                    "done": true
-                });
-                let _ = sse_tx
-                    .send(Ok(Event::default().data(err_payload.to_string())))
-                    .await;
-            }
-        }
-    });
-
-    Sse::new(MpscSseStream { rx: sse_rx })
-        .keep_alive(KeepAlive::default())
-        .into_response()
 }
 
 async fn api_news_get(State(st): State<Arc<AppState>>) -> Json<NewsFeedResponse> {
@@ -3903,6 +3561,16 @@ async fn api_updates_apply(
     State(st): State<Arc<AppState>>,
     Json(req): Json<ApplyUpdateRequest>,
 ) -> Response {
+    if req.simulate {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Simulated updates are disabled in live mode."
+            })),
+        )
+            .into_response();
+    }
     match apply_verified_update(&req, &st.ledger, &st.vault) {
         Ok(res) => {
             st.broadcast_event(json!({
@@ -4018,6 +3686,7 @@ async fn api_engine_cycle(State(st): State<Arc<AppState>>) -> Response {
     }
     let _guard = st.engine_cycle_gate.lock().await;
     let _sync_guard = st.exchange_sync_lock.lock().await;
+    let _jepa_guard = st.jepa_resolve_lock.lock().await;
     match SpotEngine::run_cycle(&st.ledger, &st.vault, &st.brain).await {
         Ok(status) => {
             let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
@@ -4110,7 +3779,39 @@ async fn api_strategy_evolve(State(st): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
+#[derive(Debug, Default, Deserialize)]
+struct UnwindRedReq {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    symbol: Option<String>,
+}
+
+async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: UnwindRedReq = if body.is_empty() {
+        UnwindRedReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Invalid JSON body: {e}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    if !req.confirm {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Explicit confirmation required: send {\"confirm\": true} to unwind RED holdings."
+            })),
+        )
+            .into_response();
+    }
     let profile = st.ledger.get_profile().unwrap_or_default();
     if !has_matching_binance_key(&st.vault, &profile.account_environment) {
         let (required_provider, network_label) = if profile.account_environment == "live" {
@@ -4134,7 +3835,14 @@ async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
     let _sync_guard = st.exchange_sync_lock.lock().await;
     let fx = st.brain.cached_fx_or_default();
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-    match SpotEngine::unwind_all_red_holdings(&st.ledger, &st.vault, &st.brain).await {
+    let target_sym = req
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match SpotEngine::unwind_red_holdings_for_symbols(&st.ledger, &st.vault, &st.brain, target_sym)
+        .await
+    {
         Ok(report) => {
             let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
             st.brain
@@ -4596,6 +4304,17 @@ mod tests {
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
 
+    fn authed_client(token: &str) -> Result<reqwest::Client, String> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        let val = reqwest::header::HeaderValue::from_str(token).map_err(|e| e.to_string())?;
+        headers.insert("X-SBTA-Token", val);
+        reqwest::Client::builder()
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+
     #[tokio::test]
     async fn full_loopback_api_end_to_end_invariants() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("sbta_e2e_test_{}", rand::random::<u64>()));
@@ -4607,6 +4326,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let state = AppState::new(port, vault, ledger);
+        let token = state.session_token().to_string();
         let app = build_router(state);
 
         let srv = tokio::spawn(async move {
@@ -4614,12 +4334,9 @@ mod tests {
         });
 
         let base = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = authed_client(&token)?;
 
-        // 1. Health, Version & Original PNG Logo
+        // 1. Minimal read-only Health, Version & Original PNG Logo
         let health: Value = client
             .get(format!("{base}/api/health"))
             .send()
@@ -4629,8 +4346,8 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(health["ok"], true);
-        assert_eq!(health["app"], "sbta-live");
         assert_eq!(health["version"], APP_VERSION);
+        assert_eq!(health.as_object().map(|m| m.len()), Some(2));
 
         let logo = client
             .get(format!("{base}/logo.png"))
@@ -4663,38 +4380,36 @@ mod tests {
         assert_eq!(prof["profile"]["user_name"], "User");
         assert_eq!(prof["profile"]["display_currency"], "USD");
 
-        // 3. Natural Greeting ("hey") MUST NOT trigger Wikipedia search!
-        let hey_res: Value = client
+        // 3. Dead legacy /api/chat* routes are removed (404 Not Found)
+        let dead_chat = client
             .post(format!("{base}/api/chat"))
             .json(&json!({ "message": "hey" }))
             .send()
             .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
             .map_err(|e| e.to_string())?;
-        assert_eq!(hey_res["ok"], true);
-        assert_ne!(hey_res["assistant_message"]["mode"], "web_lookup");
-        assert!(
-            !hey_res["assistant_message"]["content"]
-                .as_str()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("katy perry"),
-            "hey must never search Wikipedia!"
-        );
+        assert_eq!(dead_chat.status().as_u16(), 404);
 
-        // 4. Safe Declarative Harness Customization via Aras AI + Undo
-        let patch_res: Value = client
-            .post(format!("{base}/api/chat"))
-            .json(&json!({ "message": "switch to compact mode" }))
+        // 4. Safe Declarative Harness Layout Customization + Undo
+        let mut cur_layout: Value = client
+            .get(format!("{base}/api/harness/layout"))
             .send()
             .await
             .map_err(|e| e.to_string())?
             .json()
             .await
             .map_err(|e| e.to_string())?;
-        assert_eq!(patch_res["layout_updated"], true);
+        cur_layout["layout"]["density"] = json!("compact");
+        let layout_apply: Value = client
+            .post(format!("{base}/api/harness/layout"))
+            .json(&json!({ "config": cur_layout["layout"], "summary": "Compact workspace" }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(layout_apply["ok"], true);
+        assert_eq!(layout_apply["revision"]["config"]["density"], "compact");
 
         let undo_res: Value = client
             .post(format!("{base}/api/harness/layout/undo"))
@@ -4707,77 +4422,11 @@ mod tests {
         assert_eq!(undo_res["ok"], true);
         assert_eq!(undo_res["layout"]["density"], "comfortable");
 
-        // 4b. True SSE streaming endpoint (`POST /api/chat/stream`) schema & validation
-        let empty_stream = client
-            .post(format!("{base}/api/chat/stream"))
-            .json(&json!({ "message": "   " }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(empty_stream.status().as_u16(), 400);
-
-        let stream_resp = client
-            .post(format!("{base}/api/chat/stream"))
-            .json(&json!({ "message": "switch to compact mode" }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(stream_resp.status().as_u16(), 200);
-        let ctype = stream_resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert!(
-            ctype.contains("text/event-stream"),
-            "expected text/event-stream, got {ctype}"
-        );
-        let sse_body = stream_resp.text().await.map_err(|e| e.to_string())?;
-        let mut saw_start = false;
-        let mut saw_done = false;
-        for line in sse_body.lines() {
-            if let Some(raw_json) = line.strip_prefix("data:") {
-                if let Ok(ev) = serde_json::from_str::<Value>(raw_json.trim()) {
-                    if ev["type"] == "start" && ev["user_message"]["role"] == "user" {
-                        saw_start = true;
-                    }
-                    if ev["done"] == true
-                        && ev["ok"] == true
-                        && ev["layout_updated"] == true
-                        && ev["assistant_message"]["role"] == "assistant"
-                    {
-                        saw_done = true;
-                    }
-                }
-            }
-        }
-        assert!(saw_start, "SSE stream missing start frame: {sse_body}");
-        assert!(saw_done, "SSE stream missing done frame: {sse_body}");
-        let _ = client
-            .post(format!("{base}/api/harness/layout/undo"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-
-        // 5. Chat secret interception + raw SQLite zero-byte proof on disk!
-        let secret_key = "Bn8xKq3vLm9pRz2wYt5cDf1gHj6nPs4uVe7bXa0qWc2eTr9yUi8oPa4sDf7gHj9Z";
-        let chat_res: Value = client
-            .post(format!("{base}/api/chat"))
-            .json(&json!({ "message": format!("Store my Binance key: {secret_key}") }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(chat_res["secret_intercepted"], true);
-        let db_bytes = fs::read(dir.join("ledger.sqlite3")).map_err(|e| e.to_string())?;
-        assert!(!db_bytes.windows(secret_key.len()).any(|w| w == secret_key.as_bytes()));
-
-        // 6. Account init + Card Spend + Outflow Review + Shariah Veto (SUIUSDT -> 422)
+        // 6. Account init (with confirm: true) + Card Spend + Shariah Veto (SUIUSDT -> 422)
         let takeover: Value = client
             .post(format!("{base}/api/takeover"))
             .json(&json!({
+                "confirm": true,
                 "base_currency": "AED",
                 "cash_balance_aed": "15000.0000",
                 "nisab_standard": "silver_595g",
@@ -4833,8 +4482,7 @@ mod tests {
         let csv_body = csv_resp.text().await.map_err(|e| e.to_string())?;
         assert!(csv_body.starts_with("id,timestamp_utc,layer,type,symbol"));
 
-        // 8. API Key Activation Guardrails, CMM + JEPA Trained Embedded Weights & BYO Chat Provider
-        assert_eq!(health["db_schema_version"], crate::ledger::TARGET_SCHEMA_VERSION);
+        // 8. API Key Activation Guardrails & CMM + JEPA Trained Embedded Weights
         let cmm_resp: Value = client
             .get(format!("{base}/api/cmm/status"))
             .send()
@@ -4861,34 +4509,6 @@ mod tests {
                 .map(|a| a.len()),
             Some(4)
         );
-
-        let cp_save: Value = client
-            .post(format!("{base}/api/chat/provider"))
-            .json(&json!({
-                "mode": "custom",
-                "endpoint_url": "http://127.0.0.1:11434/v1",
-                "model_name": "llama3.1:8b",
-                "api_key": "sk-test-secret-never-echo-99999"
-            }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        assert_eq!(cp_save["ok"], true);
-        assert_eq!(cp_save["chat_provider"]["mode"], "custom");
-        assert_eq!(cp_save["chat_provider"]["has_api_key"], true);
-        assert!(
-            !cp_save.to_string().contains("sk-test-secret-never-echo"),
-            "custom chat API key must NEVER be echoed in JSON responses"
-        );
-        // Reset back to builtin default for remaining chat tests
-        let _ = client
-            .post(format!("{base}/api/chat/provider"))
-            .json(&json!({ "mode": "builtin", "clear_api_key": true }))
-            .send()
-            .await;
 
         // Activating automation without any API key+secret MUST return 400 API_KEY_REQUIRED
         let unpause_fail = client
@@ -4951,9 +4571,10 @@ mod tests {
         let engine_cycle_err: Value = engine_cycle_fail.json().await.map_err(|e| e.to_string())?;
         assert_eq!(engine_cycle_err["code"], "API_KEY_REQUIRED");
 
-        // b) Shariah RED unwind without matching API key MUST fail closed with API_KEY_REQUIRED
+        // b) Shariah RED unwind (with confirm: true) without matching API key MUST fail closed with API_KEY_REQUIRED
         let unwind_fail = client
             .post(format!("{base}/api/shariah/unwind-red"))
+            .json(&json!({ "confirm": true }))
             .send()
             .await
             .map_err(|e| e.to_string())?;
@@ -5442,8 +5063,16 @@ mod tests {
         let ro_handle_id = ro_json["handle"]["id"].as_str().unwrap_or("").to_string();
 
         // Clean up live handles & re-arm testnet briefly before testing testnet handle deletion auto-pause
-        let _ = client.delete(format!("{base}/api/vault/handle/{live_handle_id}")).send().await;
-        let _ = client.delete(format!("{base}/api/vault/handle/{ro_handle_id}")).send().await;
+        let _ = client
+            .delete(format!("{base}/api/vault/handle/{live_handle_id}"))
+            .json(&json!({ "confirm": true }))
+            .send()
+            .await;
+        let _ = client
+            .delete(format!("{base}/api/vault/handle/{ro_handle_id}"))
+            .json(&json!({ "confirm": true }))
+            .send()
+            .await;
         let _ = client
             .post(format!("{base}/api/profile"))
             .json(&json!({ "account_environment": "testnet", "ai_mode": "manual", "bot_paused": false }))
@@ -5452,6 +5081,7 @@ mod tests {
 
         let del_resp: Value = client
             .delete(format!("{base}/api/vault/handle/{tn_handle_id}"))
+            .json(&json!({ "confirm": true }))
             .send()
             .await
             .map_err(|e| e.to_string())?
@@ -5545,6 +5175,7 @@ mod tests {
             .map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let state = AppState::new(port, vault, ledger);
+        let token = state.session_token().to_string();
         assert_eq!(
             state.ledger.get_meta("engine_last_model_loaded", ""),
             "Aras AI"
@@ -5554,11 +5185,11 @@ mod tests {
             .list_local_models()
             .models
             .iter()
-            .any(|m| m.id == "aras-ai-4b" && m.installed)
+            .any(|m| m.id == "aras-ai-3b" && m.installed)
         {
             assert_eq!(
                 state.ledger.get_meta("active_local_model_id", ""),
-                "aras-ai-4b"
+                "aras-ai-3b"
             );
         }
         let app = build_router(state);
@@ -5566,10 +5197,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = authed_client(&token)?;
         let base = format!("http://127.0.0.1:{port}");
 
         // 1. /api/trades returns both fills + exact realized summary
@@ -5644,6 +5272,173 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert_eq!(inst_fail.status().as_u16(), 400);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn security_control_plane_blocks_unauthenticated_rebinding_csrf_and_unconfirmed_destructive_calls(
+    ) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_sec_test_{}", rand::random::<u64>()));
+        let vault = VaultManager::open_at(dir.clone())?;
+        let ledger = LedgerDb::open(&dir)?;
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let state = AppState::new(port, vault, ledger);
+        let token = state.session_token().to_string();
+        assert_eq!(token.len(), 64);
+        let app = build_router(state);
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://127.0.0.1:{port}");
+        let unauth_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let client = authed_client(&token)?;
+
+        // (a) Missing or invalid token -> 401 Unauthorized; GET /api/health stays public & minimal
+        let unauth_state = unauth_client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unauth_state.status().as_u16(), 401);
+
+        let wrong_tok_state = unauth_client
+            .get(format!("{base}/api/state"))
+            .header("X-SBTA-Token", "0000000000000000000000000000000000000000000000000000000000000000")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(wrong_tok_state.status().as_u16(), 401);
+
+        let unauth_ws = unauth_client
+            .get(format!("{base}/ws"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unauth_ws.status().as_u16(), 401);
+
+        let unauth_csv = unauth_client
+            .get(format!("{base}/api/export/trades.csv"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unauth_csv.status().as_u16(), 401);
+
+        let query_csv = unauth_client
+            .get(format!("{base}/api/export/trades.csv?token={token}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(query_csv.status().as_u16(), 200);
+
+        let health_resp = unauth_client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(health_resp.status().as_u16(), 200);
+        let health_json: Value = health_resp.json().await.map_err(|e| e.to_string())?;
+        assert_eq!(health_json, json!({ "ok": true, "version": APP_VERSION }));
+
+        // GET / injects <meta name="sbta-token" content="..."> and rejects cross-site Sec-Fetch-Site
+        let index_ok = unauth_client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(index_ok.status().as_u16(), 200);
+        let index_html = index_ok.text().await.map_err(|e| e.to_string())?;
+        assert!(index_html.contains(&format!("<meta name=\"sbta-token\" content=\"{token}\">")));
+
+        let index_cross_site = unauth_client
+            .get(format!("{base}/"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(index_cross_site.status().as_u16(), 403);
+
+        // (b) Spoofed Host: evil.com -> 403 Forbidden (DNS rebinding blocked even with valid token)
+        let spoofed_host = client
+            .get(format!("{base}/api/state"))
+            .header(reqwest::header::HOST, "evil.com")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(spoofed_host.status().as_u16(), 403);
+
+        // (c) Cross-site Origin: https://evil.com -> 403 Forbidden (CSRF blocked even with valid token)
+        let cross_origin = client
+            .post(format!("{base}/api/autonomous/recalibrate"))
+            .header(reqwest::header::ORIGIN, "https://evil.com")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(cross_origin.status().as_u16(), 403);
+
+        let null_origin = client
+            .get(format!("{base}/api/state"))
+            .header(reqwest::header::ORIGIN, "null")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(null_origin.status().as_u16(), 403);
+
+        // (d) POST /api/updates/apply {"simulate": true} -> 400 Bad Request
+        let sim_update = client
+            .post(format!("{base}/api/updates/apply"))
+            .json(&json!({ "simulate": true, "target_version": "9.9.9" }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(sim_update.status().as_u16(), 400);
+
+        // (e) Destructive endpoints without {"confirm": true} -> 400 Bad Request
+        let unwind_unconfirmed = client
+            .post(format!("{base}/api/shariah/unwind-red"))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(unwind_unconfirmed.status().as_u16(), 400);
+
+        let takeover_unconfirmed = client
+            .post(format!("{base}/api/takeover"))
+            .json(&json!({ "base_currency": "AED", "cash_balance_aed": "1000.0000" }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(takeover_unconfirmed.status().as_u16(), 400);
+
+        let vault_del_unconfirmed = client
+            .delete(format!("{base}/api/vault/handle/vlt_missing"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(vault_del_unconfirmed.status().as_u16(), 400);
+
+        // Recalibrate defaults to preserving drawdown high-water anchor unless explicitly requested
+        let recal_default: Value = client
+            .post(format!("{base}/api/autonomous/recalibrate"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(recal_default["ok"], true);
+        assert_eq!(recal_default["drawdown_anchor_reset"], false);
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

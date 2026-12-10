@@ -217,10 +217,13 @@ fn current_exe_is_user_writable() -> bool {
 }
 
 fn active_release_manifest_url() -> String {
-    std::env::var("SBTA_RELEASE_MANIFEST_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| RELEASE_MANIFEST_URL.to_string())
+    #[cfg(any(test, debug_assertions))]
+    if let Ok(url) = std::env::var("SBTA_RELEASE_MANIFEST_URL") {
+        if !url.trim().is_empty() {
+            return url;
+        }
+    }
+    RELEASE_MANIFEST_URL.to_string()
 }
 
 fn build_update_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -499,11 +502,15 @@ fn determine_install_mode(art: &ReleaseArtifact, os: &str, exe_writable: bool) -
 }
 
 pub fn active_verifying_key_hex() -> String {
-    std::env::var("SBTA_UPDATE_PUBKEY_HEX")
+    #[cfg(any(test, debug_assertions))]
+    if let Some(hex_key) = std::env::var("SBTA_UPDATE_PUBKEY_HEX")
         .or_else(|_| std::env::var("SHARIAH_UPDATE_PUBKEY_HEX"))
         .ok()
         .filter(|s| s.trim().len() == 64)
-        .unwrap_or_else(|| RELEASE_VERIFYING_KEY_HEX.to_string())
+    {
+        return hex_key;
+    }
+    RELEASE_VERIFYING_KEY_HEX.to_string()
 }
 
 pub fn parse_verifying_key(hex_str: &str) -> Result<VerifyingKey, String> {
@@ -1858,12 +1865,49 @@ pub fn apply_verified_update(
         });
     }
 
-    // Simulation mode (`req.simulate == true`): isolated integrity & backup self-test.
+    // Simulation mode (`req.simulate == true`): disabled outside `#[cfg(test)]` so live
+    // endpoints can never spoof `current_version` or bypass signed release verification.
+    #[cfg(not(test))]
+    {
+        let _ = req;
+        Err("Simulated updates are disabled in live mode.".to_string())
+    }
+    #[cfg(test)]
+    {
+        apply_simulated_update_inner(req.target_version.as_deref(), ledger, vault)
+    }
+}
+
+/// Runs an isolated cryptographic + backup + integrity update self-test strictly inside a
+/// fresh temporary directory (`std::env::temp_dir()`), never touching the user's real vault
+/// or `ledger.sqlite3`.
+pub fn run_isolated_update_simulation(
+    target_version: Option<&str>,
+) -> Result<ApplyUpdateResult, String> {
+    let dir = std::env::temp_dir().join(format!(
+        "sbta_update_sim_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let vault = VaultManager::open_at(dir.clone())?;
+    let ledger = LedgerDb::open(&dir)?;
+    let res = apply_simulated_update_inner(target_version, &ledger, &vault);
+    drop(ledger);
+    drop(vault);
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+fn apply_simulated_update_inner(
+    target_version: Option<&str>,
+    ledger: &LedgerDb,
+    vault: &VaultManager,
+) -> Result<ApplyUpdateResult, String> {
     let prev_version = ledger.get_meta("current_version", APP_VERSION);
-    let target_version = req
-        .target_version
-        .clone()
-        .filter(|s| !s.trim().is_empty())
+    let target_version = target_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
         .unwrap_or_else(|| "3.0.1".to_string());
 
     let handles_before = vault.list_handles()?;

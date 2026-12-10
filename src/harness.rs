@@ -28,22 +28,14 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 const ARAS_DISPLAY_NAME: &str = "Aras AI";
 const ARAS_PREPARING_NAME: &str = "Aras AI (Preparing)";
 
-const MODEL_CANDIDATES: &[&str] = &[
-    "aras-ai-4b-q4_k_m.gguf",
-    "Aras-AI-4B-Q4_K_M.gguf",
-    "Nanbeige4.3-3B-Q4_K_M.gguf",
-    "Nanbeige4.3-3B-Q6_K.gguf",
-    "Qwen3-4B-Q4_K_M.gguf",
-    "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
-];
-pub const DEFAULT_MODEL_FILENAME: &str = "aras-ai-4b-q4_k_m.gguf";
-pub const ARAS_4B_DOWNLOAD_URL: &str =
-    "https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf";
-pub const DEFAULT_MODEL_DOWNLOAD_URL: &str = ARAS_4B_DOWNLOAD_URL;
-pub const NANBEIGE_FALLBACK_DOWNLOAD_URL: &str =
+const MODEL_CANDIDATES: &[&str] = &["Nanbeige4.3-3B-Q4_K_M.gguf"];
+pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
+pub const DEFAULT_MODEL_DOWNLOAD_URL: &str =
+    "https://shariah.proaras.app/downloads/Nanbeige4.3-3B-Q4_K_M.gguf";
+pub const DEFAULT_MODEL_FALLBACK_URL: &str =
     "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf";
-pub const NANBEIGE_HQ_DOWNLOAD_URL: &str =
-    "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf";
+pub const DEFAULT_MODEL_SHA256: &str =
+    "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8";
 const LORA_CANDIDATES: &[&str] = &["aras-ai-lora.gguf"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +128,8 @@ pub struct SharedInferEndpoint {
     pub started_by_pid: u32,
     #[serde(default)]
     pub started_at_unix: u64,
+    #[serde(default)]
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +289,7 @@ struct OwnedWorker {
     threads: usize,
     endpoint_path: PathBuf,
     is_shared_default: bool,
+    api_key: String,
 }
 
 struct AttachedWorker {
@@ -306,6 +301,7 @@ struct AttachedWorker {
     started_by_pid: u32,
     endpoint_path: PathBuf,
     is_shared_default: bool,
+    api_key: String,
 }
 
 enum WorkerHandle {
@@ -330,6 +326,13 @@ impl WorkerHandle {
                 w.lora_path.is_some(),
                 w.threads,
             ),
+        }
+    }
+
+    fn api_key(&self) -> &str {
+        match self {
+            WorkerHandle::Owned(w) => w.api_key.as_str(),
+            WorkerHandle::Attached(w) => w.api_key.as_str(),
         }
     }
 
@@ -386,6 +389,7 @@ pub struct QwenHarness {
     timings: Mutex<LastTimings>,
     model_dl: Arc<Mutex<ModelDownloadProgress>>,
     download_cancel: Arc<AtomicBool>,
+    infer_api_key: String,
     http: reqwest::Client,
 }
 
@@ -442,6 +446,9 @@ impl Drop for QwenHarness {
 
 impl QwenHarness {
     pub fn new() -> Self {
+        let mut key_bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key_bytes);
+        let infer_api_key = hex::encode(key_bytes);
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(180))
@@ -457,8 +464,21 @@ impl QwenHarness {
             timings: Mutex::new(LastTimings::default()),
             model_dl: Arc::new(Mutex::new(ModelDownloadProgress::default())),
             download_cancel: Arc::new(AtomicBool::new(false)),
+            infer_api_key,
             http,
         }
+    }
+
+    fn active_worker_api_key(&self) -> String {
+        if let Ok(guard) = self.worker.lock() {
+            if let Some(w) = guard.as_ref() {
+                let k = w.api_key();
+                if !k.is_empty() {
+                    return k.to_string();
+                }
+            }
+        }
+        self.infer_api_key.clone()
     }
 
     pub fn hydrate_active_model_id(&self, model_id: &str) {
@@ -731,10 +751,10 @@ impl QwenHarness {
             .and_then(|id| catalog.models.iter().find(|m| m.id == id).cloned())
             .or_else(|| catalog.models.iter().find(|m| !m.installed).cloned())
             .unwrap_or_else(|| LocalAiModelCard {
-                id: "aras-ai-4b".to_string(),
+                id: "aras-ai-3b".to_string(),
                 display_title: ARAS_DISPLAY_NAME.to_string(),
                 display_subtitle: String::new(),
-                approx_size_label: "2.5 GB".to_string(),
+                approx_size_label: "2.7 GB".to_string(),
                 installed: false,
                 active: false,
                 recommended: true,
@@ -747,7 +767,7 @@ impl QwenHarness {
                 target_filename: DEFAULT_MODEL_FILENAME.to_string(),
                 kv_k: "f16".to_string(),
                 kv_v: "f16".to_string(),
-                default_temp: 0.35,
+                default_temp: 0.45,
                 default_top_p: 0.90,
             });
         if chosen.installed && model_id.is_none() {
@@ -817,30 +837,54 @@ impl QwenHarness {
                     .build()
                     .map_err(|e| format!("HTTP client error: {e}"))?;
 
-                let mut req = client.get(&url);
-                if existing > 0 {
-                    req = req.header("Range", format!("bytes={existing}-"));
+                let candidate_urls: Vec<String> = if url == DEFAULT_MODEL_DOWNLOAD_URL {
+                    vec![url.clone(), DEFAULT_MODEL_FALLBACK_URL.to_string()]
+                } else {
+                    vec![url.clone()]
+                };
+                let mut selected_resp: Option<reqwest::Response> = None;
+                let mut last_err = String::new();
+                for cand_url in &candidate_urls {
+                    let mut req = client.get(cand_url);
+                    if existing > 0 {
+                        req = req.header("Range", format!("bytes={existing}-"));
+                    }
+                    match req.send().await {
+                        Ok(mut r) => {
+                            let status = r.status();
+                            if existing > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                                let _ = fs::remove_file(&part_path);
+                                existing = 0;
+                                match client.get(cand_url).send().await {
+                                    Ok(r2) => r = r2,
+                                    Err(e) => {
+                                        last_err = format!("Download retry error: {e}");
+                                        continue;
+                                    }
+                                }
+                            }
+                            if r.status().is_success() {
+                                selected_resp = Some(r);
+                                break;
+                            } else {
+                                last_err = format!(
+                                    "Model server returned HTTP {}",
+                                    r.status().as_u16()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            last_err = format!("Download connection error: {e}");
+                        }
+                    }
                 }
-                let mut resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("Download connection error: {e}"))?;
-                let status = resp.status();
-                if existing > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-                    let _ = fs::remove_file(&part_path);
-                    existing = 0;
-                    resp = client
-                        .get(&url)
-                        .send()
-                        .await
-                        .map_err(|e| format!("Download retry error: {e}"))?;
-                }
-                if !resp.status().is_success() {
-                    return Err(format!(
-                        "Model server returned HTTP {}",
-                        resp.status().as_u16()
-                    ));
-                }
+                let mut resp = selected_resp.ok_or_else(|| {
+                    if last_err.is_empty() {
+                        "Model download server unavailable".to_string()
+                    } else {
+                        last_err
+                    }
+                })?;
                 let is_partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
                 let append_mode = existing > 0 && is_partial;
                 let content_len = resp.content_length().unwrap_or(0);
@@ -994,26 +1038,6 @@ impl QwenHarness {
                 }
             }
         }
-        for dir in &search_dirs {
-            if let Ok(rd) = fs::read_dir(dir) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_file()
-                        && p.extension()
-                            .and_then(|s| s.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("gguf"))
-                            .unwrap_or(false)
-                        && !p
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .map(|n| n.to_ascii_lowercase().contains("lora"))
-                            .unwrap_or(false)
-                    {
-                        return Some(p);
-                    }
-                }
-            }
-        }
         None
     }
 
@@ -1041,217 +1065,54 @@ impl QwenHarness {
             0.0
         };
 
-        let mut known_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut models: Vec<LocalAiModelCard> = Vec::new();
-        let defs: [(&str, &str, &str, &str, &[&str], &str, &str, &str, bool, f64, f64); 4] = [
-            (
-                "aras-ai-4b",
-                ARAS_DISPLAY_NAME,
-                "Fast private on-device Spot, Shariah screening, and Zakat intelligence.",
-                "2.5 GB",
-                &["aras-ai-4b-q4_k_m.gguf", "Aras-AI-4B-Q4_K_M.gguf"],
-                ARAS_4B_DOWNLOAD_URL,
-                "f16",
-                "f16",
-                true,
-                0.35,
-                0.90,
-            ),
-            (
-                "nanbeige-4.3-3b",
-                "Aras AI (Extended)",
-                "Private fallback local intelligence engine.",
-                "2.6 GB",
-                &["Nanbeige4.3-3B-Q4_K_M.gguf"],
-                NANBEIGE_FALLBACK_DOWNLOAD_URL,
-                "f16",
-                "f16",
-                false,
-                0.45,
-                0.90,
-            ),
-            (
-                "nanbeige-4.3-3b-hq",
-                "Aras AI (High Precision)",
-                "Extended precision private local intelligence for systems with 16 GB+ memory.",
-                "3.5 GB",
-                &["Nanbeige4.3-3B-Q6_K.gguf"],
-                NANBEIGE_HQ_DOWNLOAD_URL,
-                "f16",
-                "f16",
-                false,
-                0.45,
-                0.90,
-            ),
-            (
-                "qwen3-4b",
-                "Aras AI (Standard)",
-                "General-purpose private on-device companion.",
-                "2.5 GB",
-                &["Qwen3-4B-Q4_K_M.gguf"],
-                "",
-                "f16",
-                "f16",
-                false,
-                0.40,
-                0.85,
-            ),
-        ];
-
-        for (id, title, sub, approx, names, url, kv_k, kv_v, rec, temp, top_p) in defs {
-            let found = find_any(names);
-            let size_bytes = found
-                .as_ref()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
-            for alias in names {
-                for dir in &search_dirs {
-                    let p = dir.join(alias);
-                    if p.is_file() {
-                        known_paths.insert(canonical_string(&p));
-                    }
-                }
-            }
-            let installed = found.is_some();
-            if id == "qwen3-4b" && !installed {
-                continue;
-            }
-            let is_dl = dl.downloading && dl.model_id == id;
-            models.push(LocalAiModelCard {
-                id: id.to_string(),
-                display_title: title.to_string(),
-                display_subtitle: sub.to_string(),
-                approx_size_label: approx.to_string(),
-                installed,
-                active: false,
-                recommended: rec,
-                supports_thinking: false,
-                size_bytes,
-                downloading: is_dl,
-                download_progress_pct: if is_dl {
-                    dl_pct
-                } else if installed {
-                    100.0
-                } else {
-                    0.0
-                },
-                resolved_path: found,
-                download_url: url.to_string(),
-                target_filename: names[0].to_string(),
-                kv_k: kv_k.to_string(),
-                kv_v: kv_v.to_string(),
-                default_temp: temp,
-                default_top_p: top_p,
-            });
-        }
-
-        // Auto-discover any extra local GGUFs dropped into the models folder
-        for dir in &search_dirs {
-            let Ok(rd) = fs::read_dir(dir) else {
-                continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let is_gguf = p
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("gguf"))
-                    .unwrap_or(false);
-                if !is_gguf {
-                    continue;
-                }
-                let fname = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                if fname.to_ascii_lowercase().contains("lora") {
-                    continue;
-                }
-                let canon = canonical_string(&p);
-                if known_paths.contains(&canon) {
-                    continue;
-                }
-                known_paths.insert(canon);
-                let _meta = inspect_gguf_header(&p);
-                let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let gb = (size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-                let id_slug: String = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("custom-model")
-                    .to_ascii_lowercase()
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                    .collect();
-                models.push(LocalAiModelCard {
-                    id: format!("local-{id_slug}"),
-                    display_title: "Aras AI (Custom)".to_string(),
-                    display_subtitle: "Custom private on-device intelligence detected on this computer."
-                        .to_string(),
-                    approx_size_label: format!("{gb:.1} GB"),
-                    installed: true,
-                    active: false,
-                    recommended: false,
-                    supports_thinking: false,
-                    size_bytes,
-                    downloading: false,
-                    download_progress_pct: 100.0,
-                    resolved_path: Some(p),
-                    download_url: String::new(),
-                    target_filename: fname,
-                    kv_k: "f16".to_string(),
-                    kv_v: "f16".to_string(),
-                    default_temp: 0.40,
-                    default_top_p: 0.90,
-                });
-            }
-        }
-
-        let override_id = self
-            .active_model_override
-            .read()
-            .ok()
-            .and_then(|g| g.clone());
         let env_path = std::env::var("SBTA_MODEL_PATH")
             .ok()
             .map(|s| PathBuf::from(s.trim()))
             .filter(|p| p.is_file());
+        let found = env_path.or_else(|| find_any(MODEL_CANDIDATES));
+        let size_bytes = found
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let installed = found.is_some();
+        let is_dl = dl.downloading && (dl.model_id == "aras-ai-3b" || dl.model_id.is_empty());
 
-        let mut active_idx: Option<usize> = None;
-        if let Some(ref oid) = override_id {
-            active_idx = models
-                .iter()
-                .position(|m| m.installed && m.id.eq_ignore_ascii_case(oid));
-        }
-        if active_idx.is_none() {
-            if let Some(ref ep) = env_path {
-                let ec = canonical_string(ep);
-                active_idx = models.iter().position(|m| {
-                    m.resolved_path
-                        .as_ref()
-                        .map(|p| canonical_string(p) == ec)
-                        .unwrap_or(false)
-                });
-            }
-        }
-        if active_idx.is_none() {
-            active_idx = models.iter().position(|m| m.installed);
-        }
+        let mut models: Vec<LocalAiModelCard> = vec![LocalAiModelCard {
+            id: "aras-ai-3b".to_string(),
+            display_title: ARAS_DISPLAY_NAME.to_string(),
+            display_subtitle:
+                "Fast private on-device Spot, Shariah screening, and Zakat intelligence."
+                    .to_string(),
+            approx_size_label: "2.7 GB".to_string(),
+            installed,
+            active: installed,
+            recommended: true,
+            supports_thinking: false,
+            size_bytes,
+            downloading: is_dl,
+            download_progress_pct: if is_dl {
+                dl_pct
+            } else if installed {
+                100.0
+            } else {
+                0.0
+            },
+            resolved_path: found,
+            download_url: DEFAULT_MODEL_DOWNLOAD_URL.to_string(),
+            target_filename: DEFAULT_MODEL_FILENAME.to_string(),
+            kv_k: "f16".to_string(),
+            kv_v: "f16".to_string(),
+            default_temp: 0.45,
+            default_top_p: 0.90,
+        }];
 
-        let mut active_model_id = String::new();
-        let mut active_display_title = ARAS_PREPARING_NAME.to_string();
-        let mut thinking_supported = false;
-        if let Some(idx) = active_idx {
-            models[idx].active = true;
-            active_model_id = models[idx].id.clone();
-            active_display_title = ARAS_DISPLAY_NAME.to_string();
-            thinking_supported = models[idx].supports_thinking;
-        }
+        let (active_model_id, active_display_title, thinking_supported) = if installed {
+            models[0].active = true;
+            ("aras-ai-3b".to_string(), ARAS_DISPLAY_NAME.to_string(), false)
+        } else {
+            (String::new(), ARAS_PREPARING_NAME.to_string(), false)
+        };
 
         HarnessModelCatalogResponse {
             active_model_id,
@@ -1416,13 +1277,16 @@ impl QwenHarness {
         is_shared_default: bool,
     ) -> Option<(u16, u32, PathBuf, bool, usize)> {
         let ep = read_endpoint_file(path)?;
+        if ep.api_key.trim().is_empty() {
+            return None;
+        }
         if !endpoint_matches_target(&ep, model_path, lora_path) {
             return None;
         }
         if !is_sbta_infer_pid_alive(ep.pid) {
             return None;
         }
-        if !self.health_check(ep.port).await {
+        if !self.health_check(ep.port, &ep.api_key).await {
             return None;
         }
         let threads = if ep.threads > 0 {
@@ -1447,6 +1311,7 @@ impl QwenHarness {
                     started_by_pid: ep.started_by_pid,
                     endpoint_path: path.to_path_buf(),
                     is_shared_default,
+                    api_key: ep.api_key,
                 }));
             }
         }
@@ -1559,7 +1424,8 @@ impl QwenHarness {
         // Clean up any stale/hung/orphaned worker referenced by our primary endpoint file
         if let Some(stale) = read_endpoint_file(&primary_ep_path) {
             if is_sbta_infer_pid_alive(stale.pid) {
-                let healthy = self.health_check(stale.port).await;
+                let healthy = !stale.api_key.trim().is_empty()
+                    && self.health_check(stale.port, &stale.api_key).await;
                 if !healthy || !other_sbta_live_running(std::process::id()) {
                     terminate_sbta_infer_pid(stale.pid);
                 }
@@ -1649,6 +1515,8 @@ impl QwenHarness {
                 "--sleep-idle-seconds",
                 &idle_sleep_secs.to_string(),
                 "--no-webui",
+                "--api-key",
+                &self.infer_api_key,
                 "--jinja",
                 "--reasoning",
                 "off",
@@ -1693,7 +1561,7 @@ impl QwenHarness {
                     return Err(format!("sbta-infer exited early with status {status}"));
                 }
             }
-            if self.health_check(port).await {
+            if self.health_check(port, &self.infer_api_key).await {
                 ready = true;
                 break;
             }
@@ -1716,6 +1584,7 @@ impl QwenHarness {
             threads,
             started_by_pid: std::process::id(),
             started_at_unix: unix_now_secs(),
+            api_key: self.infer_api_key.clone(),
         };
         let _ = write_endpoint_file_atomic(&primary_ep_path, &record);
 
@@ -1733,21 +1602,20 @@ impl QwenHarness {
                 threads,
                 endpoint_path: primary_ep_path,
                 is_shared_default,
+                api_key: self.infer_api_key.clone(),
             }));
         }
 
         Ok((port, pid, model_path, lora_active, threads))
     }
 
-    async fn health_check(&self, port: u16) -> bool {
+    async fn health_check(&self, port: u16, api_key: &str) -> bool {
         let url = format!("http://127.0.0.1:{port}/health");
-        match self
-            .http
-            .get(&url)
-            .timeout(Duration::from_millis(2500))
-            .send()
-            .await
-        {
+        let mut req = self.http.get(&url).timeout(Duration::from_millis(2500));
+        if !api_key.is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
+        match req.send().await {
             Ok(resp) => resp.status().is_success(),
             Err(_) => false,
         }
@@ -1918,10 +1786,12 @@ impl QwenHarness {
         );
 
         let t0 = Instant::now();
-        let mut resp = self
-            .http
-            .post(&url)
-            .json(&payload)
+        let api_key = self.active_worker_api_key();
+        let mut req = self.http.post(&url).json(&payload);
+        if !api_key.is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
+        let mut resp = req
             .send()
             .await
             .map_err(|e| format!("harness stream request failed: {e}"))?;
@@ -2430,10 +2300,12 @@ impl QwenHarness {
         payload: &serde_json::Value,
     ) -> Result<HarnessCompletion, String> {
         let t0 = Instant::now();
-        let resp = self
-            .http
-            .post(url)
-            .json(payload)
+        let api_key = self.active_worker_api_key();
+        let mut req = self.http.post(url).json(payload);
+        if !api_key.is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("harness request failed: {e}"))?;
@@ -2821,8 +2693,27 @@ fn write_endpoint_file_atomic(path: &Path, ep: &SharedInferEndpoint) -> Result<(
     let json = serde_json::to_string_pretty(ep)
         .map_err(|e| format!("failed serializing endpoint record: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, json.as_bytes())
-        .map_err(|e| format!("failed writing temp endpoint file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("failed creating temp endpoint file: {e}"))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("failed writing temp endpoint file: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("failed flushing temp endpoint file: {e}"))?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, json.as_bytes())
+            .map_err(|e| format!("failed writing temp endpoint file: {e}"))?;
+    }
     fs::rename(&tmp, path).map_err(|e| format!("failed renaming endpoint file: {e}"))
 }
 
@@ -3632,11 +3523,12 @@ mod tests {
         let rec = SharedInferEndpoint {
             pid: 424242,
             port: 39991,
-            model_path: "/tmp/models/Qwen3-4B-Q4_K_M.gguf".to_string(),
+            model_path: "/tmp/models/Nanbeige4.3-3B-Q4_K_M.gguf".to_string(),
             lora_path: None,
             threads: 8,
             started_by_pid: 11111,
             started_at_unix: 1_700_000_000,
+            api_key: "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string(),
         };
         write_endpoint_file_atomic(&path, &rec)?;
         let loaded = read_endpoint_file(&path)
@@ -3644,6 +3536,7 @@ mod tests {
         assert_eq!(loaded.pid, 424242);
         assert_eq!(loaded.port, 39991);
         assert_eq!(loaded.threads, 8);
+        assert_eq!(loaded.api_key, rec.api_key);
         remove_endpoint_if_pid_matches(&path, 424242);
         assert!(read_endpoint_file(&path).is_none());
         let _ = fs::remove_dir_all(&dir);
@@ -3720,10 +3613,21 @@ mod tests {
     }
 
     #[test]
-    fn extract_json_object_strips_fences_and_model_priority_prefers_aras_first() {
-        assert_eq!(MODEL_CANDIDATES[0], "aras-ai-4b-q4_k_m.gguf");
-        assert_eq!(MODEL_CANDIDATES[1], "Aras-AI-4B-Q4_K_M.gguf");
-        assert_eq!(MODEL_CANDIDATES[2], "Nanbeige4.3-3B-Q4_K_M.gguf");
+    fn extract_json_object_strips_fences_and_model_priority_locks_single_3b_model() {
+        assert_eq!(MODEL_CANDIDATES, &["Nanbeige4.3-3B-Q4_K_M.gguf"]);
+        assert_eq!(DEFAULT_MODEL_FILENAME, "Nanbeige4.3-3B-Q4_K_M.gguf");
+        assert_eq!(
+            DEFAULT_MODEL_DOWNLOAD_URL,
+            "https://shariah.proaras.app/downloads/Nanbeige4.3-3B-Q4_K_M.gguf"
+        );
+        let harness = QwenHarness::new();
+        assert_eq!(harness.infer_api_key.len(), 64);
+        let catalog = harness.list_local_models();
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].id, "aras-ai-3b");
+        assert_eq!(catalog.models[0].display_title, "Aras AI");
+        assert!(catalog.models[0].recommended);
+        assert!(!catalog.models[0].supports_thinking);
 
         let fenced = "```json\n{\"verdict_label\":\"Halal Watch\",\"thesis\":\"Clean 1x Spot setup.\",\"risk_watch\":\"Watch volatility.\"}\n```";
         let parsed = parse_coin_brief_output(fenced).expect("parse coin brief json");

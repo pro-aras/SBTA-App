@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.6"
+  #define MyAppVersion "3.2.7"
 #endif
 
 [Setup]
@@ -41,7 +41,6 @@ Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "..\..\assets\aras-jepa-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{tmp}\Nanbeige4.3-3B-Q4_K_M.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
-Source: "{tmp}\aras-ai-4b-q4_k_m.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\sbta-logo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\API_CONTRACT.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -64,11 +63,7 @@ begin
   Result :=
     FileExists(ExpandConstant('{app}\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
     FileExists(ExpandConstant('{localappdata}\sbta\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
-    FileExists(ExpandConstant('{userappdata}\sbta\models\Nanbeige4.3-3B-Q4_K_M.gguf')) or
-    FileExists(ExpandConstant('{app}\models\aras-ai-4b-q4_k_m.gguf')) or
-    FileExists(ExpandConstant('{localappdata}\sbta\models\aras-ai-4b-q4_k_m.gguf')) or
-    FileExists(ExpandConstant('{userappdata}\sbta\models\aras-ai-4b-q4_k_m.gguf')) or
-    FileExists(ExpandConstant('{localappdata}\sbta\models\Qwen3-4B-Q4_K_M.gguf'));
+    FileExists(ExpandConstant('{userappdata}\sbta\models\Nanbeige4.3-3B-Q4_K_M.gguf'));
 end;
 
 function OnArasDownloadProgress(const Url, FileName: String; const Progress, ProgressMax: Int64): Boolean;
@@ -91,9 +86,9 @@ begin
   if (CurPageID = wpReady) and (not HasLocalArasModel()) then begin
     DownloadPage.Clear;
     DownloadPage.Add(
-      'https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf',
-      'aras-ai-4b-q4_k_m.gguf',
-      '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5'
+      'https://shariah.proaras.app/downloads/Nanbeige4.3-3B-Q4_K_M.gguf',
+      'Nanbeige4.3-3B-Q4_K_M.gguf',
+      '13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8'
     );
     DownloadPage.ShowBaseNameInsteadOfUrl := True;
     DownloadPage.Show;

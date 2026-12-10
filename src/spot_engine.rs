@@ -20,8 +20,8 @@ use crate::algo_evo::{
 use crate::autonomous::{calibrate_from_cycle_data, read_synced_account_snapshot};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_1h,
-    fetch_spot_klines_1h_paginated, fetch_spot_klines_interval_before, place_spot_order,
-    verify_binance_account, BinanceAccountSnapshot, CandlePoint,
+    fetch_spot_klines_1h_paginated, fetch_spot_klines_interval_before, generate_client_order_id,
+    place_spot_order, verify_binance_account, BinanceAccountSnapshot, CandlePoint,
 };
 use crate::brain::BrainEngine;
 use crate::cmm::CmmStepSignal;
@@ -40,7 +40,9 @@ use crate::ledger::{
     ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb,
     NewJepaEfferenceEpisode, PositionMetaRow, SyncOrigin,
 };
-use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest, UnwindEvent};
+use crate::shariah::{
+    evaluate_pre_trade_veto, normalize_symbol, PreTradeVetoRequest, UnwindEvent,
+};
 use crate::vault::VaultManager;
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -50,7 +52,6 @@ use std::collections::{HashMap, HashSet};
 const MIN_TRADE_USD: f64 = 20.0;
 const MIN_UNWIND_USD: f64 = 5.0;
 const MAX_NEW_ENTRIES_PER_CYCLE: usize = 3;
-const MAX_RED_UNWINDS_PER_CYCLE: usize = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UnwindDustItem {
@@ -282,6 +283,79 @@ pub fn headline_mentions_symbol(symbol: &str, headline: &str) -> bool {
         "vet" => text.contains("vechain"),
         _ => false,
     }
+}
+
+/// P0-2: Returns `true` ONLY when SBTA is permitted to manage (trail/trim/exit) a held Spot coin.
+/// Pre-existing wallet holdings remain 100% untouched unless `manage_existing_holdings` is enabled,
+/// the user explicitly opted the coin in (`user_opted_in`), or SBTA itself bought a managed slice
+/// (`sbta_managed_qty > 1e-10`).
+pub fn should_manage_holding(
+    manage_existing_holdings: bool,
+    meta: Option<&PositionMetaRow>,
+) -> bool {
+    if manage_existing_holdings {
+        return true;
+    }
+    match meta {
+        Some(m) => m.sbta_managed_qty > 1e-10 || m.user_opted_in,
+        None => false,
+    }
+}
+
+/// P0-2: Caps any automated sell/trim quantity strictly to `sbta_managed_qty.min(free_qty)`
+/// unless `manage_existing_holdings || meta.user_opted_in` is true.
+pub fn capped_sellable_qty(
+    free_qty: f64,
+    manage_existing_holdings: bool,
+    meta: Option<&PositionMetaRow>,
+) -> f64 {
+    let free = if free_qty.is_finite() && free_qty > 0.0 {
+        free_qty
+    } else {
+        0.0
+    };
+    if manage_existing_holdings || meta.map(|m| m.user_opted_in).unwrap_or(false) {
+        return free;
+    }
+    let managed = meta
+        .map(|m| {
+            if m.sbta_managed_qty.is_finite() {
+                m.sbta_managed_qty.max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    managed.min(free)
+}
+
+/// P1-4: LLM-only RSS `shariah_alert` classifications must NEVER trigger automatic market sells.
+/// Only severe non-Shariah bearish news shocks (`intensity >= 9` mentioning the symbol) can exit.
+pub fn should_trigger_news_exit(symbol: &str, news: &NewsSignal) -> bool {
+    if news.shariah_alert {
+        return false;
+    }
+    headline_mentions_symbol(symbol, &news.headline)
+        && news.direction == "bearish"
+        && news.intensity >= 9
+}
+
+/// P0-5: Computes flow-free daily trading loss % purely from Spot Trading P&L delta,
+/// excluding external deposits, withdrawals, and card spend.
+pub fn compute_flow_free_daily_loss_pct(
+    day_start_trading_pnl_usd: f64,
+    current_trading_pnl_usd: f64,
+    day_start_equity_usd: f64,
+) -> f64 {
+    if !day_start_trading_pnl_usd.is_finite()
+        || !current_trading_pnl_usd.is_finite()
+        || !day_start_equity_usd.is_finite()
+        || day_start_equity_usd <= 0.0
+    {
+        return 0.0;
+    }
+    let pnl_delta = current_trading_pnl_usd - day_start_trading_pnl_usd;
+    ((-pnl_delta).max(0.0) / day_start_equity_usd) * 100.0
 }
 
 pub struct SpotEngine;
@@ -661,7 +735,7 @@ impl SpotEngine {
                     pm.counterfactual_saved_bps,
                     &pm.plain_english_lesson,
                 )
-                .is_ok()
+                == Ok(true)
             {
                 resolved_cnt += 1;
                 if pm.counterfactual_saved_bps >= 35 {
@@ -1051,6 +1125,17 @@ impl SpotEngine {
         vault: &VaultManager,
         brain: &BrainEngine,
     ) -> Result<UnwindBatchReport, String> {
+        Self::unwind_red_holdings_for_symbols(ledger, vault, brain, None).await
+    }
+
+    /// Explicitly unwinds either a single user-confirmed Shariah `RED` symbol (`Some("XYZUSDT")`)
+    /// or all held `RED` positions (`None`) on the connected Binance API account.
+    pub async fn unwind_red_holdings_for_symbols(
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        brain: &BrainEngine,
+        target_symbol: Option<&str>,
+    ) -> Result<UnwindBatchReport, String> {
         let profile = ledger.get_profile().unwrap_or_default();
         let is_testnet = profile.account_environment != "live";
         let Some((ak, sk)) = vault
@@ -1062,6 +1147,10 @@ impl SpotEngine {
         let fx = brain.cached_fx_or_default();
         let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
         let (_, red_set, _, _, _) = Self::resolve_candidate_universe(ledger, &profile.ai_mode);
+        let normalized_target = target_symbol
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_symbol);
         let mut exited_set = HashSet::new();
         let report = Self::unwind_red_holdings_inner(
             ledger,
@@ -1069,6 +1158,7 @@ impl SpotEngine {
             &sk,
             is_testnet,
             &red_set,
+            normalized_target.as_deref(),
             usd_to_aed,
             &profile.account_environment,
             100,
@@ -1205,7 +1295,7 @@ impl SpotEngine {
                     let (bars_1h, bars_1s, bars_1m) = tokio::join!(
                         fetch_spot_klines_1h(&s_owned, 540, is_testnet),
                         fetch_spot_klines_interval_before(&s_owned, "1s", 30, None, is_testnet),
-                        fetch_spot_klines_interval_before(&s_owned, "1m", 12, None, is_testnet),
+                        fetch_spot_klines_interval_before(&s_owned, "1m", 16, None, is_testnet),
                     );
                     (s_owned, bars_1h, bars_1s, bars_1m)
                 } else {
@@ -1239,7 +1329,7 @@ impl SpotEngine {
             .map(|x| x.0)
             .or_else(|| btc_candles_1h.last().map(|b| b.close))
             .unwrap_or(0.0);
-        let btc_mom_1h_bps = compute_return_bps(&btc_candles_1h, 4);
+        let btc_mom_1h_bps = compute_return_bps(&btc_candles_1h, 1);
 
         let mut candles_1h_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
         let mut quants: Vec<(QuantSnapshot, NewsSignal)> = Vec::new();
@@ -1261,7 +1351,14 @@ impl SpotEngine {
             if px <= 0.0 {
                 continue;
             }
-            let snap = compute_quant_snapshot(sym, px, chg24, &c1h, btc_mom_1h_bps);
+            let snap = compute_quant_snapshot(
+                sym,
+                px,
+                chg24,
+                &c1h,
+                candles_1m_map.get(sym).map(Vec::as_slice),
+                btc_mom_1h_bps,
+            );
             let mut news_sig = aggregate_news_for_symbol(sym, &news.items);
             if news_sig.intensity >= 6 && headline_mentions_symbol(sym, &news_sig.headline) {
                 let cache_key = format!(
@@ -1368,25 +1465,43 @@ impl SpotEngine {
         );
         brain.sync_aras_operational_memory(ledger, vault, &autonomous_cal);
 
+        // P0-5: User profile risk limits act as hard upper ceilings / reserve floors even in Autonomous mode.
+        let user_max_coin_pct = profile.max_coin_alloc_pct.clamp(2.0, 50.0);
+        let user_reserve_floor_pct = profile.reserve_cash_pct.clamp(0.0, 80.0);
+        let user_daily_loss_stop_pct = profile.daily_loss_stop_pct.clamp(0.5, 15.0);
+        let user_drawdown_pause_pct = profile.max_drawdown_pct.clamp(2.0, 35.0);
+
         let active_max_coin_pct = if is_autonomous {
-            autonomous_cal.dynamic_max_coin_pct.clamp(8.0, 24.0)
+            autonomous_cal
+                .dynamic_max_coin_pct
+                .clamp(2.0, 24.0)
+                .min(user_max_coin_pct)
         } else {
-            profile.max_coin_alloc_pct.clamp(2.0, 50.0)
+            user_max_coin_pct
         };
         let active_reserve_floor_pct = if is_autonomous {
-            autonomous_cal.dynamic_cash_reserve_pct.clamp(12.0, 45.0)
+            autonomous_cal
+                .dynamic_cash_reserve_pct
+                .clamp(12.0, 80.0)
+                .max(user_reserve_floor_pct)
         } else {
-            profile.reserve_cash_pct.clamp(0.0, 80.0)
+            user_reserve_floor_pct
         };
         let active_daily_loss_stop_pct = if is_autonomous {
-            autonomous_cal.dynamic_daily_loss_stop_pct.clamp(1.5, 4.0)
+            autonomous_cal
+                .dynamic_daily_loss_stop_pct
+                .clamp(0.5, 4.0)
+                .min(user_daily_loss_stop_pct)
         } else {
-            profile.daily_loss_stop_pct.clamp(0.5, 15.0)
+            user_daily_loss_stop_pct
         };
         let active_drawdown_pause_pct = if is_autonomous {
-            autonomous_cal.dynamic_max_drawdown_pct.clamp(5.0, 12.0)
+            autonomous_cal
+                .dynamic_max_drawdown_pct
+                .clamp(2.0, 12.0)
+                .min(user_drawdown_pause_pct)
         } else {
-            profile.max_drawdown_pct.clamp(2.0, 35.0)
+            user_drawdown_pause_pct
         };
 
         // Load evolved MAP-Elites StrategyGenome archive from ledger.sqlite3
@@ -1456,25 +1571,32 @@ impl SpotEngine {
         if execution_armed {
             let mut exited_this_cycle: HashSet<String> = HashSet::new();
 
-            // Phase A: Automatically unwind held Shariah RED coins on the connected API
-            let red_report = Self::unwind_red_holdings_inner(
-                ledger,
-                &ak,
-                &sk,
-                is_testnet,
-                &red_set,
-                usd_to_aed,
-                &profile.account_environment,
-                MAX_RED_UNWINDS_PER_CYCLE,
-                &mut exited_this_cycle,
-            )
-            .await;
-            if !red_report.unwound.is_empty() {
-                any_order_placed = true;
+            // Phase A (P0-2): NEVER auto-market-sell pre-existing RED coins autonomously!
+            // Block all new buys into RED coins (enforced in Phase C + veto) and emit a non-duplicate
+            // high-priority review notification leaving liquidation strictly to explicit user confirmation.
+            let all_live_positions = ledger.list_positions().unwrap_or_default();
+            for pos in &all_live_positions {
+                let sym_u = pos.symbol.to_ascii_uppercase();
+                let is_red = red_set.contains(&sym_u) || pos.halal_status.eq_ignore_ascii_case("RED");
+                let val_usd = (pos.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
+                if is_red && pos.qty_sats > 0 && val_usd >= MIN_UNWIND_USD {
+                    let msg = format!(
+                        "{sym_u} (${val_usd:.2}) is flagged non-compliant under live Shariah screening. All new buys are blocked automatically; review and confirm liquidation manually from the Shariah tab if you wish to sell."
+                    );
+                    let _ = ledger.insert_dedup_notification(
+                        "shariah_red_review",
+                        "warn",
+                        "Action needed: non-compliant holding detected",
+                        &msg,
+                        24 * 3600,
+                    );
+                }
             }
 
-            // Phase B: Protect & manage held non-RED Spot positions via Aras JEPA-Core counterfactuals
-            let live_positions = ledger.list_positions().unwrap_or_default();
+            // Phase B (P0-2): Protect & manage ONLY SBTA-managed or user-opted-in non-RED Spot positions.
+            // Pre-existing wallet holdings remain 100% untouched unless `profile.manage_existing_holdings`
+            // or `meta.user_opted_in` is enabled!
+            let live_positions = all_live_positions;
             let total_eq_subfils_once = ledger
                 .compute_statement()
                 .map(|st| st.reconciliation.actual_total_equity_subfils.max(1))
@@ -1488,16 +1610,18 @@ impl SpotEngine {
                     let sym_u = p.symbol.to_ascii_uppercase();
                     let val_usd = (p.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
                     let is_green = p.halal_status.eq_ignore_ascii_case("GREEN");
-                    let sbta_opened = ledger
-                        .get_position_meta(&sym_u)
-                        .ok()
-                        .flatten()
-                        .map(|m| m.algo_family != "adopted_holding")
+                    let existing_meta = ledger.get_position_meta(&sym_u).ok().flatten();
+                    let allowed_to_manage =
+                        should_manage_holding(profile.manage_existing_holdings, existing_meta.as_ref());
+                    let sbta_opened = existing_meta
+                        .as_ref()
+                        .map(|m| m.sbta_managed_qty > 1e-10 || m.algo_family != "adopted_holding")
                         .unwrap_or(false);
                     p.qty_sats > 0
                         && val_usd >= 15.0
                         && !red_set.contains(&sym_u)
                         && !p.halal_status.eq_ignore_ascii_case("RED")
+                        && allowed_to_manage
                         && (is_green || sbta_opened)
                 })
                 .collect();
@@ -1535,8 +1659,11 @@ impl SpotEngine {
                 let mut meta = match ledger.get_position_meta(&sym).ok().flatten() {
                     Some(m) => m,
                     None => {
-                        // Adopt pre-existing API holding at current price so oversold legacy bags
-                        // aren't panic-dumped on boot while still getting live downside protection.
+                        if !profile.manage_existing_holdings {
+                            // P0-2 safety double-check: never adopt unmanaged pre-existing holdings.
+                            continue;
+                        }
+                        // Only adopt pre-existing API holdings when user explicitly enabled `manage_existing_holdings`.
                         let adopted = PositionMetaRow {
                             symbol: sym.clone(),
                             anchor_px_usd: cur_px,
@@ -1555,11 +1682,18 @@ impl SpotEngine {
                             next_move_if_down: "Protect capital at volatility stop-loss.".to_string(),
                             opened_iso: now_iso.clone(),
                             updated_iso: now_iso.clone(),
+                            sbta_managed_qty: 0.0,
+                            user_opted_in: false,
                         };
                         let _ = ledger.upsert_position_meta(&adopted);
                         adopted
                     }
                 };
+                let sellable_qty =
+                    capped_sellable_qty(qty, profile.manage_existing_holdings, Some(&meta));
+                if sellable_qty <= 1e-10 {
+                    continue;
+                }
 
                 if cur_px > meta.peak_px_usd {
                     meta.peak_px_usd = cur_px;
@@ -1584,11 +1718,26 @@ impl SpotEngine {
                 }
 
                 let news_sig_opt = news_lookup.get(&sym);
+                // P1-4: Never allow LLM-only RSS `shariah_alert` classification to trigger automatic
+                // market sells (`news_exit`); record an Important notification for user review instead.
+                if let Some(n) = news_sig_opt {
+                    if headline_mentions_symbol(&sym, &n.headline) && n.shariah_alert {
+                        let alert_msg = format!(
+                            "News headline on {sym} flagged for Shariah review: \"{}\". {} No automatic market sell was placed; please review in Shariah & News.",
+                            n.headline.trim(),
+                            n.reasoning.trim()
+                        );
+                        let _ = ledger.insert_dedup_notification(
+                            "news_shariah_review",
+                            "warn",
+                            "Important: Shariah news headline requires review",
+                            &alert_msg,
+                            12 * 3600,
+                        );
+                    }
+                }
                 let news_exit = news_sig_opt
-                    .map(|n| {
-                        headline_mentions_symbol(&sym, &n.headline)
-                            && (n.shariah_alert || (n.direction == "bearish" && n.intensity >= 9))
-                    })
+                    .map(|n| should_trigger_news_exit(&sym, n))
                     .unwrap_or(false);
                 let evo_early_exit = evo_signal_map
                     .get(&sym)
@@ -1826,13 +1975,10 @@ impl SpotEngine {
                 }
 
                 if let Some((trim_frac, next_sl_bps, trim_reason)) = trim_plan {
-                    let sell_qty = qty * trim_frac.clamp(0.2, 0.75);
+                    let sell_qty = (sellable_qty * trim_frac.clamp(0.2, 0.75)).min(sellable_qty);
                     if sell_qty * cur_px >= MIN_TRADE_USD {
-                        let cid = format!(
-                            "SBTA_TRIM_{}",
-                            Utc::now().timestamp_millis() % 1_000_000
-                        );
-                        if let Ok(rec) = place_spot_order(
+                        let cid = generate_client_order_id();
+                        match place_spot_order(
                             &ak,
                             &sk,
                             &sym,
@@ -1844,7 +1990,7 @@ impl SpotEngine {
                         )
                         .await
                         {
-                            if rec.ok && rec.executed_qty > 0.0 {
+                            Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
                                 any_order_placed = true;
                                 Self::bump_orders_executed(ledger);
                                 let fill_px = if rec.avg_fill_price > 0.0 {
@@ -1861,6 +2007,8 @@ impl SpotEngine {
                                     usd_to_aed,
                                     &format!("{} (Order #{})", trim_reason, rec.order_id),
                                 );
+                                meta.sbta_managed_qty =
+                                    (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
                                 meta.scaled_half = true;
                                 meta.stop_loss_bps = next_sl_bps;
                                 let _ = ledger.upsert_position_meta(&meta);
@@ -1885,6 +2033,37 @@ impl SpotEngine {
                                 );
                                 continue;
                             }
+                            Ok(_) => {
+                                let _ = ledger.record_decision(
+                                    &sym,
+                                    "VETOED",
+                                    &profile.account_environment,
+                                    &format!("Spot Trim {} Returned Zero Fill", sym),
+                                    &trim_reason,
+                                    &format!("Exchange returned zero executed quantity for order {cid}."),
+                                    "Position unchanged; balances will reconcile on next sync.",
+                                    "No duplicate retry submitted.",
+                                    "ORDER_ZERO_FILL",
+                                    30,
+                                );
+                            }
+                            Err(err) => {
+                                if err.contains("unconfirmed") || err.contains("not re-sent") {
+                                    any_order_placed = true;
+                                }
+                                let _ = ledger.record_decision(
+                                    &sym,
+                                    "VETOED",
+                                    &profile.account_environment,
+                                    &format!("Spot Trim {} Order Error", sym),
+                                    &format!("Order {cid} failed or requires reconciliation: {err}"),
+                                    "Did not blindly re-submit to prevent duplicate fills.",
+                                    "Exchange balance sync will reconcile any confirmed fill.",
+                                    "1x Spot only; zero leverage.",
+                                    "ORDER_ERROR",
+                                    30,
+                                );
+                            }
                         }
                     }
                 }
@@ -1894,14 +2073,15 @@ impl SpotEngine {
                 let hit_stop = gross_bps <= -meta.stop_loss_bps;
                 let hit_tp = true_basis_profitable && gross_bps >= meta.take_profit_bps;
                 let safe_evo_early_exit = true_basis_profitable && evo_early_exit;
-                if hit_stop
+                if (hit_stop
                     || hit_tp
                     || news_exit
                     || safe_evo_early_exit
-                    || ai_force_exit_reason.is_some()
+                    || ai_force_exit_reason.is_some())
+                    && sellable_qty * cur_px >= MIN_TRADE_USD
                 {
                     let exit_reason = if news_exit {
-                        "Protective exit triggered by Shariah or high-impact negative news shock."
+                        "Protective exit triggered by high-impact negative news shock."
                             .to_string()
                     } else if let Some(rsn) = ai_force_exit_reason {
                         rsn
@@ -1913,23 +2093,20 @@ impl SpotEngine {
                         "Hard Spot stop-loss respected to protect capital.".to_string()
                     };
 
-                    let cid = format!(
-                        "SBTA_EXIT_{}",
-                        Utc::now().timestamp_millis() % 1_000_000
-                    );
-                    if let Ok(rec) = place_spot_order(
+                    let cid = generate_client_order_id();
+                    match place_spot_order(
                         &ak,
                         &sk,
                         &sym,
                         "SELL",
                         None,
-                        Some(qty),
+                        Some(sellable_qty),
                         &cid,
                         is_testnet,
                     )
                     .await
                     {
-                        if rec.ok && rec.executed_qty > 0.0 {
+                        Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
                             any_order_placed = true;
                             Self::bump_orders_executed(ledger);
                             exited_this_cycle.insert(sym.clone());
@@ -1954,7 +2131,14 @@ impl SpotEngine {
                                 usd_to_aed,
                                 &format!("{} (Order #{})", exit_reason, rec.order_id),
                             );
-                            let _ = ledger.delete_position_meta(&sym);
+                            let remaining_managed =
+                                (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
+                            if remaining_managed <= 1e-10 {
+                                let _ = ledger.delete_position_meta(&sym);
+                            } else {
+                                meta.sbta_managed_qty = remaining_managed;
+                                let _ = ledger.upsert_position_meta(&meta);
+                            }
                             let cooldown_secs = if news_exit {
                                 6 * 3600
                             } else {
@@ -2007,6 +2191,37 @@ impl SpotEngine {
                                 45,
                             );
                         }
+                        Ok(_) => {
+                            let _ = ledger.record_decision(
+                                &sym,
+                                "VETOED",
+                                &profile.account_environment,
+                                &format!("Spot Exit {} Returned Zero Fill", sym),
+                                &exit_reason,
+                                &format!("Exchange returned zero executed quantity for order {cid}."),
+                                "Position retained; balances will reconcile on next sync.",
+                                "No duplicate retry submitted.",
+                                "ORDER_ZERO_FILL",
+                                30,
+                            );
+                        }
+                        Err(err) => {
+                            if err.contains("unconfirmed") || err.contains("not re-sent") {
+                                any_order_placed = true;
+                            }
+                            let _ = ledger.record_decision(
+                                &sym,
+                                "VETOED",
+                                &profile.account_environment,
+                                &format!("Spot Exit {} Order Error", sym),
+                                &format!("Order {cid} failed or requires reconciliation: {err}"),
+                                "Did not blindly re-submit to prevent duplicate fills.",
+                                "Exchange balance sync will reconcile any confirmed fill.",
+                                "1x Spot only; zero leverage.",
+                                "ORDER_ERROR",
+                                30,
+                            );
+                        }
                     }
                 }
             }
@@ -2017,21 +2232,48 @@ impl SpotEngine {
             let total_eq_usd = acct_snap_now.total_usd.max(1.0);
             let mut free_cash_usd = acct_snap_now.free_cash_usd.max(0.0);
 
+            // P0-5: Measure daily loss strictly from Pure Spot Trading P&L delta
+            // (excluding external deposits, withdrawals, and card spend).
+            let current_trading_pnl_usd = ledger
+                .compute_statement()
+                .map(|st| (st.reconciliation.trading_pnl_subfils as f64) / (usd_to_aed * 10_000.0))
+                .unwrap_or(0.0);
             let today_utc = Utc::now().format("%Y-%m-%d").to_string();
             let stored_day = ledger.get_meta("engine_day_utc", "");
-            let day_start_usd = if stored_day != today_utc {
+            let (day_start_usd, day_start_trading_pnl_usd) = if stored_day != today_utc {
                 let _ = ledger.set_meta("engine_day_utc", &today_utc);
                 let _ = ledger.set_meta("engine_day_start_usd", &format!("{total_eq_usd:.4}"));
-                total_eq_usd
+                let _ = ledger.set_meta(
+                    "engine_day_start_trading_pnl_usd",
+                    &format!("{current_trading_pnl_usd:.4}"),
+                );
+                (total_eq_usd, current_trading_pnl_usd)
             } else {
-                ledger
+                let start_eq = ledger
                     .get_meta("engine_day_start_usd", "")
                     .parse::<f64>()
                     .ok()
                     .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(total_eq_usd)
+                    .unwrap_or(total_eq_usd);
+                let start_pnl = ledger
+                    .get_meta("engine_day_start_trading_pnl_usd", "")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or_else(|| {
+                        let _ = ledger.set_meta(
+                            "engine_day_start_trading_pnl_usd",
+                            &format!("{current_trading_pnl_usd:.4}"),
+                        );
+                        current_trading_pnl_usd
+                    });
+                (start_eq, start_pnl)
             };
-            let day_loss_pct = ((day_start_usd - total_eq_usd) / day_start_usd) * 100.0;
+            let day_loss_pct = compute_flow_free_daily_loss_pct(
+                day_start_trading_pnl_usd,
+                current_trading_pnl_usd,
+                day_start_usd,
+            );
             let daily_stop_hit = day_loss_pct >= active_daily_loss_stop_pct;
             let perf_now = ledger.compute_performance().ok();
             let dd_pause_hit = perf_now
@@ -2297,6 +2539,17 @@ impl SpotEngine {
                         .round() as i64;
 
                     let jepa_gen_now = brain.jepa_weights_meta(ledger).0;
+                    let has_evo_promotions = archive.total_promotions > 0;
+                    let evo_rule_label = if has_evo_promotions {
+                        format!("Verified Gen {} {} rule", active_genome.generation, sym)
+                    } else {
+                        format!("Baseline Spot Rule (Unpromoted) on {}", sym)
+                    };
+                    let evo_fam_label = if has_evo_promotions {
+                        format!("evolved_gen_{}", active_genome.generation)
+                    } else {
+                        "baseline_spot_rule_unpromoted".to_string()
+                    };
                     let (
                         should_buy,
                         alloc_bps,
@@ -2335,7 +2588,7 @@ impl SpotEngine {
                             )
                         } else {
                             let fam = if evo_entry_fires {
-                                format!("evolved_gen_{}", active_genome.generation)
+                                evo_fam_label.clone()
                             } else {
                                 "aras_cmm_v1".to_string()
                             };
@@ -2350,8 +2603,8 @@ impl SpotEngine {
                                 "Exit cleanly at adaptive volatility stop-loss.".to_string(),
                                 if evo_entry_fires {
                                     format!(
-                                        "Verified Gen {} {} rule triggered under {} regime.",
-                                        active_genome.generation, sym, jdec.regime.dominant_label
+                                        "{} triggered under {} regime.",
+                                        evo_rule_label, jdec.regime.dominant_label
                                     )
                                 } else {
                                     format!(
@@ -2364,7 +2617,7 @@ impl SpotEngine {
                         }
                     } else {
                         let fam = if evo_entry_fires {
-                            format!("evolved_gen_{}", active_genome.generation)
+                            evo_fam_label
                         } else {
                             "aras_cmm_v1".to_string()
                         };
@@ -2379,9 +2632,8 @@ impl SpotEngine {
                             "Exit cleanly at adaptive volatility stop-loss.".to_string(),
                             if evo_entry_fires {
                                 format!(
-                                    "Verified Gen {} {} rule triggered on live Spot candles ({} regime).",
-                                    active_genome.generation,
-                                    sym,
+                                    "{} triggered on live Spot candles ({} regime).",
+                                    evo_rule_label,
                                     live_regime.display_label()
                                 )
                             } else {
@@ -2426,8 +2678,8 @@ impl SpotEngine {
                         continue;
                     }
 
-                    let cid = format!("SBTA_BUY_{}", Utc::now().timestamp_millis() % 1_000_000);
-                    if let Ok(rec) = place_spot_order(
+                    let cid = generate_client_order_id();
+                    match place_spot_order(
                         &ak,
                         &sk,
                         sym,
@@ -2439,7 +2691,7 @@ impl SpotEngine {
                     )
                     .await
                     {
-                        if rec.ok && rec.net_base_qty > 0.0 {
+                        Ok(rec) if rec.ok && rec.net_base_qty > 0.0 => {
                             any_order_placed = true;
                             new_entries_placed += 1;
                             Self::bump_orders_executed(ledger);
@@ -2449,6 +2701,15 @@ impl SpotEngine {
                             } else {
                                 snap.price
                             };
+                            let prev_meta = ledger.get_position_meta(sym).ok().flatten();
+                            let prev_managed = prev_meta
+                                .as_ref()
+                                .map(|m| m.sbta_managed_qty.max(0.0))
+                                .unwrap_or(0.0);
+                            let prev_opted_in = prev_meta
+                                .as_ref()
+                                .map(|m| m.user_opted_in)
+                                .unwrap_or(false);
                             let _ = ledger.record_executed_spot_buy(
                                 sym,
                                 rec.net_base_qty,
@@ -2474,6 +2735,8 @@ impl SpotEngine {
                                 next_move_if_down: down_plan,
                                 opened_iso: now_iso.clone(),
                                 updated_iso: now_iso.clone(),
+                                sbta_managed_qty: prev_managed + rec.net_base_qty,
+                                user_opted_in: prev_opted_in,
                             });
                             let _ = ledger.record_decision(
                                 sym,
@@ -2494,7 +2757,7 @@ impl SpotEngine {
                                     "Adaptive stop {} bps, target {} bps, reserve floor {:.1}%.",
                                     sl_bps, tp_bps, reserve_floor_pct
                                 ),
-                                "1x Halal Spot verified across 4 Shariah sources.",
+                                "1x Halal Spot verified via live Shariah screening (SC Malaysia SAC & SharifBot + curated baseline).",
                                 "HALAL_PASS",
                                 45,
                             );
@@ -2520,6 +2783,37 @@ impl SpotEngine {
                                     branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
                                 });
                             }
+                        }
+                        Ok(_) => {
+                            let _ = ledger.record_decision(
+                                sym,
+                                "VETOED",
+                                &profile.account_environment,
+                                &format!("Spot Buy {} Returned Zero Fill", sym),
+                                &rationale,
+                                &format!("Exchange returned zero base quantity for order {cid}."),
+                                "No duplicate buy submitted; balances will reconcile on next sync.",
+                                "1x Spot only; zero leverage.",
+                                "ORDER_ZERO_FILL",
+                                30,
+                            );
+                        }
+                        Err(err) => {
+                            if err.contains("unconfirmed") || err.contains("not re-sent") {
+                                any_order_placed = true;
+                            }
+                            let _ = ledger.record_decision(
+                                sym,
+                                "VETOED",
+                                &profile.account_environment,
+                                &format!("Spot Buy {} Order Error", sym),
+                                &format!("Order {cid} failed or requires reconciliation: {err}"),
+                                "Did not blindly re-submit to prevent duplicate fills.",
+                                "Exchange balance sync will reconcile any confirmed fill.",
+                                "1x Spot only; zero leverage.",
+                                "ORDER_ERROR",
+                                30,
+                            );
                         }
                     }
                 }
@@ -2646,6 +2940,7 @@ impl SpotEngine {
         sk: &str,
         is_testnet: bool,
         red_set: &HashSet<String>,
+        target_symbol: Option<&str>,
         usd_to_aed: f64,
         env_label: &str,
         max_orders: usize,
@@ -2660,6 +2955,11 @@ impl SpotEngine {
                 break;
             }
             let sym = pos.symbol.to_ascii_uppercase();
+            if let Some(target) = target_symbol {
+                if sym != target {
+                    continue;
+                }
+            }
             let is_red = red_set.contains(&sym) || pos.halal_status.eq_ignore_ascii_case("RED");
             if !is_red || pos.qty_sats <= 0 {
                 continue;
@@ -2675,7 +2975,7 @@ impl SpotEngine {
                 });
                 continue;
             }
-            if ledger.is_symbol_on_cooldown(&sym, now) {
+            if target_symbol.is_none() && ledger.is_symbol_on_cooldown(&sym, now) {
                 report.quarantined.push(UnwindDustItem {
                     symbol: sym,
                     value_usd: (val_usd * 100.0).round() / 100.0,
@@ -2684,7 +2984,7 @@ impl SpotEngine {
                 continue;
             }
             let qty = (pos.qty_sats as f64) / 100_000_000.0;
-            let cid = format!("SBTA_RED_{}", Utc::now().timestamp_millis() % 1_000_000);
+            let cid = generate_client_order_id();
             match place_spot_order(ak, sk, &sym, "SELL", None, Some(qty), &cid, is_testnet).await {
                 Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
                     Self::bump_orders_executed(ledger);
@@ -2938,12 +3238,17 @@ fn compute_quant_snapshot(
     price: f64,
     chg24: f64,
     bars_1h: &[CandlePoint],
+    bars_1m: Option<&[CandlePoint]>,
     btc_mom_1h_bps: i64,
 ) -> QuantSnapshot {
-    let trend_4h_bps = compute_return_bps(bars_1h, 16.min(bars_1h.len().saturating_sub(1)));
+    // P1-9: Exact honest bar windows matching field names (4 bars = 4h, 24 bars = 1d, 1 bar = 1h, 15x1m = 15m).
+    let trend_4h_bps = compute_return_bps(bars_1h, 4.min(bars_1h.len().saturating_sub(1)));
     let trend_1d_bps = compute_return_bps(bars_1h, 24.min(bars_1h.len().saturating_sub(1)));
-    let mom_1h_bps = compute_return_bps(bars_1h, 4.min(bars_1h.len().saturating_sub(1)));
-    let mom_15m_bps = compute_return_bps(bars_1h, 1.min(bars_1h.len().saturating_sub(1)));
+    let mom_1h_bps = compute_return_bps(bars_1h, 1.min(bars_1h.len().saturating_sub(1)));
+    let mom_15m_bps = bars_1m
+        .filter(|b| b.len() >= 2)
+        .map(|b| compute_return_bps(b, 15.min(b.len().saturating_sub(1))))
+        .unwrap_or(0);
     let rsi_14 = compute_rsi_14(bars_1h);
     let atr_14_bps = compute_atr_bps(bars_1h).clamp(40, 900);
     let rel_btc_bps = mom_1h_bps - btc_mom_1h_bps;
@@ -3278,5 +3583,172 @@ mod tests {
         let preserved = sanitize_llm_news_override(genuine_riba, true);
         assert!(preserved.shariah_alert);
         assert!(entry_blocked_by_news(&preserved));
+    }
+
+    #[test]
+    fn pre_existing_holdings_stay_untouched_when_manage_existing_is_false() {
+        use crate::binance::{BinanceAccountSnapshot, BinanceBalanceRow, LiveTickerRow};
+
+        let dir = tmp_dir("hands_off_preexisting");
+        let ledger = LedgerDb::open(&dir).expect("open ledger");
+        let profile = ledger.get_profile().expect("profile");
+        assert!(!profile.manage_existing_holdings, "manage_existing_holdings must default to false");
+
+        // Connect a wallet containing pre-existing BTC & ETH
+        let snap = BinanceAccountSnapshot {
+            ok: true,
+            network: "binance_mainnet".to_string(),
+            base_url: "https://api.binance.com".to_string(),
+            can_trade: true,
+            account_type: "SPOT".to_string(),
+            is_spot_account: true,
+            spot_only: true,
+            withdrawals_disabled: true,
+            test_order_verified: true,
+            server_time_ms: 1_764_690_000_000,
+            balances: vec![
+                BinanceBalanceRow { asset: "USDT".into(), free: "5000.0".into(), locked: "0.0".into() },
+                BinanceBalanceRow { asset: "BTC".into(), free: "1.0".into(), locked: "0.0".into() },
+                BinanceBalanceRow { asset: "ETH".into(), free: "10.0".into(), locked: "0.0".into() },
+            ],
+            note: "preexisting".into(),
+        };
+        let ticks = vec![
+            LiveTickerRow { symbol: "BTCUSDT".into(), price: 60_000.0, change_24h_pct: 0.0 },
+            LiveTickerRow { symbol: "ETHUSDT".into(), price: 3_000.0, change_24h_pct: 0.0 },
+        ];
+        ledger
+            .sync_live_binance_balances(&snap, &ticks, 3.6725)
+            .expect("sync");
+
+        // Neither BTC nor ETH has position_meta -> zero adopted stops, zero sellable qty!
+        for (sym, free_qty) in [("BTCUSDT", 1.0_f64), ("ETHUSDT", 10.0_f64)] {
+            let meta = ledger.get_position_meta(sym).expect("meta");
+            assert!(meta.is_none(), "{sym} must NOT have adopted stops");
+            assert!(!should_manage_holding(profile.manage_existing_holdings, meta.as_ref()));
+            assert_eq!(capped_sellable_qty(free_qty, profile.manage_existing_holdings, meta.as_ref()), 0.0);
+        }
+
+        // Now SBTA buys 0.25 BTC -> ONLY the 0.25 BTC slice is sellable; user's 1.0 BTC stays untouched!
+        ledger
+            .record_executed_spot_buy("BTCUSDT", 0.25, 15_000.0, 15.0, 60_000.0, 3.6725, 250, 500, "test buy")
+            .expect("buy");
+        ledger
+            .upsert_position_meta(&PositionMetaRow {
+                symbol: "BTCUSDT".into(),
+                anchor_px_usd: 60_000.0,
+                peak_px_usd: 60_000.0,
+                stop_loss_bps: 250,
+                take_profit_bps: 500,
+                scaled_half: false,
+                entry_btc_px: 60_000.0,
+                algo_family: "aras_jepa_gen_1".into(),
+                news_regime: "neutral_range".into(),
+                next_move_if_up: String::new(),
+                next_move_if_down: String::new(),
+                opened_iso: Utc::now().to_rfc3339(),
+                updated_iso: Utc::now().to_rfc3339(),
+                sbta_managed_qty: 0.25,
+                user_opted_in: false,
+            })
+            .expect("upsert meta");
+        let btc_meta = ledger.get_position_meta("BTCUSDT").expect("meta");
+        assert!(should_manage_holding(false, btc_meta.as_ref()));
+        assert!((capped_sellable_qty(1.25, false, btc_meta.as_ref()) - 0.25).abs() < 1e-9);
+        // ETH remains completely unmanaged with 0 sellable qty
+        let eth_meta = ledger.get_position_meta("ETHUSDT").expect("meta");
+        assert!(!should_manage_holding(false, eth_meta.as_ref()));
+        assert_eq!(capped_sellable_qty(10.0, false, eth_meta.as_ref()), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_free_daily_loss_stop_ignores_external_withdrawals() {
+        // Pure Spot Trading P&L unchanged (+$50 -> +$50) despite a $2,000 external withdrawal -> 0.0% daily loss
+        let after_withdrawal = compute_flow_free_daily_loss_pct(50.0, 50.0, 10_000.0);
+        assert_eq!(after_withdrawal, 0.0);
+
+        // Actual Spot trading loss of -$300 on $10,000 start equity -> 3.0% daily loss
+        let trading_loss = compute_flow_free_daily_loss_pct(50.0, -250.0, 10_000.0);
+        assert!((trading_loss - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn llm_shariah_news_alert_never_triggers_auto_market_sell() {
+        let shariah_sig = NewsSignal {
+            symbol: "ETHUSDT".to_string(),
+            news_type: "shariah_riba_shift".to_string(),
+            intensity: 10,
+            decay_hours: 72,
+            direction: "bearish".to_string(),
+            action_bias: "block_coin_shariah".to_string(),
+            shariah_alert: true,
+            headline: "Ethereum staking lending discussion sparks Shariah review".to_string(),
+            reasoning: "LLM classified shariah_alert".to_string(),
+        };
+        assert!(!should_trigger_news_exit("ETHUSDT", &shariah_sig));
+
+        let non_shariah_shock = NewsSignal {
+            symbol: "ETHUSDT".to_string(),
+            news_type: "protocol_exploit".to_string(),
+            intensity: 9,
+            decay_hours: 24,
+            direction: "bearish".to_string(),
+            action_bias: "exit_position".to_string(),
+            shariah_alert: false,
+            headline: "Ethereum critical consensus exploit halts mainnet".to_string(),
+            reasoning: "Severe non-Shariah shock".to_string(),
+        };
+        assert!(should_trigger_news_exit("ETHUSDT", &non_shariah_shock));
+    }
+
+    #[test]
+    fn feature_windows_match_honest_4h_1h_1d_and_15m_bars_and_cid_is_unique() {
+        let mut bars_1h = Vec::new();
+        for i in 0..30 {
+            let close = if i == 29 {
+                110.0
+            } else if i == 28 {
+                100.0 // 1h return = +1000 bps
+            } else if i == 25 {
+                105.0 // 4h return = (110-105)/105 = +476 bps
+            } else if i == 5 {
+                100.0 // 24h return = +1000 bps
+            } else {
+                102.0
+            };
+            bars_1h.push(CandlePoint {
+                ts_ms: (i as i64) * 3_600_000,
+                open: close,
+                high: close + 1.0,
+                low: close - 1.0,
+                close,
+                volume: 100.0,
+            });
+        }
+        let mut bars_1m = Vec::new();
+        for i in 0..16 {
+            let close = if i == 0 { 100.0 } else if i == 15 { 102.0 } else { 101.0 };
+            bars_1m.push(CandlePoint {
+                ts_ms: (i as i64) * 60_000,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 10.0,
+            });
+        }
+        let snap = compute_quant_snapshot("BTCUSDT", 110.0, 10.0, &bars_1h, Some(&bars_1m), 0);
+        assert_eq!(snap.mom_1h_bps, 1000);
+        assert_eq!(snap.trend_4h_bps, 476);
+        assert_eq!(snap.trend_1d_bps, 1000);
+        assert_eq!(snap.mom_15m_bps, 200);
+
+        let c1 = generate_client_order_id();
+        let c2 = generate_client_order_id();
+        assert!(c1.starts_with("sbta_"));
+        assert!(c1.len() <= 30, "cid length {} > 30", c1.len());
+        assert_ne!(c1, c2);
     }
 }

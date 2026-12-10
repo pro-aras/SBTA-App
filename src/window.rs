@@ -237,8 +237,42 @@ fn decode_embedded_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, width, height).ok()
 }
 
+fn extract_local_port(url: &str) -> Option<u16> {
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| url.strip_prefix("http://localhost:"))?;
+    let port_str = rest
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()?;
+    port_str.parse::<u16>().ok()
+}
+
+fn is_allowed_local_navigation(nav_url: &str, allowed_port: u16) -> bool {
+    let trimmed = nav_url.trim();
+    let prefixes = [
+        format!("http://127.0.0.1:{allowed_port}"),
+        format!("http://localhost:{allowed_port}"),
+    ];
+    for prefix in &prefixes {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Launches the native SBTA desktop shell on the current (main) thread and runs until closed.
-pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, String> {
+pub fn launch_native_window(
+    url: &str,
+    title: &str,
+    session_token: &str,
+) -> Result<&'static str, String> {
     #[cfg(target_os = "linux")]
     {
         // Set GTK/Wayland prgname & application name BEFORE GTK/tao init so
@@ -290,12 +324,16 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
 
     let ipc_proxy = proxy.clone();
     let load_proxy = proxy.clone();
+    let allowed_port = extract_local_port(url).unwrap_or(8795);
+    let token_js = serde_json::to_string(session_token).unwrap_or_else(|_| "\"\"".to_string());
+    let init_script = format!(
+        "window.__SBTA_NATIVE__ = true; window.__SBTA_MAXIMIZED__ = false; window.__SBTA_TOKEN__ = {token_js};"
+    );
     let builder = WebViewBuilder::new()
         .with_transparent(true)
         .with_url(url)
-        .with_initialization_script(
-            "window.__SBTA_NATIVE__ = true; window.__SBTA_MAXIMIZED__ = false;",
-        )
+        .with_initialization_script(&init_script)
+        .with_navigation_handler(move |nav_url| is_allowed_local_navigation(&nav_url, allowed_port))
         .with_on_page_load_handler(move |event, _url| {
             if matches!(event, PageLoadEvent::Finished) {
                 let _ = load_proxy.send_event(WindowCommand::SyncWindowState);
@@ -409,7 +447,10 @@ pub fn launch_native_window(url: &str, title: &str) -> Result<&'static str, Stri
 mod tests {
     #[cfg(not(target_os = "windows"))]
     use super::decode_embedded_icon;
-    use super::{decode_embedded_icon_rgba, parse_window_command, WindowCommand};
+    use super::{
+        decode_embedded_icon_rgba, extract_local_port, is_allowed_local_navigation,
+        parse_window_command, WindowCommand,
+    };
     use tao::window::ResizeDirection;
 
     #[test]
@@ -466,5 +507,18 @@ mod tests {
         );
         assert_eq!(parse_window_command("open:file:///etc/passwd"), None);
         assert_eq!(parse_window_command("resize:invalid"), None);
+    }
+
+    #[test]
+    fn navigation_handler_restricts_strictly_to_local_bound_port() {
+        assert_eq!(extract_local_port("http://127.0.0.1:8795/"), Some(8795));
+        assert_eq!(extract_local_port("http://localhost:9123/index"), Some(9123));
+        assert!(is_allowed_local_navigation("http://127.0.0.1:8795/", 8795));
+        assert!(is_allowed_local_navigation("http://127.0.0.1:8795/api/export/trades.csv?token=abc", 8795));
+        assert!(is_allowed_local_navigation("http://localhost:8795/", 8795));
+        assert!(!is_allowed_local_navigation("http://127.0.0.1:8796/", 8795));
+        assert!(!is_allowed_local_navigation("http://127.0.0.1:8795.evil.com/", 8795));
+        assert!(!is_allowed_local_navigation("https://evil.com/", 8795));
+        assert!(!is_allowed_local_navigation("file:///etc/passwd", 8795));
     }
 }

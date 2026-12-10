@@ -4,13 +4,13 @@
 //! when `autonomy_mode == "autonomous"` using real live inputs:
 //!   - Verified Binance API key availability (Testnet or Official Spot)
 //!   - Real synced Binance account balance, free cash, and held Halal Spot positions
-//!   - 4-source Shariah-compliant Spot coin universe
+//!   - Live Shariah-screened Spot coin universe (SC Malaysia SAC & SharifBot + curated baseline)
 //!   - Multi-timeframe live OHLCV candles (15m / 1h / 4h / 1d / 3d volatility, breadth, RSI-14 & drawdown)
 //!   - Sanitized live News Radar risk intensity & sentiment
 //!   - Trained Continuous Memory Machine (Market Memory) risk-off & bull-edge probabilities
 //!   - UTC session liquidity window (weekend & daily close rollover cushion)
 //!
-//! Layer 1 Shariah physics (1x Spot only, 4-source Shariah gate, withdrawals disabled)
+//! Layer 1 Shariah physics (1x Spot only, live Shariah gate, withdrawals disabled)
 //! remain permanently locked and can never be relaxed by dynamic calibration.
 
 use crate::binance::{fetch_spot_candles_ohlcv, CandlePoint};
@@ -954,6 +954,22 @@ pub fn compute_calibration(inputs: &CalibrationInputs) -> AutonomousCalibration 
     }
 }
 
+/// Applies user profile limits as hard upper ceilings / reserve floors even in Autonomous mode.
+pub fn enforce_profile_risk_caps(
+    cal: &mut AutonomousCalibration,
+    profile: &crate::ledger::UserProfile,
+) {
+    let max_coin = profile.max_coin_alloc_pct.clamp(2.0, 50.0);
+    let reserve_floor = profile.reserve_cash_pct.clamp(0.0, 80.0);
+    let daily_stop = profile.daily_loss_stop_pct.clamp(0.5, 15.0);
+    let max_dd = profile.max_drawdown_pct.clamp(2.0, 35.0);
+
+    cal.dynamic_max_coin_pct = round1(cal.dynamic_max_coin_pct.min(max_coin));
+    cal.dynamic_cash_reserve_pct = round1(cal.dynamic_cash_reserve_pct.max(reserve_floor));
+    cal.dynamic_daily_loss_stop_pct = round1(cal.dynamic_daily_loss_stop_pct.min(daily_stop));
+    cal.dynamic_max_drawdown_pct = round1(cal.dynamic_max_drawdown_pct.min(max_dd));
+}
+
 /// Builds a fresh `AutonomousCalibration` directly from already-scanned cycle data
 /// inside `SpotEngine::run_cycle` (zero redundant HTTP calls) and persists it cleanly.
 pub fn calibrate_from_cycle_data(
@@ -991,7 +1007,7 @@ pub fn calibrate_from_cycle_data(
     let (news_risk_score, news_sentiment) = summarize_news_signals(news_items, &symbols);
     let (cmm_risk_off_prob, cmm_bull_prob, cmm_available) = summarize_cmm_signals(cmm_lookup);
 
-    let cal = compute_calibration(&CalibrationInputs {
+    let mut cal = compute_calibration(&CalibrationInputs {
         has_matching_key: has_key,
         active_mode: normalize_active_mode(execution_mode),
         execution_mode: normalize_execution_mode(execution_mode),
@@ -1010,6 +1026,9 @@ pub fn calibrate_from_cycle_data(
         account_snapshot,
         utc_now: Utc::now(),
     });
+    if let Ok(profile) = ledger.get_profile() {
+        enforce_profile_risk_caps(&mut cal, &profile);
+    }
     if !cmm_lookup.is_empty() {
         let newest_ts = candles_1h_map
             .get("BTCUSDT")
@@ -1205,7 +1224,7 @@ pub async fn recalibrate_live(
     // Re-verify matching key before persisting so a concurrent key deletion can never race
     let still_has_key = has_matching_binance_key(vault, &exec_mode);
     let (fresh_acct, _) = read_synced_account_snapshot(ledger, still_has_key, usd_to_aed);
-    let cal = compute_calibration(&CalibrationInputs {
+    let mut cal = compute_calibration(&CalibrationInputs {
         has_matching_key: still_has_key,
         active_mode,
         execution_mode: exec_mode,
@@ -1224,6 +1243,7 @@ pub async fn recalibrate_live(
         account_snapshot: fresh_acct,
         utc_now: Utc::now(),
     });
+    enforce_profile_risk_caps(&mut cal, &profile);
     save_calibration(ledger, &cal);
     cal
 }
@@ -1288,12 +1308,13 @@ pub fn resolve_current_calibration(
                 c.pinned = pinned_set.contains(&c.symbol);
             }
             saved.account_snapshot = fresh_acct;
+            enforce_profile_risk_caps(&mut saved, &profile);
             return saved;
         }
     }
 
     // Matching key exists, initial live scan not persisted yet: return honest fail-closed defensive stance
-    compute_calibration(&CalibrationInputs {
+    let mut fallback = compute_calibration(&CalibrationInputs {
         has_matching_key: true,
         active_mode,
         execution_mode: exec_mode,
@@ -1311,7 +1332,9 @@ pub fn resolve_current_calibration(
         recommended_coins: Vec::new(),
         account_snapshot: fresh_acct,
         utc_now: Utc::now(),
-    })
+    });
+    enforce_profile_risk_caps(&mut fallback, &profile);
+    fallback
 }
 
 /// Resets persisted calibration cleanly when a key is added/deleted or execution mode switches.
@@ -1635,5 +1658,20 @@ mod tests {
         assert!(resolved.signals.shariah_compliant_count > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_risk_limits_act_as_hard_ceilings_in_autonomous_mode() {
+        let mut cal = compute_calibration(&base_inputs());
+        let mut profile = crate::ledger::UserProfile::default();
+        profile.max_coin_alloc_pct = 10.0;
+        profile.reserve_cash_pct = 35.0;
+        profile.daily_loss_stop_pct = 1.5;
+        profile.max_drawdown_pct = 5.0;
+        enforce_profile_risk_caps(&mut cal, &profile);
+        assert!(cal.dynamic_max_coin_pct <= 10.0);
+        assert!(cal.dynamic_cash_reserve_pct >= 35.0);
+        assert!(cal.dynamic_daily_loss_stop_pct <= 1.5);
+        assert!(cal.dynamic_max_drawdown_pct <= 5.0);
     }
 }

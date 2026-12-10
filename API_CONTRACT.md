@@ -1,30 +1,28 @@
 # SBTA Desktop (Rust) — Loopback API & WebSocket Contract
 
 - **Bind address**: `127.0.0.1:<port>` (default `8795`, override with `--port <p>`).
-- **UI delivery**: `GET /` serves the single-file embedded `ui/index.html` (`text/html; charset=utf-8`).
+- **UI delivery**: `GET /` serves the single-file embedded `ui/index.html` (`text/html; charset=utf-8`) with an injected `<meta name="sbta-token" content="<token>">` tag (`Cache-Control: no-store`, `Sec-Fetch-Site: cross-site` rejected with `403`).
+- **Localhost Control-Plane Security**:
+  - Every request MUST carry a `Host` header strictly matching `127.0.0.1:<port>` or `localhost:<port>` (blocks DNS rebinding with `403 Forbidden`).
+  - Any request carrying an `Origin` header MUST strictly match `http://127.0.0.1:<port>` or `http://localhost:<port>` (blocks cross-origin CSRF with `403 Forbidden`).
+  - Every `/api/*` endpoint (except read-only `GET /api/health`) and `/ws` requires the per-launch 256-bit hex session token via the `X-SBTA-Token` header (or `?token=<token>` on `/ws` and `GET /api/export/trades.csv`). Missing/invalid tokens return `401 Unauthorized`.
+  - Destructive endpoints (`POST /api/takeover`, `POST /api/shariah/unwind-red`, `DELETE /api/vault/handle/:id`) require explicit JSON `{"confirm": true}` (`400 Bad Request` otherwise).
+  - `POST /api/autonomous/recalibrate` preserves the drawdown high-water anchor unless `{"confirm_reset_drawdown": true}` is explicitly supplied.
 - **Numeric precision**: All currency and quantity values are stored in SQLite as exact `i64` integer minor units:
   - AED amounts: `*_subfils` (`10^-4` AED, i.e. `10_000` sub-fils = `1.0000 AED`), always paired with a pre-formatted 4-decimal string `*_aed` (e.g. `"142.3500"`).
   - Crypto quantities: `*_sats` (`10^-8` units, i.e. `100_000_000` sats = `1.00000000`), always paired with a pre-formatted 8-decimal string `*_fmt`.
-- **Air-Gap Security Invariant**: Raw API keys, secrets, and tokens are **never** returned by any endpoint, never stored in chat SQLite, and never sent to Ollama or web search.
+- **Air-Gap Security Invariant**: Raw API keys, secrets, and tokens are **never** returned by any endpoint, never stored in SQLite, and never sent to local inference or web feeds.
 
 ---
 
 ## 1. System & Full State Snapshot
 
 ### `GET /api/health`
+Minimal unauthenticated loopback liveness probe (still protected by `Host` and `Origin` checks):
 ```json
 {
   "ok": true,
-  "app": "sbta-live",
-  "version": "2.0.0",
-  "port": 8795,
-  "vault_dir": "/path/to/xdg_data/sbta/vault",
-  "binary_path": "/path/to/bin/sbta-live",
-  "vault_separated": true,
-  "db_schema_version": 2,
-  "ollama_connected": true,
-  "ollama_model": "gemma3:4b",
-  "uptime_sec": 12
+  "version": "3.2.7"
 }
 ```
 
@@ -94,11 +92,11 @@ Primary bootstrap and live-refresh endpoint driving Overview, Takeover modal vis
       }
     ]
   },
-  "ollama": {
+  "harness": {
     "connected": true,
-    "endpoint": "http://127.0.0.1:11434/api/chat",
-    "model": "gemma3:4b",
-    "mode": "ollama"
+    "engine": "sbta-local-ai",
+    "model": "Aras AI",
+    "mode": "aras-ai-local"
   },
   "news_config": {
     "cadence": "2h",
@@ -142,9 +140,10 @@ Primary bootstrap and live-refresh endpoint driving Overview, Takeover modal vis
 ### `POST /api/takeover`
 Initializes (or updates) account configuration, starting cash balance, existing positions with OCO stops/avg basis, lunar hawl day (`1..354`), and nisab standard (`silver_595g` vs `gold_85g`).
 
-**Request** (accepts either decimal strings `*_aed`/`*_fmt` OR integer minor units `*_subfils`/`*_sats`):
+**Request** (requires `"confirm": true`; accepts either decimal strings `*_aed`/`*_fmt` OR integer minor units `*_subfils`/`*_sats`):
 ```json
 {
+  "confirm": true,
   "base_currency": "AED",
   "cash_balance_aed": "15000.0000",
   "nisab_standard": "silver_595g",
@@ -395,69 +394,18 @@ Stores an API key/secret directly into the encrypted Vault and checks Binance `/
 ```
 
 ### `DELETE /api/vault/handle/{id}`
-Removes a credential handle from the encrypted Vault. Returns `{ "ok": true, "deleted_id": "..." }`.
+Removes a credential handle from the encrypted Vault. Requires JSON body `{"confirm": true}` (`400 Bad Request` otherwise). Returns `{ "ok": true, "deleted_id": "..." }`.
 
 ---
 
-## 7. Docked AI Finance Manager Chat (Pre-AI Redaction + Ollama + Off-Topic Web Search-Sort-Cite-Discard)
+## 7. Ambient On-Device Aras AI Intelligence
 
-### `GET /api/chat/history`
-Returns persisted chat messages (guaranteed 0 raw secret bytes) and live Ollama connection info.
-```json
-{
-  "ok": true,
-  "ollama": {
-    "connected": true,
-    "endpoint": "http://127.0.0.1:11434/api/chat",
-    "model": "gemma3:4b",
-    "mode": "ollama"
-  },
-  "messages": [
-    {
-      "id": 1,
-      "ts_iso": "2026-11-26T19:54:00Z",
-      "role": "user",
-      "content": "Connect my Binance key [REDACTED SECRET -> Encrypted in Vault]",
-      "mode": "secret_redacted",
-      "model_used": "pre_ai_interceptor",
-      "redacted_secret_count": 1,
-      "vault_handles_created": ["vlt_binance_01"],
-      "citations": [],
-      "memo_bytes_written": 0
-    }
-  ]
-}
-```
+The legacy `/api/chat*` drawer routes and external Ollama `11434` endpoints have been retired. SBTA runs a single authenticated loopback `sbta-infer` worker (per-launch 256-bit Bearer API key) serving `Nanbeige4.3-3B-Q4_K_M.gguf` for ambient briefings and coin theses:
 
-### `POST /api/chat`
-**Request**: `{ "message": "How much Zakat do I owe under Silver 595g nisab?" }`
-**Response**:
-```json
-{
-  "ok": true,
-  "user_message": { "...ChatMessage..." },
-  "assistant_message": {
-    "id": 2,
-    "ts_iso": "2026-11-26T19:54:02Z",
-    "role": "assistant",
-    "content": "...",
-    "mode": "finance",
-    "model_used": "gemma3:4b",
-    "redacted_secret_count": 0,
-    "vault_handles_created": [],
-    "citations": [],
-    "memo_bytes_written": 0
-  },
-  "secret_intercepted": false,
-  "redacted_count": 0,
-  "vault_handles_created": [],
-  "memo_bytes_written": 0,
-  "ollama_used": true,
-  "model_used": "gemma3:4b"
-}
-```
-- `assistant_message.mode` is one of `"finance"` | `"off_topic_web"` | `"secret_redacted"`.
-- For `"off_topic_web"`, `citations` contains `[{ "title": "...", "url": "...", "snippet": "..." }]` sorted by relevance, zero keys are sent, and `memo_bytes_written` is strictly `0`.
+- `GET /api/aras/briefing` — Returns the latest cached ambient intelligence briefing across Overview, Screening, Trades, Performance, Activity, Statement, and Account.
+- `GET /api/aras/coin-brief/:symbol` — Returns a grounded single-coin thesis and risk summary for `:symbol`.
+- `GET /api/harness/status` — Returns local Aras AI worker health, tok/s telemetry, and memory usage.
+- `GET /api/harness/models` — Returns the single locked on-device Aras AI model card (`id: "aras-ai-3b"`).
 
 ---
 
@@ -563,8 +511,8 @@ Executes one Nightly Sleep Evolution pass (U-MoLT iterative verification -> Dete
 Checks release manifest signature (Ed25519 + SHA-256) and returns `GET /api/updates/status`.
 
 ### `POST /api/updates/apply`
-Snapshots SQLite (`ledger.sqlite3.bak`), verifies Ed25519 signature, performs atomic binary swap (or safe in-place simulation when `simulate: true` or no external staging binary), and verifies Vault + SQLite + MEMO integrity.
-**Request**: `{ "simulate": true, "target_version": "2.0.1" }`
+Snapshots SQLite (`ledger.sqlite3.bak`), verifies Ed25519 signature and artifact SHA-256 against the pinned release verifying key, performs atomic binary swap, and verifies Vault + SQLite + MEMO integrity. Simulated updates (`"simulate": true`) are strictly rejected with `400 Bad Request` in live mode.
+**Request**: `{ "simulate": false, "target_version": "3.2.7" }`
 **Response**:
 ```json
 {
@@ -595,14 +543,15 @@ Runs a `720`-bar (`30d`) 3-fold purged walk-forward strategy discovery pass with
 **Response**: `{ "ok": true, "promoted": <usize>, "report": <EvolutionRunReport>, "status": <SpotEngineStatus>, "state": <GET /api/state> }`
 
 ### `POST /api/shariah/unwind-red`
-Places Spot market sell orders on the connected Binance account to unwind held Shariah `RED` positions into `USDT`, recording any post-flip gain above cost basis into `purification_owed_subfils` and reporting any exchange-halted/non-tradable symbols under `skipped`. Returns `400 API_KEY_REQUIRED` if no matching verified key is stored.
+Requires explicit JSON `{"confirm": true}` (plus optional `"symbol": "XYZUSDT"` for per-coin unwind). Places Spot market sell orders on the connected Binance account to unwind held Shariah `RED` positions into `USDT`, recording any post-flip gain above cost basis into `purification_owed_subfils` and reporting any exchange-halted/non-tradable symbols under `skipped`. Returns `400 API_KEY_REQUIRED` if no matching verified key is stored.
+**Request**: `{ "confirm": true, "symbol": "ETHUSDT" }` (omit `symbol` to unwind all held RED positions).
 **Response**: `{ "ok": true, "unwound_count": <usize>, "unwound": [...], "skipped": [...], "status": <SpotEngineStatus>, "state": <GET /api/state> }`
 
 ---
 
 ## 12. WebSocket Real-Time Stream
 
-### `GET /ws` (`ws://127.0.0.1:<port>/ws`)
+### `GET /ws?token=<session_token>` (`ws://127.0.0.1:<port>/ws?token=<session_token>`)
 - **Server -> Client JSON frames**:
   - `{ "type": "hello", "version": "3.2.2", "port": 8795, "ts_iso": "..." }`
   - `{ "type": "pulse", "ts_iso": "...", "discrepancy_aed": "0.0000", "next_pulse_in_sec": 60, "positions_count": 2 }`

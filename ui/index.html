@@ -1573,10 +1573,9 @@ input[type="number"] {
 .tile-ico.neg    { background: var(--ico-neg-bg);    color: var(--ico-neg); }
 .tile-ico svg { width: 14px; height: 14px; }
 
-.consensus-node[data-pillar="sc"] .consensus-icon     { background: var(--ico-pos-bg);    color: var(--ico-pos); }
-.consensus-node[data-pillar="fasset"] .consensus-icon { background: var(--ico-sky-bg);    color: var(--ico-sky); }
-.consensus-node[data-pillar="sharlife"] .consensus-icon { background: var(--ico-teal-bg); color: var(--ico-teal); }
-.consensus-node[data-pillar="aaoifi"] .consensus-icon { background: var(--ico-violet-bg); color: var(--ico-violet); }
+.consensus-node[data-pillar="sc"] .consensus-icon      { background: var(--ico-pos-bg);    color: var(--ico-pos); }
+.consensus-node[data-pillar="aaoifi"] .consensus-icon  { background: var(--ico-violet-bg); color: var(--ico-violet); }
+.consensus-node[data-pillar="curated"] .consensus-icon { background: var(--ico-teal-bg);   color: var(--ico-teal); }
 
 .coin-cell {
   display: inline-flex;
@@ -1934,11 +1933,11 @@ table.data-table {
   max-width: 360px;
 }
 
-/* ======================== 4-SOURCE SHARIAH CONSENSUS STRIP ======================== */
+/* ======================== SHARIAH CONSENSUS STRIP ======================== */
 .consensus-strip {
   container-type: inline-size;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding: 12px 14px;
   border-radius: var(--r-md);
@@ -5406,7 +5405,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="page-head">
             <div class="page-head-copy">
               <h1 class="page-title">Shariah Screening</h1>
-              <p class="page-sub" id="screeningSub">Live consensus across 4 independent Shariah sources</p>
+              <p class="page-sub" id="screeningSub">Live consensus across SC Malaysia SAC and SharifBot with curated Shariah screening</p>
             </div>
             <div class="head-actions">
               <button type="button" class="btn btn-primary btn-sm" id="runLiveScreeningBtn">
@@ -5419,34 +5418,27 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div id="screeningRedBannerSlot"></div>
           <div id="screeningArasSlot"></div>
 
-          <!-- Animated 4-Source Consensus Verification Bar -->
-          <div class="consensus-strip" id="consensusStrip" aria-label="Shariah scholarly sources">
+          <!-- Live Shariah Consensus Verification Bar -->
+          <div class="consensus-strip" id="consensusStrip" aria-label="Shariah screening sources">
             <div class="consensus-node" data-pillar="sc">
               <span class="consensus-icon"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.2 7.2a1 1 0 0 1-1.4 0L4.3 10.1a1 1 0 0 1 1.4-1.4l3.1 3.1 6.5-6.5a1 1 0 0 1 1.4 0z"/></svg></span>
               <div>
                 <div class="consensus-name">SC Malaysia SAC</div>
-                <div class="consensus-status">Regulatory council</div>
-              </div>
-            </div>
-            <div class="consensus-node" data-pillar="fasset">
-              <span class="consensus-icon"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.2 7.2a1 1 0 0 1-1.4 0L4.3 10.1a1 1 0 0 1 1.4-1.4l3.1 3.1 6.5-6.5a1 1 0 0 1 1.4 0z"/></svg></span>
-              <div>
-                <div class="consensus-name">Fasset</div>
-                <div class="consensus-status">Shariah review</div>
-              </div>
-            </div>
-            <div class="consensus-node" data-pillar="sharlife">
-              <span class="consensus-icon"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.2 7.2a1 1 0 0 1-1.4 0L4.3 10.1a1 1 0 0 1 1.4-1.4l3.1 3.1 6.5-6.5a1 1 0 0 1 1.4 0z"/></svg></span>
-              <div>
-                <div class="consensus-name">Sharlife</div>
-                <div class="consensus-status">Advisory board</div>
+                <div class="consensus-status">Live regulatory list</div>
               </div>
             </div>
             <div class="consensus-node" data-pillar="aaoifi">
               <span class="consensus-icon"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.2 7.2a1 1 0 0 1-1.4 0L4.3 10.1a1 1 0 0 1 1.4-1.4l3.1 3.1 6.5-6.5a1 1 0 0 1 1.4 0z"/></svg></span>
               <div>
-                <div class="consensus-name">SharifBot AAOIFI</div>
-                <div class="consensus-status">AAOIFI standard</div>
+                <div class="consensus-name">SharifBot (AAOIFI)</div>
+                <div class="consensus-status">Live AAOIFI screening</div>
+              </div>
+            </div>
+            <div class="consensus-node" data-pillar="curated">
+              <span class="consensus-icon"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.2 7.2a1 1 0 0 1-1.4 0L4.3 10.1a1 1 0 0 1 1.4-1.4l3.1 3.1 6.5-6.5a1 1 0 0 1 1.4 0z"/></svg></span>
+              <div>
+                <div class="consensus-name">Curated Shariah Baseline</div>
+                <div class="consensus-status">1x Spot screening rules</div>
               </div>
             </div>
           </div>
@@ -5537,7 +5529,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="card" id="activityTradesCard" hidden>
             <div class="card-head">
               <h2 class="card-title">Recorded Entries</h2>
-              <a class="btn btn-sm" href="/api/export/trades.csv" download="sbta-trade-journal.csv">Export CSV</a>
+              <a class="btn btn-sm" href="/api/export/trades.csv" download="sbta-trade-journal.csv" data-export-csv="true">Export CSV</a>
             </div>
             <div class="table-wrap">
               <table class="data-table">
@@ -5740,7 +5732,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
             <div class="head-actions">
               <button type="button" class="btn btn-sm" id="stmtManualBtn">Record Entry</button>
-              <a class="btn btn-sm" href="/api/export/trades.csv" download="sbta-trade-journal.csv">Export CSV</a>
+              <a class="btn btn-sm" href="/api/export/trades.csv" download="sbta-trade-journal.csv" data-export-csv="true">Export CSV</a>
               <button type="button" class="btn btn-sm btn-primary" id="printStmtBtn">Print / PDF</button>
             </div>
           </div>
@@ -5792,8 +5784,22 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
           <div class="card">
             <div class="card-head">
-              <h2 class="card-title">Faith &amp; Zakat</h2>
-              <span class="pill pill-neutral" id="zakatNisabPill">Silver 595g</span>
+              <div>
+                <h2 class="card-title">Faith &amp; Zakat</h2>
+                <div class="card-meta sub-mt-2" id="zakatScopeNote">Calculated on your connected Binance Spot wallet only</div>
+              </div>
+              <div class="head-actions">
+                <span class="pill pill-neutral" id="zakatEnvPill" hidden>Practice Only (Testnet)</span>
+                <span class="pill pill-neutral" id="zakatHawlPill">Day 1 of 354</span>
+                <span class="pill pill-neutral" id="zakatNisabPill">Silver 595g</span>
+              </div>
+            </div>
+            <div class="tg-status-banner sub-mb-8" id="zakatTestnetNote" hidden>
+              <div class="min-w-0">
+                <div class="list-row-title">Practice Only (Testnet)</div>
+                <div class="card-meta sub-mt-2">Testnet practice balances are not zakatable.</div>
+              </div>
+              <span class="pill pill-neutral">Practice Only (Testnet)</span>
             </div>
             <div class="grid-3">
               <div class="stat-tile">
@@ -5806,7 +5812,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="stat-tile">
                 <div class="tile-head">
-                  <span class="stat-label">Zakat Estimate (Lunar)</span>
+                  <span class="stat-label" id="zakatDueLabel">Estimated Zakat (Due on Day 354)</span>
                   <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a.6.6 0 0 0-.77-.74 7.5 7.5 0 1 0 10.31 10.31.6.6 0 0 0-.74-.77z"/></svg></span>
                 </div>
                 <span class="stat-value blur-sensitive" id="zakatDueVal">0.00</span>
@@ -5823,6 +5829,25 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
             <!-- Interactive 354-Day Lunar Hawl Orbital Progress Ring + Nisab Threshold Visual -->
             <div id="stmtZakatMotion"></div>
+            <div class="divider-top sub-mt-10">
+              <div class="row-between">
+                <div>
+                  <span class="stat-label">Nisab Metal Reference Rates (Optional)</span>
+                  <div class="card-meta sub-mt-2">Adjust local Silver and Gold per-gram rates (AED/g) used to compute your Nisab threshold.</div>
+                </div>
+                <button type="button" class="btn btn-sm" id="saveZakatRatesBtn">Save Rates</button>
+              </div>
+              <div class="grid-2 sub-mt-8">
+                <div class="field">
+                  <label for="stmtSilverRate">Silver Reference (AED / gram)</label>
+                  <input class="input mono" id="stmtSilverRate" type="number" min="0.1" max="1000" step="0.01" value="4.40">
+                </div>
+                <div class="field">
+                  <label for="stmtGoldRate">Gold Reference (AED / gram)</label>
+                  <input class="input mono" id="stmtGoldRate" type="number" min="1" max="50000" step="0.50" value="355.00">
+                </div>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -5837,6 +5862,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <button type="button" class="btn btn-sm" id="reopenOnboardingBtn">Run Setup Wizard</button>
             </div>
           </div>
+
+          <div id="accountIpWarnSlot"></div>
 
           <div class="seg-tabs has-slider" id="accountTabs">
             <span class="seg-slider" aria-hidden="true"></span>
@@ -5893,7 +5920,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <div class="manual-risk-head">
                 <div>
                   <span class="stat-label">Manual Risk Ceilings</span>
-                  <div class="card-meta sub-mt-2">Aras AI still makes decisions using live RSI, candles, 4-source Shariah screening, and News Radar inside these fixed caps.</div>
+                  <div class="card-meta sub-mt-2">Aras AI makes decisions using live RSI, candles, live Shariah screening, and News Radar strictly inside these fixed caps.</div>
                 </div>
                 <div class="head-actions">
                   <span class="pill pill-neutral">Fixed User Caps</span>
@@ -5973,6 +6000,32 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
                 <input class="m3-slider" type="range" min="1" max="354" step="1" value="1" aria-label="Lunar Hawl Day slider">
               </div>
+
+              <div class="field">
+                <label for="profSilverRate">Zakat Silver Rate (AED / gram)</label>
+                <input class="input mono" id="profSilverRate" type="number" min="0.1" max="1000" step="0.01" value="4.40">
+              </div>
+
+              <div class="field">
+                <label for="profGoldRate">Zakat Gold Rate (AED / gram)</label>
+                <input class="input mono" id="profGoldRate" type="number" min="1" max="50000" step="0.50" value="355.00">
+              </div>
+            </div>
+
+            <!-- Pre-Existing Holdings Protection -->
+            <div class="sec-divider">
+              <div class="device-rel-card">
+                <div class="row-between">
+                  <div>
+                    <div class="onb-toggle-title">Manage Pre-Existing Holdings</div>
+                    <div class="card-meta">Leave coins you already held before connecting SBTA untouched unless enabled</div>
+                  </div>
+                  <label class="m3-switch" aria-label="Manage Pre-Existing Holdings">
+                    <input type="checkbox" id="profManageExisting">
+                    <span class="m3-switch-track"><span class="m3-switch-thumb"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.3 4.3a1 1 0 0 1 0 1.4l-5.8 5.8a1 1 0 0 1-1.4 0L3.3 8.7a1 1 0 0 1 1.4-1.4l2.1 2.1 5.1-5.1a1 1 0 0 1 1.4 0z"/></svg></span></span>
+                  </label>
+                </div>
+              </div>
             </div>
 
             <!-- Device Continuity & Auto Network Recovery -->
@@ -6018,10 +6071,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <div class="sec-divider">
               <div class="card-head">
                 <div>
-                  <h3 class="card-title card-title-sm">Aras AI Intelligence &amp; Learned Preferences</h3>
-                  <div class="card-meta">Runs privately on your computer and adapts live insights across every screen.</div>
+                  <h3 class="card-title card-title-sm">Aras AI &amp; Aras JEPA (On-Device)</h3>
+                  <div class="card-meta">Single private on-device Aras AI + Aras JEPA stack running locally on your computer with zero cloud uploads.</div>
                 </div>
-                <span class="pill pill-neutral" id="accCmmStatusPill">Market Memory</span>
+                <span class="pill pill-neutral" id="accCmmStatusPill">Aras JEPA</span>
               </div>
               <div class="ai-setup-card" id="accAiSetupSlot" hidden></div>
               <div class="stack-col-sm">
@@ -6346,11 +6399,30 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </button>
       </div>
       <div class="stack-col-sm">
-        <p class="body-copy-sm" id="unwindRedModalDesc">SBTA will place market Spot sell orders to convert every tradable non-compliant holding into USDT on your connected Binance account, and record any positive gain above cost basis for charity purification.</p>
+        <p class="body-copy-sm" id="unwindRedModalDesc">SBTA will place market Spot sell orders to convert selected or all tradable non-compliant holdings into USDT on your connected Binance account, and record any positive gain above cost basis for charity purification.</p>
         <div class="card card-compact" id="unwindRedSymbolsBox"></div>
         <div class="row-between sub-mt-8">
           <button type="button" class="btn btn-sm" data-close-modal="unwindRedModal">Cancel</button>
-          <button type="button" class="btn btn-sm btn-primary" id="confirmUnwindRedBtn">Confirm Spot Unwind</button>
+          <button type="button" class="btn btn-sm btn-primary" id="confirmUnwindRedBtn">Confirm Spot Unwind All</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drawdown Anchor Reset Confirmation Modal -->
+  <div class="modal-backdrop" id="resetDrawdownModal" role="dialog" aria-modal="true" aria-labelledby="resetDrawdownModalTitle">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <h2 class="modal-title" id="resetDrawdownModalTitle">Confirm Drawdown Anchor Reset</h2>
+        <button type="button" class="modal-close" data-close-modal="resetDrawdownModal" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
+        </button>
+      </div>
+      <div class="stack-col-sm">
+        <p class="body-copy-sm">Resetting the drawdown anchor sets your current portfolio value as the new high-water mark for the max drawdown pause rule and recalibrates autonomous parameters. Normal recalibration leaves your drawdown anchor intact.</p>
+        <div class="row-between sub-mt-8">
+          <button type="button" class="btn btn-sm" data-close-modal="resetDrawdownModal">Cancel</button>
+          <button type="button" class="btn btn-sm btn-danger" id="confirmResetDrawdownBtn">Reset Drawdown Anchor</button>
         </div>
       </div>
     </div>
@@ -6650,7 +6722,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       id: 'welcome',
       short: 'Welcome',
       title: 'Welcome to SBTA',
-      subtitle: 'Private 1x Halal Spot screening, exact Zakat & Hawl tracking, self-evolving Spot strategy, and on-device Aras AI.',
+      subtitle: 'Private 1x Halal Spot screening, exact Zakat & Hawl tracking, rule-gated Spot strategy, and on-device Aras AI.',
       milestone: 'Personalize your workspace',
       skippable: false
     },
@@ -7002,7 +7074,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         ? 'Connect a Spot-only Binance key (withdrawals disabled) to synthesize live balance, regime, and trade posture.'
         : 'Synthesizing live market regime, Market Memory conviction, and Shariah compliance posture on your device.',
       trades_insight: 'Executed 1x Halal Spot fills with real-time open and realized P&L tracking.',
-      screening_insight: '4-source Shariah consensus actively guards every Spot entry and flags non-compliant holdings.',
+      screening_insight: 'Live consensus across SC Malaysia SAC and SharifBot with curated Shariah screening guards every Spot entry and flags non-compliant holdings.',
       performance_critique: 'Evaluating out-of-sample walk-forward strategy rules and 4-state market regime odds continuously.',
       activity_insight: 'Tracking live protection decisions, Spot fills, and market headlines as conditions evolve.',
       statement_insight: 'Two-layer ledger keeps pure Spot trading P&L strictly separated from personal outflows and tracks 354-day Lunar Zakat.',
@@ -7288,10 +7360,35 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
   }
 
+  function getSbtaToken() {
+    return window.__SBTA_TOKEN__ || document.querySelector('meta[name="sbta-token"]')?.content || '';
+  }
+
+  function withSbtaTokenUrl(url) {
+    const tok = getSbtaToken();
+    if (!tok) return url;
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}token=${encodeURIComponent(tok)}`;
+  }
+
+  function syncTokenizedLinks() {
+    $$('[data-export-csv]').forEach(a => {
+      const base = a.dataset.exportBase || '/api/export/trades.csv';
+      a.dataset.exportBase = base;
+      a.setAttribute('href', withSbtaTokenUrl(base));
+    });
+  }
+
   async function apiJson(url, opts = {}) {
+    const { headers: optHeaders, ...restOpts } = opts || {};
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-SBTA-Token': getSbtaToken(),
+      ...(optHeaders || {})
+    };
     const res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts
+      ...restOpts,
+      headers
     });
     const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
     if (!res.ok) {
@@ -7856,12 +7953,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const circ = 2 * Math.PI * r;
     const offset = circ * (1 - ratio);
 
-    const statusText = cfg.aboveNisab === true
-      ? 'Above Nisab'
-      : cfg.aboveNisab === false
-        ? 'Below Nisab'
-        : (isGold ? 'Gold 85g Standard' : 'Silver 595g Standard');
-    const statusPill = cfg.aboveNisab === true ? 'pill-pos' : (isGold ? 'pill-warn' : 'pill-neutral');
+    const isTestnet = Boolean(cfg.isTestnet);
+    const statusText = isTestnet
+      ? 'Practice Only (Testnet)'
+      : cfg.aboveNisab === true
+        ? 'Above Nisab'
+        : cfg.aboveNisab === false
+          ? 'Below Nisab'
+          : (isGold ? 'Gold 85g Standard' : 'Silver 595g Standard');
+    const statusPill = isTestnet ? 'pill-neutral' : (cfg.aboveNisab === true ? 'pill-pos' : (isGold ? 'pill-warn' : 'pill-neutral'));
 
     const fillScale = typeof cfg.nisabFillRatio === 'number'
       ? Math.max(0.06, Math.min(1, cfg.nisabFillRatio))
@@ -7906,7 +8006,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             <span class="motion-legend-title">354-Day Lunar Hawl</span>
             <span class="pill ${statusPill}">${esc(statusText)}</span>
           </div>
-          <div class="body-copy-sm">${hawlTotal - hawlDay} lunar days remaining in current cycle.</div>
+          <div class="body-copy-sm">${isTestnet ? 'Testnet practice balances are not zakatable.' : `Day ${hawlDay} of ${hawlTotal} · ${hawlTotal - hawlDay} lunar days remaining in current cycle.`}</div>
           <div class="nisab-visual">
             <div class="row-between">
               <span class="metric-k">Nisab Threshold (${isGold ? 'Gold 85g' : 'Silver 595g'})</span>
@@ -9665,9 +9765,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
     };
 
     const ipChangeBannerHtml = buildIpChangeBannerHtml(st);
+    const liveIpWarnBannerHtml = buildLiveIpUnrestrictedBannerHtml(st);
     const ambientCardHtml = buildOverviewAmbientCardHtml(st);
     const stack = $('#overviewDynamicStack');
-    stack.innerHTML = ipChangeBannerHtml + redHoldingsBannerHtml + mismatchBannerHtml + ambientCardHtml + order
+    stack.innerHTML = liveIpWarnBannerHtml + ipChangeBannerHtml + redHoldingsBannerHtml + mismatchBannerHtml + ambientCardHtml + order
       .filter(k => !hidden.has(k) && blocks[k])
       .map(k => blocks[k]())
       .join('');
@@ -9755,6 +9856,39 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#privacyToggleLabel').textContent = on ? 'Show Balances' : 'Hide Balances';
   });
 
+  function hasUnrestrictedLiveKey(st) {
+    const handles = (st && st.vault && Array.isArray(st.vault.handles)) ? st.vault.handles : [];
+    return handles.some(h => {
+      const prov = String(h.provider || '').toLowerCase();
+      const isLive = prov === 'binance' || prov === 'binance_live' || prov === 'live';
+      const isActive = !h.status || h.status === 'ACTIVE_AIRGAPPED';
+      return isLive && isActive && h.ip_restricted === false;
+    });
+  }
+
+  function buildLiveIpUnrestrictedBannerHtml(st) {
+    if (!hasUnrestrictedLiveKey(st)) return '';
+    const ip = st && st.ip_monitor && st.ip_monitor.current_ip;
+    const ipHint = ip ? ` Your current public IP is ${ip}.` : '';
+    return `
+      <div class="mismatch-prompt-banner" role="alert" data-live-ip-unrestricted="true">
+        <div class="mismatch-prompt-top">
+          <div class="mismatch-prompt-copy">
+            <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
+            <div class="min-w-0">
+              <div class="mismatch-prompt-title">Live Binance API Key Lacks IP Restriction</div>
+              <div class="mismatch-prompt-body">Your connected Live Binance API key currently allows access from any IP address. Enable "Restrict access to trusted IPs only" in Binance API Management to protect your Spot account.${esc(ipHint)}</div>
+            </div>
+          </div>
+          <span class="pill pill-warn">IP Restriction Recommended</span>
+        </div>
+        <div class="mismatch-prompt-actions">
+          ${ip ? '<button type="button" class="btn btn-sm btn-primary" data-action="copy-new-ip">Copy Current IP</button>' : ''}
+          <button type="button" class="btn btn-sm" data-action="open-tg-ip">Open IP Watch &amp; Exchange</button>
+        </div>
+      </div>`;
+  }
+
   function buildIpChangeBannerHtml(st) {
     const ipm = st && st.ip_monitor;
     if (!ipm || !ipm.needs_binance_update || !ipm.current_ip) return '';
@@ -9830,7 +9964,40 @@ html[data-theme="light"] .mismatch-prompt-banner {
       </div>`;
   }
 
-  function openUnwindRedModal() {
+  async function unwindRedSingleSymbol(sym, triggerBtn) {
+    if (!sym) return;
+    const prevTxt = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Unwinding...';
+    }
+    try {
+      const res = await apiJson('/api/shariah/unwind-red', {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true, symbol: sym })
+      });
+      if (res.state) app.state = res.state;
+      await loadStatement();
+      renderAll();
+      const remaining = getHeldRedPositions(app.state);
+      if (remaining.length) {
+        openUnwindRedModal();
+      } else {
+        closeModal('unwindRedModal');
+      }
+      const coin = sym.replace(/USDT$/, '');
+      showToast(`Unwound ${coin} cleanly to USDT`, 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevTxt || 'Unwind';
+      }
+    }
+  }
+
+  function openUnwindRedModal(focusSymbol = '') {
+    const targetSym = typeof focusSymbol === 'string' ? focusSymbol.trim().toUpperCase() : '';
     const reds = getHeldRedPositions(app.state);
     if (!reds.length) {
       const dustCnt = getDustOrQuarantinedRedCount(app.state);
@@ -9840,12 +10007,32 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const dustCnt = getDustOrQuarantinedRedCount(app.state);
     const box = $('#unwindRedSymbolsBox');
     if (box) {
+      const ordered = targetSym
+        ? [...reds.filter(p => String(p.symbol || '').toUpperCase() === targetSym), ...reds.filter(p => String(p.symbol || '').toUpperCase() !== targetSym)]
+        : reds;
       box.innerHTML = `
-        <div class="stat-label sub-mb-6">Tradable Holdings Scheduled for Spot Sell (${reds.length})</div>
-        <div class="chip-bar">
-          ${reds.map(p => `<span class="pill pill-neg">${esc(p.asset || p.symbol)} · ${esc(fmtMoney(usdToDisplayNum(Number(p.value_usd || 0))))}</span>`).join('')}
+        <div class="stat-label sub-mb-6">Tradable Non-Compliant Holdings (${ordered.length})</div>
+        <div class="row-list">
+          ${ordered.map(p => {
+            const sym = p.symbol || `${p.asset || ''}USDT`;
+            const asset = p.asset || String(sym).replace(/USDT$/, '');
+            const isFocus = Boolean(targetSym && String(sym).toUpperCase() === targetSym);
+            return `
+              <div class="list-row">
+                <div class="list-row-main">
+                  <div class="list-row-title">${esc(asset)} <span class="card-meta mono">${esc(sym)}</span></div>
+                  <div class="list-row-sub blur-sensitive">${esc(fmtMoney(usdToDisplayNum(Number(p.value_usd || 0))))}</div>
+                </div>
+                <div class="list-row-right">
+                  <button type="button" class="btn btn-sm ${isFocus ? 'btn-primary' : 'btn-danger'}" data-unwind-symbol="${esc(sym)}">Unwind ${esc(asset)}</button>
+                </div>
+              </div>`;
+          }).join('')}
         </div>
         ${dustCnt > 0 ? `<div class="card-meta sub-mt-8">${dustCnt} additional sub-$5 dust or exchange-halted ${dustCnt === 1 ? 'balance is' : 'balances are'} quarantined automatically and will not trigger false alerts.</div>` : ''}`;
+      $$('[data-unwind-symbol]', box).forEach(btn => {
+        btn.addEventListener('click', () => unwindRedSingleSymbol(btn.dataset.unwindSymbol, btn));
+      });
     }
     openModal('unwindRedModal');
   }
@@ -9855,7 +10042,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
     btn.disabled = true;
     btn.textContent = 'Unwinding...';
     try {
-      const res = await apiJson('/api/shariah/unwind-red', { method: 'POST' });
+      const res = await apiJson('/api/shariah/unwind-red', {
+        method: 'POST',
+        body: JSON.stringify({ confirm: true })
+      });
       closeModal('unwindRedModal');
       if (res.state) app.state = res.state;
       await loadStatement();
@@ -9871,7 +10061,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       showToast(e.message, 'neg');
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Confirm Spot Unwind';
+      btn.textContent = 'Confirm Spot Unwind All';
     }
   });
 
@@ -10065,7 +10255,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
     const lastStr = app.audit.last_audit_iso ? `Verified ${fmtLocalTime(app.audit.last_audit_iso)}` : 'Ready';
     const modeNote = aiMode === 'autonomous' ? 'Autonomous Aras AI selects automatically (pin or exclude anytime)' : humanizeLabel(aiMode);
-    $('#screeningSub').textContent = `${lastStr} · ${compliantCount} compliant of ${allTokens.length} screened · ${modeNote}`;
+    $('#screeningSub').textContent = `Live consensus across SC Malaysia SAC and SharifBot with curated Shariah screening · ${lastStr} · ${compliantCount} compliant of ${allTokens.length} screened · ${modeNote}`;
 
     const redSlot = $('#screeningRedBannerSlot');
     if (redSlot) {
@@ -10148,15 +10338,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
       return;
     }
 
+    const heldRedSyms = new Set(getHeldRedPositions(app.state).map(p => String(p.symbol || '').toUpperCase()));
+
     tbody.innerHTML = tokens.map(t => {
       const pillCls = t.consensus === 'GREEN' ? 'pill-pos' : t.consensus === 'RED' ? 'pill-neg' : 'pill-warn';
       const isExcluded = excludedSet.has(t.symbol);
       const isPinned = pinnedSet.has(t.symbol) || cycleSet.has(t.symbol);
       const canCycle = t.consensus === 'GREEN';
-      const srcLine = `SC: ${humanizeLabel(t.ifg)} · AAOIFI: ${humanizeLabel(t.aaoifi)}`;
+      const isHeldRed = t.consensus === 'RED' && heldRedSyms.has(String(t.symbol || '').toUpperCase());
+      const srcLine = `SC Malaysia SAC: ${humanizeLabel(t.ifg)} · SharifBot (AAOIFI): ${humanizeLabel(t.aaoifi)}`;
       const fullSummary = cleanText(t.rationale || 'Reviewed under strict spot-only Shariah criteria.');
 
-      let controlsHtml = '<span class="card-meta">Blocked</span>';
+      let controlsHtml = isHeldRed
+        ? `<div class="screening-action-group"><span class="card-meta">Blocked</span><button type="button" class="btn btn-sm btn-danger" data-open-unwind-symbol="${esc(t.symbol)}">Unwind</button></div>`
+        : '<span class="card-meta">Blocked</span>';
       if (canCycle) {
         if (isExcluded) {
           controlsHtml = `
@@ -10182,6 +10377,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <td data-label="Controls" class="text-right">${controlsHtml}</td>
         </tr>`;
     }).join('');
+
+    $$('[data-open-unwind-symbol]', tbody).forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openUnwindRedModal(btn.dataset.openUnwindSymbol);
+      });
+    });
 
     $$('[data-row-coin]', tbody).forEach(tr => {
       tr.addEventListener('click', (e) => {
@@ -11038,15 +11240,47 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#stmtOutflowsVal').textContent = fmtSubfils(st.card_personal_outflows_subfils);
     $('#stmtDiscrepancyVal').textContent = fmtSubfils(st.reconciliation_discrepancy_subfils);
 
+    const hawlDay = Number(z.hawl_day || st.hawl_day || 1);
+    const hawlTotal = Number(z.hawl_days_total || 354);
+    const isTestnetZakat = getAccountEnvironment(st) === 'testnet' || Boolean(z.is_testnet);
+    const isEstimate = hawlDay < hawlTotal || Boolean(z.is_estimate);
+
     $('#zakatNisabPill').textContent = humanizeLabel(z.nisab_standard || 'silver_595g');
+    if ($('#zakatHawlPill')) $('#zakatHawlPill').textContent = `Day ${hawlDay} of ${hawlTotal}`;
+    if ($('#zakatScopeNote')) {
+      $('#zakatScopeNote').textContent = cleanText(z.scope_note || 'Calculated on your connected Binance Spot wallet only');
+    }
+    if ($('#zakatEnvPill')) $('#zakatEnvPill').hidden = !isTestnetZakat;
+    if ($('#zakatTestnetNote')) $('#zakatTestnetNote').hidden = !isTestnetZakat;
+
     $('#zakatAssetsVal').textContent = fmtSubfils(z.zakatable_assets_subfils);
-    $('#zakatThresholdSub').textContent = `Threshold: ${fmtSubfils(z.nisab_threshold_subfils)} (${z.above_nisab ? 'Above Nisab' : 'Below Nisab'})`;
-    $('#zakatDueVal').textContent = fmtSubfils(z.zakat_due_lunar_subfils);
-    $('#zakatSolarSub').textContent = `Solar (2.577%): ${fmtSubfils(z.zakat_due_solar_subfils)}`;
+    $('#zakatThresholdSub').textContent = isTestnetZakat
+      ? 'Testnet practice balances are not zakatable.'
+      : `Threshold: ${fmtSubfils(z.nisab_threshold_subfils)} (${z.above_nisab ? 'Above Nisab' : 'Below Nisab'})`;
+
+    if (isTestnetZakat) {
+      if ($('#zakatDueLabel')) $('#zakatDueLabel').textContent = 'Practice Only (Testnet)';
+      $('#zakatDueVal').textContent = 'Not Zakatable';
+      $('#zakatSolarSub').textContent = 'Testnet practice balances are not zakatable.';
+    } else {
+      if ($('#zakatDueLabel')) {
+        $('#zakatDueLabel').textContent = isEstimate ? `Estimated Zakat (Due on Day ${hawlTotal})` : `Zakat Due (Day ${hawlTotal})`;
+      }
+      $('#zakatDueVal').textContent = fmtSubfils(z.zakat_due_lunar_subfils);
+      $('#zakatSolarSub').textContent = `Solar (2.577%): ${fmtSubfils(z.zakat_due_solar_subfils)}`;
+    }
     $('#zakatPurifVal').textContent = fmtSubfils(z.purification_owed_subfils);
 
-    const hawlDay = Number(z.hawl_day || 1);
-    const hawlTotal = Number(z.hawl_days_total || 354);
+    const prof = st.profile || {};
+    const silverVal = Number(z.silver_aed_per_g ?? prof.zakat_silver_aed_per_g ?? 4.40);
+    const goldVal = Number(z.gold_aed_per_g ?? prof.zakat_gold_aed_per_g ?? 355.00);
+    if ($('#stmtSilverRate') && document.activeElement !== $('#stmtSilverRate') && Number.isFinite(silverVal) && silverVal > 0) {
+      $('#stmtSilverRate').value = silverVal.toFixed(2);
+    }
+    if ($('#stmtGoldRate') && document.activeElement !== $('#stmtGoldRate') && Number.isFinite(goldVal) && goldVal > 0) {
+      $('#stmtGoldRate').value = goldVal.toFixed(2);
+    }
+
     const zakAssetsNum = Math.max(0, Number(z.zakatable_assets_subfils || 0));
     const nisabThreshNum = Math.max(1, Number(z.nisab_threshold_subfils || 1));
     const fillRatio = Math.min(1, zakAssetsNum / nisabThreshNum);
@@ -11054,10 +11288,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
     renderZakatOrbitalWidget($('#stmtZakatMotion'), {
       hawlDay,
       hawlTotal,
+      isTestnet: isTestnetZakat,
       nisabStandard: z.nisab_standard || 'silver_595g',
-      aboveNisab: Boolean(z.above_nisab),
-      nisabFillRatio: fillRatio,
-      thresholdCaption: `Zakatable ${fmtSubfils(z.zakatable_assets_subfils)} vs ${fmtSubfils(z.nisab_threshold_subfils)} Nisab threshold`
+      aboveNisab: isTestnetZakat ? false : Boolean(z.above_nisab),
+      nisabFillRatio: isTestnetZakat ? 0.06 : fillRatio,
+      thresholdCaption: isTestnetZakat
+        ? 'Testnet practice balances are not zakatable. Calculated on your connected Binance Spot wallet only.'
+        : `Day ${hawlDay} of ${hawlTotal} · Zakatable ${fmtSubfils(z.zakatable_assets_subfils)} vs ${fmtSubfils(z.nisab_threshold_subfils)} Nisab threshold · Connected Binance Spot wallet only`
     });
 
     const outflows = st.outflows || [];
@@ -11291,6 +11528,21 @@ html[data-theme="light"] .mismatch-prompt-banner {
       posture: ambAcc.state_posture,
       updatedIso: ambAcc.updated_iso
     });
+    const ipWarnSlot = $('#accountIpWarnSlot');
+    if (ipWarnSlot) {
+      ipWarnSlot.innerHTML = buildLiveIpUnrestrictedBannerHtml(app.state);
+      $$('[data-action="copy-new-ip"]', ipWarnSlot).forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const ip = app.state && app.state.ip_monitor && app.state.ip_monitor.current_ip;
+          if (!ip) return;
+          try { await navigator.clipboard.writeText(ip); showToast(`Copied public IP ${ip}`, 'pos'); }
+          catch { showToast(`Current public IP: ${ip}`, 'pos'); }
+        });
+      });
+      $$('[data-action="open-tg-ip"]', ipWarnSlot).forEach(btn => {
+        btn.addEventListener('click', openTelegramIpSettings);
+      });
+    }
     renderAutonomousGuardrails(false);
     if (app.profileFormDirty || (document.activeElement && document.activeElement.closest('#acc-tab-profile'))) {
       const currentAiMode = $('#profAiMode')?.value || getAiMode(app.state);
@@ -11319,6 +11571,16 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
     $('#profNisab').value = app.state.nisab_standard || 'silver_595g';
     $('#profHawl').value = app.state.hawl_day || 1;
+    const zRates = (app.state && app.state.zakat) || {};
+    if ($('#profSilverRate')) {
+      const sv = Number(p.zakat_silver_aed_per_g ?? zRates.silver_aed_per_g ?? 4.40);
+      $('#profSilverRate').value = (Number.isFinite(sv) && sv > 0 ? sv : 4.40).toFixed(2);
+    }
+    if ($('#profGoldRate')) {
+      const gv = Number(p.zakat_gold_aed_per_g ?? zRates.gold_aed_per_g ?? 355.00);
+      $('#profGoldRate').value = (Number.isFinite(gv) && gv > 0 ? gv : 355.00).toFixed(2);
+    }
+    if ($('#profManageExisting')) $('#profManageExisting').checked = Boolean(p.manage_existing_holdings);
     if ($('#profKeepAwake')) $('#profKeepAwake').checked = Boolean(p.keep_awake_enabled);
     if ($('#profAutoNetRefresh')) $('#profAutoNetRefresh').checked = p.auto_net_refresh_enabled !== false;
     ['#profMaxCoin', '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl'].forEach(sel => syncM3Range($(sel)));
@@ -11344,9 +11606,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
     modelPollTimer = setInterval(async () => {
       try {
         const res = await apiJson('/api/harness/model-setup');
-        if (app.state) {
-          if (res.setup) app.state.model_setup = res.setup;
-          if (res.catalog) app.state.ai_models = res.catalog;
+        if (app.state && res.setup) {
+          app.state.model_setup = res.setup;
         }
         renderAiSetupAndMemory();
         if (typeof onUpdate === 'function') onUpdate();
@@ -11451,9 +11712,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const cmmPill = $('#accCmmStatusPill');
     if (cmmPill) {
       const active = Boolean(jepa.trained || cmm.trained);
-      const weightsCnt = Number(jepa.param_count || cmm.param_count || 0);
       cmmPill.className = `pill ${active ? 'pill-pos' : 'pill-neutral'}`;
-      cmmPill.textContent = active ? `Predictive Core Active (${weightsCnt.toLocaleString()} weights)` : 'Predictive Core Standby';
+      cmmPill.textContent = active ? 'Aras AI + Aras JEPA Ready' : 'Aras JEPA Standby';
     }
     renderMinimalAiStatusSlot($('#accAiSetupSlot'), ms, 'acc');
     if (ms && ms.downloading) ensureModelDownloadPolling();
@@ -11558,6 +11818,51 @@ html[data-theme="light"] .mismatch-prompt-banner {
   $('#profKeepAwake')?.addEventListener('change', saveDeviceReliabilityToggles);
   $('#profAutoNetRefresh')?.addEventListener('change', saveDeviceReliabilityToggles);
 
+  $('#profManageExisting')?.addEventListener('change', async () => {
+    const manage_existing_holdings = Boolean($('#profManageExisting')?.checked);
+    try {
+      const res = await apiJson('/api/profile', {
+        method: 'POST',
+        body: JSON.stringify({ manage_existing_holdings })
+      });
+      if (res.state) app.state = res.state;
+      showToast(
+        manage_existing_holdings
+          ? 'SBTA may now manage pre-existing Spot holdings'
+          : 'Pre-existing Spot holdings will stay untouched',
+        'pos'
+      );
+    } catch (e) {
+      if ($('#profManageExisting')) $('#profManageExisting').checked = !manage_existing_holdings;
+      showToast(e.message, 'neg');
+    }
+  });
+
+  $('#saveZakatRatesBtn')?.addEventListener('click', async () => {
+    const silver = Number($('#stmtSilverRate')?.value);
+    const gold = Number($('#stmtGoldRate')?.value);
+    if (!Number.isFinite(silver) || silver <= 0 || !Number.isFinite(gold) || gold <= 0) {
+      showToast('Enter valid positive Silver and Gold AED/gram rates', 'warn');
+      return;
+    }
+    const btn = $('#saveZakatRatesBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson('/api/profile', {
+        method: 'POST',
+        body: JSON.stringify({ zakat_silver_aed_per_g: silver, zakat_gold_aed_per_g: gold })
+      });
+      if (res.state) app.state = res.state;
+      await loadStatement();
+      renderAll();
+      showToast('Zakat reference metal rates updated', 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   $('#refreshNetNowBtn')?.addEventListener('click', async () => {
     const btn = $('#refreshNetNowBtn');
     btn.disabled = true;
@@ -11612,12 +11917,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
   let _lastAutoGuardSig = '';
   let _recalibratingAuto = false;
 
-  async function recalibrateAutonomousNow() {
+  async function recalibrateAutonomousNow(confirmResetDrawdown = false) {
     if (_recalibratingAuto) return;
     _recalibratingAuto = true;
     renderAutonomousGuardrails(true);
     try {
-      const res = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
+      const res = await apiJson('/api/autonomous/recalibrate', {
+        method: 'POST',
+        body: JSON.stringify({ confirm_reset_drawdown: Boolean(confirmResetDrawdown) })
+      });
       if (res.state) {
         app.state = res.state;
       }
@@ -11631,7 +11939,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderAiSetupAndMemory();
       updateAccountLiveMotion();
       if (st && st.status === 'active') {
-        showToast(`Aras AI recalibrated: ${cleanText(st.regime || 'Live Autonomous')}`, 'pos');
+        showToast(
+          confirmResetDrawdown
+            ? `Drawdown anchor reset and Aras AI recalibrated: ${cleanText(st.regime || 'Live Autonomous')}`
+            : `Aras AI recalibrated: ${cleanText(st.regime || 'Live Autonomous')}`,
+          'pos'
+        );
       } else {
         showToast('Connect a Binance API key in Exchange Connections to activate live calibration', 'warn');
       }
@@ -11642,6 +11955,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderAutonomousGuardrails(true);
     }
   }
+
+  $('#confirmResetDrawdownBtn')?.addEventListener('click', async () => {
+    closeModal('resetDrawdownModal');
+    await recalibrateAutonomousNow(true);
+  });
 
   async function switchBackToAutonomousLive() {
     if (_recalibratingAuto) return;
@@ -11660,7 +11978,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
         })
       });
       if (profRes.state) app.state = profRes.state;
-      const calRes = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
+      const calRes = await apiJson('/api/autonomous/recalibrate', {
+        method: 'POST',
+        body: JSON.stringify({ confirm_reset_drawdown: false })
+      });
       if (calRes.state) app.state = calRes.state;
       else if (calRes.autonomous_state && app.state) app.state.autonomous_state = calRes.autonomous_state;
       app.profileFormDirty = false;
@@ -11703,7 +12024,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           : 'Calibrates automatically once your Binance API key is connected');
     const rationaleText = cleanText(
       isAdvisory
-        ? 'Monitoring Only (Advisory) analyzes your holdings, 4-source Shariah status, RSI, and News Radar to give guidance without placing orders.'
+        ? 'Monitoring Only (Advisory) analyzes your holdings, live Shariah screening, RSI, and News Radar to give guidance without placing orders.'
         : ((auto && auto.rationale) ||
             'Connect a Binance Testnet or Spot-only API key (with withdrawals turned off) so Aras AI can scan live market conditions, RSI, candles, and your real account to calculate dynamic guardrails.')
     );
@@ -11765,9 +12086,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
       ${rationaleHtml}
       ${signalsHtml}
       <div class="auto-guard-foot">
-        <span class="card-meta">${isAdvisory ? 'All risk sliders stay locked in Monitoring Only mode. Switch to Autonomous or Manual Limits anytime.' : 'Bars are locked against accidental touch under Autonomous Aras AI. 1x Spot-only, 4-source Shariah gate, and withdrawals-off stay permanently locked.'}</span>
+        <span class="card-meta">${isAdvisory ? 'All risk sliders stay locked in Monitoring Only mode. Switch to Autonomous or Manual Limits anytime.' : 'Bars are locked against accidental touch under Autonomous Aras AI. 1x Spot-only, live Shariah gate, and withdrawals-off stay permanently locked.'}</span>
         <div class="auto-guard-actions">
-          ${!isAdvisory ? `<button type="button" class="btn onb-nav-btn" id="recalibrateAutoBtn" ${_recalibratingAuto ? 'disabled' : ''}>${_recalibratingAuto ? 'Recalibrating...' : 'Recalibrate Now'}</button>` : '<button type="button" class="btn btn-primary onb-nav-btn" id="switchAdvisoryToAutoBtn">Enable Autonomous Aras AI</button>'}
+          ${!isAdvisory ? `<button type="button" class="btn onb-nav-btn" id="recalibrateAutoBtn" ${_recalibratingAuto ? 'disabled' : ''}>${_recalibratingAuto ? 'Recalibrating...' : 'Recalibrate Now'}</button><button type="button" class="btn btn-ghost onb-nav-btn" id="openResetDrawdownBtn" ${_recalibratingAuto ? 'disabled' : ''}>Reset Drawdown</button>` : '<button type="button" class="btn btn-primary onb-nav-btn" id="switchAdvisoryToAutoBtn">Enable Autonomous Aras AI</button>'}
           <button type="button" class="btn btn-ghost onb-nav-btn" id="switchToManualBtn">Switch to Manual Limits</button>
         </div>
       </div>`;
@@ -11776,7 +12097,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
       switchAccountTab('exchange');
       setTimeout(() => $('#exApiKey')?.focus(), 80);
     });
-    $('#recalibrateAutoBtn', card)?.addEventListener('click', recalibrateAutonomousNow);
+    $('#recalibrateAutoBtn', card)?.addEventListener('click', () => recalibrateAutonomousNow(false));
+    $('#openResetDrawdownBtn', card)?.addEventListener('click', () => openModal('resetDrawdownModal'));
     $('#switchAdvisoryToAutoBtn', card)?.addEventListener('click', switchBackToAutonomousLive);
     $('#switchToManualBtn', card)?.addEventListener('click', () => {
       app.profileFormDirty = true;
@@ -11872,7 +12194,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   $('#switchBackToAutoBtn')?.addEventListener('click', switchBackToAutonomousLive);
   [
     '#profName', '#profMaxCoin',
-    '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl'
+    '#profDailyStop', '#profMaxDd', '#profReserve', '#profHawl',
+    '#profSilverRate', '#profGoldRate'
   ].forEach(sel => {
     $(sel)?.addEventListener('input', () => { app.profileFormDirty = true; });
   });
@@ -11902,10 +12225,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
       autonomy_mode: aiMode === 'manual' ? 'manual' : 'autonomous',
       keep_awake_enabled: Boolean($('#profKeepAwake')?.checked),
       auto_net_refresh_enabled: Boolean($('#profAutoNetRefresh')?.checked),
+      manage_existing_holdings: Boolean($('#profManageExisting')?.checked),
       shariah_strictness: $('#profStrictness')?.value || 'strict',
       nisab_standard: $('#profNisab').value,
       hawl_day: Number($('#profHawl').value)
     };
+    const silverRate = Number($('#profSilverRate')?.value);
+    if (Number.isFinite(silverRate) && silverRate > 0) payload.zakat_silver_aed_per_g = silverRate;
+    const goldRate = Number($('#profGoldRate')?.value);
+    if (Number.isFinite(goldRate) && goldRate > 0) payload.zakat_gold_aed_per_g = goldRate;
     if (aiMode === 'manual') {
       payload.max_coin_alloc_pct = Number($('#profMaxCoin').value);
       payload.daily_loss_stop_pct = Number($('#profDailyStop').value);
@@ -12011,7 +12339,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $$('[data-delete-handle]', list).forEach(btn => {
       attachPressAndHold(btn, async () => {
         try {
-          const delRes = await apiJson(`/api/vault/handle/${encodeURIComponent(btn.dataset.deleteHandle)}`, { method: 'DELETE' });
+          const delRes = await apiJson(`/api/vault/handle/${encodeURIComponent(btn.dataset.deleteHandle)}`, {
+            method: 'DELETE',
+            body: JSON.stringify({ confirm: true })
+          });
           await loadState();
           renderVaultHandles();
           showToast(delRes.auto_paused ? 'Encrypted key removed and automation paused safely' : 'Encrypted key removed permanently', 'warn');
@@ -12559,7 +12890,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
         return;
       }
       try {
-        const res = await fetch(`/api/health?r=${Date.now()}`, { cache: 'no-store' });
+        const res = await fetch(`/api/health?r=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'X-SBTA-Token': getSbtaToken() }
+        });
         if (res.ok) {
           const data = await res.json().catch(() => ({}));
           const liveVer = String(data.version || '');
@@ -12872,7 +13206,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         p.className = 'pill ' + (s.consensus === 'GREEN' ? 'pill-pos' : s.consensus === 'RED' ? 'pill-neg' : 'pill-warn');
         const hi = app.coinChartData.length ? Math.max(...app.coinChartData.map(c => usdToDisplayNum(c.high))) : 0;
         const lo = app.coinChartData.length ? Math.min(...app.coinChartData.map(c => usdToDisplayNum(c.low))) : 0;
-        $('#coinSourcesText').textContent = `SC Malaysia: ${humanizeLabel(s.ifg)} · Fasset: ${humanizeLabel(s.cryptohalal)} · Sharlife: ${humanizeLabel(s.musaffa)} · AAOIFI: ${humanizeLabel(s.aaoifi)}`;
+        $('#coinSourcesText').textContent = `SC Malaysia SAC: ${humanizeLabel(s.ifg)} · SharifBot (AAOIFI): ${humanizeLabel(s.aaoifi)} · Curated Screening: Active`;
         $('#coinRationaleText').textContent = cleanText(s.rationale) + (hi > 0 ? ` Range High ${fmtMoney(hi)} · Low ${fmtMoney(lo)}.` : '');
       } else {
         $('#coinVerdictPill').textContent = 'Not Screened';
@@ -13328,7 +13662,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
               autonomy_mode: d.autonomy_mode
             })
           });
-          const cal = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
+          const cal = await apiJson('/api/autonomous/recalibrate', {
+            method: 'POST',
+            body: JSON.stringify({ confirm_reset_drawdown: false })
+          });
           if (cal.state) app.state = cal.state;
           d.autonomous_state = cal.autonomous_state || app.state?.autonomous_state || null;
           d.account_snapshot = d.autonomous_state?.account_snapshot || app.state?.account_snapshot || null;
@@ -13458,10 +13795,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="onb-pillars">
             <div class="onb-pillar">
               <div class="onb-pillar-title">1. Strict 1x Halal Spot</div>
-              <div class="onb-pillar-desc">Screens coins across four Shariah sources and blocks leverage, shorting, and interest automatically.</div>
+              <div class="onb-pillar-desc">Screens coins via SC Malaysia SAC, SharifBot (AAOIFI), and curated Shariah rules while blocking leverage, shorting, and interest automatically.</div>
             </div>
             <div class="onb-pillar">
-              <div class="onb-pillar-title">2. Self-Evolving Spot Strategy</div>
+              <div class="onb-pillar-title">2. Rule-Gated Spot Automation</div>
               <div class="onb-pillar-desc">Verifies Spot rules out-of-sample across candles, RSI, volume, and live news directly on your connected account.</div>
             </div>
             <div class="onb-pillar">
@@ -13535,7 +13872,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </svg>
             <div class="onb-preview-pills">
               <span class="pill pill-pos">1x Spot Only</span>
-              <span class="pill pill-neutral">4-Source Halal Gate</span>
+              <span class="pill pill-neutral">Live Shariah Gate</span>
               <span class="pill pill-neutral">Private Aras AI</span>
             </div>
           </div>`;
@@ -13633,7 +13970,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
         btn.disabled = true;
         btn.textContent = 'Unwinding to USDT...';
         try {
-          const res = await apiJson('/api/shariah/unwind-red', { method: 'POST' });
+          const res = await apiJson('/api/shariah/unwind-red', {
+            method: 'POST',
+            body: JSON.stringify({ confirm: true })
+          });
           if (res.state) app.state = res.state;
           else await loadState();
           d.account_snapshot = app.state?.account_snapshot || d.account_snapshot;
@@ -13846,7 +14186,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
               ${recCoins.map(c => {
                 const sym = c.symbol;
                 const asset = c.asset || sym.replace(/USDT$/, '');
-                const rsiTxt = Number.isFinite(Number(c.rsi_14)) ? `RSI ${Math.round(Number(c.rsi_14))}` : '4-Src OK';
+                const rsiTxt = Number.isFinite(Number(c.rsi_14)) ? `RSI ${Math.round(Number(c.rsi_14))}` : 'Shariah OK';
                 const trNum = Number(c.trend_24h_pct);
                 const trTxt = Number.isFinite(trNum) ? `${trNum >= 0 ? '+' : ''}${trNum.toFixed(1)}%` : '';
                 const trCls = !Number.isFinite(trNum) ? '' : (trNum >= 0 ? 'pos' : 'neg');
@@ -13872,7 +14212,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
         btn.disabled = true;
         btn.textContent = 'Calibrating...';
         try {
-          const cal = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
+          const cal = await apiJson('/api/autonomous/recalibrate', {
+            method: 'POST',
+            body: JSON.stringify({ confirm_reset_drawdown: false })
+          });
           if (cal.state) app.state = cal.state;
           d.autonomous_state = cal.autonomous_state || app.state?.autonomous_state || d.autonomous_state;
           d.account_snapshot = d.autonomous_state?.account_snapshot || app.state?.account_snapshot || d.account_snapshot;
@@ -14111,7 +14454,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
       app.profileFormDirty = false;
       if (!exploreOnly && onbAiMode === 'autonomous') {
         try {
-          const cal = await apiJson('/api/autonomous/recalibrate', { method: 'POST' });
+          const cal = await apiJson('/api/autonomous/recalibrate', {
+            method: 'POST',
+            body: JSON.stringify({ confirm_reset_drawdown: false })
+          });
           if (cal && cal.state) app.state = cal.state;
           else if (cal && cal.autonomous_state && app.state) app.state.autonomous_state = cal.autonomous_state;
         } catch {}
@@ -14253,19 +14599,33 @@ html[data-theme="light"] .mismatch-prompt-banner {
     } catch {}
   }
 
+  let _wsStateDebounceTimer = null;
+  let _wsBriefingPending = false;
+  function scheduleWsStateRefresh(withBriefing = false) {
+    if (withBriefing) _wsBriefingPending = true;
+    if (_wsStateDebounceTimer) clearTimeout(_wsStateDebounceTimer);
+    _wsStateDebounceTimer = setTimeout(() => {
+      _wsStateDebounceTimer = null;
+      const runBriefing = _wsBriefingPending;
+      _wsBriefingPending = false;
+      loadState().catch(() => {});
+      if (runBriefing) {
+        loadArasBriefing(true).catch(() => {});
+      }
+    }, 400);
+  }
+
   function connectWs() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     try {
-      const ws = new WebSocket(`${proto}//${location.host}/ws`);
+      const ws = new WebSocket(withSbtaTokenUrl(`${proto}//${location.host}/ws`));
       app.ws = ws;
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'state_changed' || msg.type === 'state_updated' || msg.type === 'layout_changed' || msg.type === 'compliance_flip' || msg.type === 'notifications_changed' || msg.type === 'balance_mismatch') {
-            loadState().catch(() => {});
-            if (msg.reason === 'profile_update' || msg.reason === 'testnet_cycle') {
-              loadArasBriefing(true).catch(() => {});
-            }
+            const needBrief = msg.reason === 'profile_update' || msg.reason === 'testnet_cycle';
+            scheduleWsStateRefresh(needBrief);
           } else if (msg.type === 'aras_proactive_note' && msg.content) {
             showToast(cleanText(msg.content), 'pos', { title: 'Aras AI' });
           }
@@ -14294,6 +14654,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
   }, 45000);
 
   // Boot
+  syncTokenizedLinks();
+  $$('[data-export-csv]').forEach(a => a.addEventListener('click', syncTokenizedLinks));
   applyTheme(app.themePref, false);
   requestAnimationFrame(syncAllSliders);
   (async () => {

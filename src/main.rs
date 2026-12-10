@@ -4,7 +4,7 @@
 use sbta_app::ledger::LedgerDb;
 use sbta_app::server::{build_router, AppState};
 use sbta_app::updater::{
-    apply_verified_update, cli_sign_manifest, ApplyUpdateRequest, APP_VERSION,
+    cli_sign_manifest, run_isolated_update_simulation, APP_VERSION,
 };
 use sbta_app::vault::VaultManager;
 use sbta_app::window::launch_native_window;
@@ -102,31 +102,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let vault = match VaultManager::open_default() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("vault initialization failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let ledger = match LedgerDb::open(vault.vault_dir()) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("ledger initialization failed: {e}");
-            return ExitCode::from(1);
-        }
-    };
-
     if cli.apply_update_sim {
-        let res = match apply_verified_update(
-            &ApplyUpdateRequest {
-                simulate: true,
-                target_version: Some("3.0.1".to_string()),
-                staged_binary_path: None,
-            },
-            &ledger,
-            &vault,
-        ) {
+        // Always run update simulation strictly inside an isolated temporary directory,
+        // never opening or mutating the user's real vault or ledger.sqlite3.
+        let res = match run_isolated_update_simulation(Some("3.0.1")) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("update simulation failed: {e}");
@@ -142,6 +121,21 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         };
     }
+
+    let vault = match VaultManager::open_default() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("vault initialization failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let ledger = match LedgerDb::open(vault.vault_dir()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ledger initialization failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
 
     let requested_port = cli.port.unwrap_or(DEFAULT_PORT);
     let pin_port = cli.port.is_some();
@@ -185,7 +179,7 @@ fn main() -> ExitCode {
 
     // GUI mode: run Axum loopback server on a background Tokio thread so the
     // native GTK/WebKitGTK (tao + wry) EventLoop owns the main OS thread.
-    let (tx_ready, rx_ready) = mpsc::channel::<Result<String, String>>();
+    let (tx_ready, rx_ready) = mpsc::channel::<Result<(String, String), String>>();
     std::thread::spawn(move || {
         let rt = match build_sbta_runtime() {
             Ok(r) => r,
@@ -210,16 +204,17 @@ fn main() -> ExitCode {
                 }
             };
             let state = AppState::new(bound_port, vault, ledger);
+            let session_token = state.session_token().to_string();
             let app = build_router(state);
             let url = format!("http://127.0.0.1:{bound_port}/");
             println!("SBTA v{APP_VERSION} listening on {url}");
-            let _ = tx_ready.send(Ok(url));
+            let _ = tx_ready.send(Ok((url, session_token)));
             let _ = axum::serve(listener, app).await;
         });
     });
 
-    let url = match rx_ready.recv() {
-        Ok(Ok(u)) => u,
+    let (url, session_token) = match rx_ready.recv() {
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             eprintln!("{e}");
             return ExitCode::from(1);
@@ -230,7 +225,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match launch_native_window(&url, "SBTA") {
+    match launch_native_window(&url, "SBTA", &session_token) {
         Ok(backend) => {
             println!("Native window closed cleanly (backend: {backend}).");
             ExitCode::SUCCESS
