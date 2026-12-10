@@ -950,7 +950,7 @@ impl SpotEngine {
                 60,
             );
         }
-        let _ = vault;
+        brain.refresh_live_context(ledger, vault, "jepa_evolution");
         Ok(report)
     }
 
@@ -1041,7 +1041,7 @@ impl SpotEngine {
             "HALAL_PASS",
             60,
         );
-        let _ = vault;
+        brain.refresh_live_context(ledger, vault, "strategy_evolution");
         Ok(report)
     }
 
@@ -1088,6 +1088,7 @@ impl SpotEngine {
             )
             .await;
         }
+        brain.refresh_live_context(ledger, vault, "shariah_red_unwind");
         Ok(report)
     }
 
@@ -2634,6 +2635,7 @@ impl SpotEngine {
             let _ = Self::run_evolution_pass(ledger, vault, brain).await;
         }
 
+        brain.refresh_live_context(ledger, vault, "spot_engine_cycle");
         Self::status(ledger, vault, usd_to_aed)
     }
 

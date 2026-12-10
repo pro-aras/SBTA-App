@@ -7,7 +7,8 @@ use crate::autonomous::{
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, verify_binance_account,
 };
-use crate::brain::{BrainEngine, NewsFeedResponse};
+use crate::brain::{BrainEngine, NewsFeedResponse, UiContextHint};
+use crate::harness::{StreamChunk, ThinkingMode};
 use crate::ip_monitor::{
     check_and_notify_ip_change, detect_public_ipv4, format_ip_alert_message,
     read_ip_monitor_status, send_telegram_message, verify_telegram_bot_and_chat,
@@ -128,18 +129,29 @@ impl AppState {
             },
             active_environment: prof.account_environment.clone(),
         };
+        let brain = BrainEngine::new();
+        let saved_model_id = ledger.get_meta("active_local_model_id", "");
+        if !saved_model_id.trim().is_empty() {
+            brain.hydrate_active_model_id(&saved_model_id);
+        }
+        brain.refresh_live_context(&ledger, &vault, "startup");
         Arc::new(Self {
             port,
             started_at: Instant::now(),
             vault,
             ledger,
-            brain: BrainEngine::new(),
+            brain,
             system_guard,
             ws_tx,
             engine_cycle_gate: Arc::new(AsyncMutex::new(())),
             exchange_sync_lock: Arc::new(AsyncMutex::new(())),
             auto_sync_status: Mutex::new(init_sync),
         })
+    }
+
+    pub fn refresh_ecosystem(&self, reason: &str) {
+        self.brain
+            .refresh_live_context(&self.ledger, &self.vault, reason);
     }
 
     fn record_auto_sync(&self, enabled: bool, env: &str, result: &str, detail: &str, ts_utc: Option<&str>) {
@@ -186,6 +198,7 @@ impl AppState {
             .unwrap_or((false, false));
         let has_binance_key = has_testnet_key || has_mainnet_key;
         let model_setup = self.brain.model_setup_status();
+        let ai_models = self.brain.list_local_models();
         let cmm_status = self.brain.cmm_status(&self.ledger);
         let jepa_status = SpotEngine::jepa_status(&self.ledger, &self.brain);
         let chat_provider = self
@@ -342,6 +355,7 @@ impl AppState {
             "has_testnet_key": has_testnet_key,
             "has_mainnet_key": has_mainnet_key,
             "model_setup": model_setup,
+            "ai_models": ai_models,
             "cmm": cmm_status,
             "jepa": jepa_status,
             "chat_provider": chat_provider,
@@ -545,6 +559,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         .brain
                         .sync_aras_operational_memory(&st_sync.ledger, &st_sync.vault, &cal);
                 }
+                st_sync.refresh_ecosystem("binance_auto_sync");
             }
         });
 
@@ -607,6 +622,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 )
                 .await;
                 if resolved > 0 {
+                    st_fast_ep.refresh_ecosystem("jepa_post_mortem");
                     st_fast_ep.broadcast_event(json!({
                         "type": "state_changed",
                         "reason": "jepa_post_mortem",
@@ -669,6 +685,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         .is_ok()
                         {
                             st_engine.brain.invalidate_briefing_cache();
+                            st_engine.refresh_ecosystem("jepa_evolution");
                             st_engine.broadcast_event(json!({
                                 "type": "state_changed",
                                 "reason": "jepa_evolution",
@@ -718,6 +735,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         &auto_cal,
                     );
                     st_engine.brain.invalidate_briefing_cache();
+                    st_engine.refresh_ecosystem("engine_cycle");
                     st_engine.broadcast_event(json!({
                         "type": "state_changed",
                         "reason": "engine_cycle",
@@ -777,6 +795,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                     let out =
                         check_and_notify_ip_change(&st_ip.ledger, &st_ip.vault, false, false).await;
                     if out.ip_changed {
+                        let cal = resolve_current_calibration(&st_ip.ledger, &st_ip.vault);
+                        st_ip
+                            .brain
+                            .sync_aras_operational_memory(&st_ip.ledger, &st_ip.vault, &cal);
+                        st_ip.refresh_ecosystem("public_ip_changed");
                         st_ip.broadcast_event(json!({
                             "type": "state_changed",
                             "reason": "public_ip_changed",
@@ -826,6 +849,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/pulse", post(api_pulse))
         .route("/api/algorithms", get(api_algorithms))
         .route("/api/harness/status", get(api_harness_status))
+        .route("/api/harness/models", get(api_harness_models))
+        .route("/api/harness/switch-model", post(api_harness_switch_model))
         .route("/api/harness/bench", post(api_harness_bench))
         .route("/api/harness/model-setup", get(api_harness_model_setup))
         .route("/api/harness/model-download", post(api_harness_model_download))
@@ -953,6 +978,7 @@ async fn api_autonomous_recalibrate(State(st): State<Arc<AppState>>) -> Response
     st.brain
         .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
     st.brain.invalidate_briefing_cache();
+    st.refresh_ecosystem("autonomous_calibration");
     st.broadcast_event(json!({
         "type": "state_changed",
         "reason": "autonomous_calibration",
@@ -1052,6 +1078,7 @@ async fn api_notifications_resolve(
             let cal = resolve_current_calibration(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("notification_resolved");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "notification_resolved",
@@ -1651,6 +1678,7 @@ async fn api_profile_update(
             }
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
+            st.refresh_ecosystem("profile_updated");
             let env_label = if p.account_environment == "live" {
                 "Official Binance"
             } else {
@@ -2396,6 +2424,48 @@ async fn api_harness_status(State(st): State<Arc<AppState>>) -> Response {
     Json(json!({ "ok": true, "harness": h })).into_response()
 }
 
+async fn api_harness_models(State(st): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "ok": true,
+        "catalog": st.brain.list_local_models()
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct SwitchLocalModelReq {
+    model_id: String,
+}
+
+async fn api_harness_switch_model(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<SwitchLocalModelReq>,
+) -> Response {
+    match st.brain.switch_active_model(&st.ledger, &req.model_id).await {
+        Ok(catalog) => {
+            st.refresh_ecosystem("model_switched");
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "model_switched",
+                "active_model_id": &catalog.active_model_id,
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "catalog": catalog,
+                "state": state_json
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_harness_bench(State(st): State<Arc<AppState>>) -> Response {
     match st.brain.run_harness_benchmark().await {
         Ok(b) => Json(b).into_response(),
@@ -2409,13 +2479,16 @@ async fn api_harness_bench(State(st): State<Arc<AppState>>) -> Response {
 
 #[derive(Debug, Default, Deserialize)]
 struct ModelDownloadReq {
+    #[serde(default)]
+    model_id: Option<String>,
     url: Option<String>,
 }
 
 async fn api_harness_model_setup(State(st): State<Arc<AppState>>) -> Response {
     Json(json!({
         "ok": true,
-        "setup": st.brain.model_setup_status()
+        "setup": st.brain.model_setup_status(),
+        "catalog": st.brain.list_local_models()
     }))
     .into_response()
 }
@@ -2424,19 +2497,32 @@ async fn api_harness_model_download(
     State(st): State<Arc<AppState>>,
     body: Option<Json<ModelDownloadReq>>,
 ) -> Response {
-    let url = body.and_then(|j| j.0.url);
-    let setup = st.brain.start_model_download(url);
+    let (model_id, url) = match body {
+        Some(Json(r)) => (r.model_id, r.url),
+        None => (None, None),
+    };
+    let setup = st.brain.start_model_download_for(model_id.as_deref(), url);
     st.broadcast_event(json!({
         "type": "state_changed",
         "reason": "model_download",
         "ts_iso": Utc::now().to_rfc3339()
     }));
-    Json(json!({ "ok": true, "setup": setup })).into_response()
+    Json(json!({
+        "ok": true,
+        "setup": setup,
+        "catalog": st.brain.list_local_models()
+    }))
+    .into_response()
 }
 
 async fn api_harness_model_cancel(State(st): State<Arc<AppState>>) -> Response {
     let setup = st.brain.cancel_model_download();
-    Json(json!({ "ok": true, "setup": setup })).into_response()
+    Json(json!({
+        "ok": true,
+        "setup": setup,
+        "catalog": st.brain.list_local_models()
+    }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -2645,6 +2731,7 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
                 st.brain
                     .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
             }
+            st.refresh_ecosystem("binance_sync");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "binance_sync",
@@ -2989,6 +3076,7 @@ async fn api_vault_store(
 
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &autonomous_state);
+            st.refresh_ecosystem("vault_store");
 
             let account_snapshot = synced_snap_view
                 .unwrap_or_else(|| autonomous_state.account_snapshot.clone());
@@ -3083,6 +3171,7 @@ async fn api_vault_delete(
             let autonomous_state = sync_calibration_after_key_change(&st.ledger, &st.vault);
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &autonomous_state);
+            st.refresh_ecosystem("vault_delete");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "vault_update",
@@ -3125,6 +3214,10 @@ async fn api_chat_history(State(st): State<Arc<AppState>>) -> Response {
 #[derive(Debug, Deserialize)]
 struct ChatPostReq {
     message: String,
+    #[serde(default)]
+    ui_context: Option<UiContextHint>,
+    #[serde(default)]
+    thinking_mode: Option<String>,
 }
 
 async fn api_chat_post(
@@ -3213,15 +3306,20 @@ async fn api_chat_post(
             .observe_and_personalize_from_chat(&intercept.redacted_text, &st.ledger);
     }
 
-    // STEP 3: Route redacted message through Aras AI (natural chat + tools + safe harness customization)
+    // STEP 3: Route redacted message through Aras AI with live BrainEngine cross-module context
+    let thinking_mode = ThinkingMode::from_opt_str(req.thinking_mode.as_deref());
+    let live_ctx = st.brain.live_context();
     let reply = st
         .brain
-        .answer_query(
+        .answer_query_with_context(
             &intercept.redacted_text,
             secret_intercepted,
             &handle_ids,
             &st.ledger,
             &st.vault,
+            req.ui_context.as_ref(),
+            thinking_mode,
+            Some(&*live_ctx),
         )
         .await;
 
@@ -3375,6 +3473,8 @@ async fn api_chat_stream(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     let redacted_text = intercept.redacted_text;
     let redacted_count = intercept.redacted_count;
+    let ui_context = req.ui_context.clone();
+    let thinking_mode = ThinkingMode::from_opt_str(req.thinking_mode.as_deref());
     let st_task = Arc::clone(&st);
 
     if !secret_intercepted {
@@ -3399,14 +3499,19 @@ async fn api_chat_stream(
             return;
         }
 
-        let (delta_tx, mut delta_rx) = mpsc::channel::<String>(64);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(64);
         let sse_delta_tx = sse_tx.clone();
         let forwarder = tokio::spawn(async move {
-            while let Some(delta) = delta_rx.recv().await {
-                if delta.is_empty() {
-                    continue;
-                }
-                let frame = json!({ "delta": delta }).to_string();
+            while let Some(chunk) = chunk_rx.recv().await {
+                let frame = match chunk {
+                    StreamChunk::Thinking(t) if !t.is_empty() => {
+                        json!({ "thinking_delta": t }).to_string()
+                    }
+                    StreamChunk::Answer(a) if !a.is_empty() => {
+                        json!({ "delta": a }).to_string()
+                    }
+                    _ => continue,
+                };
                 if sse_delta_tx
                     .send(Ok(Event::default().data(frame)))
                     .await
@@ -3417,15 +3522,19 @@ async fn api_chat_stream(
             }
         });
 
+        let live_ctx = st_task.brain.live_context();
         let reply = st_task
             .brain
-            .answer_query_stream(
+            .answer_query_stream_v2(
                 &redacted_text,
                 secret_intercepted,
                 &handle_ids,
                 &st_task.ledger,
                 &st_task.vault,
-                delta_tx,
+                ui_context.as_ref(),
+                thinking_mode,
+                Some(&*live_ctx),
+                chunk_tx,
             )
             .await;
 
@@ -3728,6 +3837,7 @@ async fn api_engine_cycle(State(st): State<Arc<AppState>>) -> Response {
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
             st.brain.invalidate_briefing_cache();
+            st.refresh_ecosystem("engine_cycle");
             let env_label = if status.account_environment == "live" {
                 "Official Binance"
             } else {
@@ -3839,7 +3949,11 @@ async fn api_shariah_unwind_red(State(st): State<Arc<AppState>>) -> Response {
     let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
     match SpotEngine::unwind_all_red_holdings(&st.ledger, &st.vault, &st.brain).await {
         Ok(report) => {
+            let auto_cal = resolve_current_calibration(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &auto_cal);
             st.brain.invalidate_briefing_cache();
+            st.refresh_ecosystem("shariah_red_unwind");
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "shariah_red_unwind",
@@ -3886,6 +4000,7 @@ struct IpMonitorPrefReq {
 
 #[derive(Deserialize)]
 struct TelegramSaveReq {
+    #[serde(default)]
     bot_token: String,
     #[serde(default)]
     chat_id: String,
@@ -3915,6 +4030,10 @@ async fn api_ip_monitor_status(State(st): State<Arc<AppState>>) -> Response {
 
 async fn api_ip_monitor_check(State(st): State<Arc<AppState>>) -> Response {
     let outcome = check_and_notify_ip_change(&st.ledger, &st.vault, false, false).await;
+    let cal = resolve_current_calibration(&st.ledger, &st.vault);
+    st.brain
+        .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+    st.refresh_ecosystem("ip_monitor_check");
     st.broadcast_event(json!({
         "type": "state_changed",
         "reason": "ip_monitor_check",
@@ -3954,6 +4073,10 @@ async fn api_ip_monitor_acknowledge(State(st): State<Arc<AppState>>) -> Response
     }
     let _ = st.ledger.set_meta("ip_monitor_needs_binance_update", "0");
     let status = read_ip_monitor_status(&st.ledger, &st.vault);
+    let cal = resolve_current_calibration(&st.ledger, &st.vault);
+    st.brain
+        .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+    st.refresh_ecosystem("ip_monitor_acknowledged");
     st.broadcast_event(json!({
         "type": "state_changed",
         "reason": "ip_monitor_acknowledged",
@@ -3971,7 +4094,25 @@ async fn api_ip_monitor_telegram_save(
     State(st): State<Arc<AppState>>,
     Json(req): Json<TelegramSaveReq>,
 ) -> Response {
-    let ver = match verify_telegram_bot_and_chat(&req.bot_token, &req.chat_id).await {
+    // Allow updating or auto-detecting Telegram Chat ID while reusing the already-encrypted
+    // Vault bot token so users do not have to re-paste their secret bot token!
+    let effective_bot_token = if !req.bot_token.trim().is_empty() {
+        req.bot_token.trim().to_string()
+    } else if let Ok(Some((saved_tok, _, _))) = st.vault.get_telegram_credentials() {
+        saved_tok
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Enter your Telegram Bot Token from @BotFather first.",
+                "ip_monitor": read_ip_monitor_status(&st.ledger, &st.vault)
+            })),
+        )
+            .into_response();
+    };
+
+    let ver = match verify_telegram_bot_and_chat(&effective_bot_token, &req.chat_id).await {
         Ok(v) => v,
         Err(err) => {
             return (
@@ -3987,7 +4128,7 @@ async fn api_ip_monitor_telegram_save(
     };
 
     let handle = match st.vault.store_telegram_credentials(
-        &req.bot_token,
+        &effective_bot_token,
         &ver.resolved_chat_id,
         Some(&format!("Telegram Alerts ({})", ver.bot_username)),
     ) {
@@ -4038,7 +4179,7 @@ async fn api_ip_monitor_telegram_save(
             "SBTA Telegram IP Watch Connected\n\nBot: {}\nCurrent Public IP: {}\nConnected (UTC): {}\n\nSBTA will alert you here immediately with your new IP if your public IP address ever changes.",
             ver.bot_username, ip_line, utc_human
         );
-        match send_telegram_message(&req.bot_token, &ver.resolved_chat_id, &msg).await {
+        match send_telegram_message(&effective_bot_token, &ver.resolved_chat_id, &msg).await {
             Ok(mid) => {
                 confirm_sent = true;
                 confirm_msg_id = Some(mid);
@@ -4056,6 +4197,10 @@ async fn api_ip_monitor_telegram_save(
     }
 
     let status = read_ip_monitor_status(&st.ledger, &st.vault);
+    let cal = resolve_current_calibration(&st.ledger, &st.vault);
+    st.brain
+        .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+    st.refresh_ecosystem("ip_monitor_telegram_saved");
     st.broadcast_event(json!({
         "type": "state_changed",
         "reason": "ip_monitor_telegram_saved",

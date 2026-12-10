@@ -19,9 +19,11 @@ use crate::binance::{
 use crate::cmm::{CmmEngine, CmmStatus, CmmStepSignal};
 use crate::fact_math_guard::audit_reply_grounding;
 use crate::harness::{
-    AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessStatus, ModelSetupStatus,
-    NewsClassificationJson, PositionDecisionJson, QwenHarness, TradePlanJson,
+    AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessModelCatalogResponse,
+    HarnessStatus, ModelSetupStatus, NewsClassificationJson, PositionDecisionJson, QwenHarness,
+    StreamChunk, ThinkingMode, TradePlanJson,
 };
+use crate::ip_monitor::read_ip_monitor_status;
 use crate::jepa_core::{
     build_jepa_observation_multiscale, encoder_step_inplace, CausalHypothesis,
     CounterfactualDecision, JepaEngine, JepaWeights, MarkovRegimeView, MultiScaleBars,
@@ -39,11 +41,103 @@ use crate::vault::VaultManager;
 use chrono::{Local, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UiContextHint {
+    #[serde(default)]
+    pub active_page: String,
+    #[serde(default)]
+    pub active_account_tab: String,
+    #[serde(default)]
+    pub selected_symbol: Option<String>,
+    #[serde(default)]
+    pub chart_range: Option<String>,
+    #[serde(default)]
+    pub setup_wizard_open: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PositionDigest {
+    pub symbol: String,
+    pub qty_fmt: String,
+    pub price_usd: f64,
+    pub value_usd: f64,
+    pub avg_entry_usd: f64,
+    pub unrealized_pnl_pct: f64,
+    pub alloc_pct: f64,
+    pub halal_status: String,
+    pub algo_family: String,
+    pub stop_loss_bps: i64,
+    pub take_profit_bps: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveBrainContext {
+    pub seq: u64,
+    pub updated_iso: String,
+    pub reason: String,
+    pub account_environment: String,
+    pub has_matching_key: bool,
+    pub ai_mode: String,
+    pub bot_paused: bool,
+    pub display_currency: String,
+    pub user_name: String,
+    pub equity_usd: f64,
+    pub free_cash_usd: f64,
+    pub spot_pnl_usd: f64,
+    pub card_outflows_usd: f64,
+    pub discrepancy_aed: String,
+    pub zakat_due_usd: f64,
+    pub purification_owed_usd: f64,
+    pub nisab_standard: String,
+    pub hawl_day: u32,
+    pub active_max_coin_pct: f64,
+    pub active_reserve_floor_pct: f64,
+    pub active_daily_loss_stop_pct: f64,
+    pub active_drawdown_pause_pct: f64,
+    pub active_drawdown_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub tradable_held_red_count: i64,
+    pub quarantined_or_dust_red_count: i64,
+    pub recent_unwinds: Vec<String>,
+    pub positions: Vec<PositionDigest>,
+    pub jepa_generation: u64,
+    pub jepa_trained: bool,
+    pub jepa_oos_net_bps: i64,
+    pub jepa_skill_alpha_bps: i64,
+    pub jepa_p_holm: f64,
+    pub jepa_live_rmse_bps: f64,
+    pub jepa_latent_mse: f64,
+    pub jepa_episodes_resolved: usize,
+    pub jepa_episodes_total: usize,
+    pub regime_label: String,
+    pub regime_probs: [f64; 4],
+    pub regime_transition_risk: f64,
+    pub active_hypotheses: Vec<String>,
+    pub recent_post_mortems: Vec<String>,
+    pub jepa_decisions: HashMap<String, CounterfactualDecision>,
+    pub cmm_trained: bool,
+    pub cmm_tracked_symbols: usize,
+    pub cmm_signals: HashMap<String, CmmStepSignal>,
+    pub cycle_blocks: HashMap<String, String>,
+    pub recent_decisions: Vec<String>,
+    pub recent_news: Vec<String>,
+    pub ip_current: String,
+    pub ip_needs_binance_update: bool,
+    pub ip_telegram_connected: bool,
+    pub last_sync_iso: String,
+    pub last_internal_exec_iso: String,
+    pub unread_important_notifs: usize,
+    pub pending_outflow_usd: f64,
+    pub pending_inflow_usd: f64,
+    pub active_ai_model_title: String,
+    pub active_ai_thinking_supported: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewsConfig {
@@ -144,6 +238,8 @@ pub struct BrainEngine {
     cached_news: Mutex<Option<CachedNews>>,
     cached_fx: Mutex<Option<CachedFx>>,
     cached_briefing: Mutex<Option<CachedBriefing>>,
+    live_ctx_seq: AtomicU64,
+    live_ctx_tx: watch::Sender<Arc<LiveBrainContext>>,
 }
 
 impl BrainEngine {
@@ -155,6 +251,7 @@ impl BrainEngine {
             b = b.no_proxy();
         }
         let http = b.build().unwrap_or_else(|_| reqwest::Client::new());
+        let (live_ctx_tx, _) = watch::channel(Arc::new(LiveBrainContext::default()));
         Self {
             harness: QwenHarness::new(),
             http,
@@ -168,6 +265,291 @@ impl BrainEngine {
             cached_news: Mutex::new(None),
             cached_fx: Mutex::new(None),
             cached_briefing: Mutex::new(None),
+            live_ctx_seq: AtomicU64::new(0),
+            live_ctx_tx,
+        }
+    }
+
+    pub fn live_context(&self) -> Arc<LiveBrainContext> {
+        self.live_ctx_tx.borrow().clone()
+    }
+
+    /// Rebuilds the 100% offline, in-RAM cross-module state shared across SpotEngine, JEPA, CMM,
+    /// Ledger, IP Watch, Vault, and Aras AI chat with zero external network calls.
+    pub fn refresh_live_context(
+        &self,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        reason: &str,
+    ) -> Arc<LiveBrainContext> {
+        let seq = self.live_ctx_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let now_iso = Utc::now().to_rfc3339();
+        let snap = Arc::new(self.build_live_context_snapshot(seq, &now_iso, reason, ledger, vault));
+        let _ = self.live_ctx_tx.send(Arc::clone(&snap));
+        snap
+    }
+
+    fn build_live_context_snapshot(
+        &self,
+        seq: u64,
+        now_iso: &str,
+        reason: &str,
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+    ) -> LiveBrainContext {
+        let profile = ledger.get_profile().unwrap_or_default();
+        let fx = self.cached_fx_or_default();
+        let usd_to_aed = (*fx.rates.get("AED").unwrap_or(&3.6725)).max(0.1);
+        let subfils_to_usd = |sub: i64| -> f64 { (sub as f64) / (usd_to_aed * 10_000.0) };
+
+        let has_matching_key = has_matching_binance_key(vault, &profile.account_environment);
+        let auto_cal = resolve_current_calibration(ledger, vault);
+        let stmt = ledger.compute_statement().ok();
+        let perf = ledger.compute_performance().ok();
+        let cfg = ledger.get_config().ok();
+        let raw_positions = ledger.list_positions().unwrap_or_default();
+
+        let cash_usd = cfg
+            .as_ref()
+            .map(|c| subfils_to_usd(c.cash_balance_subfils.max(0)))
+            .unwrap_or(0.0);
+        let equity_usd = stmt
+            .as_ref()
+            .map(|s| subfils_to_usd(s.reconciliation.actual_total_equity_subfils))
+            .unwrap_or(cash_usd);
+        let spot_pnl_usd = stmt
+            .as_ref()
+            .map(|s| subfils_to_usd(s.reconciliation.trading_pnl_subfils))
+            .unwrap_or(0.0);
+        let card_outflows_usd = stmt
+            .as_ref()
+            .map(|s| subfils_to_usd(s.reconciliation.card_personal_outflows_subfils))
+            .unwrap_or(0.0);
+        let discrepancy_aed = stmt
+            .as_ref()
+            .map(|s| s.reconciliation.discrepancy_aed.clone())
+            .unwrap_or_else(|| "0.0000".to_string());
+        let zakat_due_usd = stmt
+            .as_ref()
+            .map(|s| subfils_to_usd(s.zakat.zakat_due_lunar_subfils))
+            .unwrap_or(0.0);
+        let purification_owed_usd = stmt
+            .as_ref()
+            .map(|s| subfils_to_usd(s.zakat.purification_owed_subfils))
+            .unwrap_or(0.0);
+
+        let mut positions: Vec<PositionDigest> = Vec::new();
+        let total_eq_den = equity_usd.max(1.0);
+        for p in raw_positions {
+            let val_usd = subfils_to_usd(p.value_subfils.max(0));
+            if p.qty_sats <= 0 || val_usd < 0.50 {
+                continue;
+            }
+            let price_usd = subfils_to_usd(p.market_price_subfils.max(0));
+            let avg_entry_usd = subfils_to_usd(p.avg_basis_subfils.max(0));
+            let pnl_usd = subfils_to_usd(p.pnl_subfils);
+            let basis_usd = (val_usd - pnl_usd).max(0.0);
+            let pnl_pct = if basis_usd > 0.01 {
+                (pnl_usd / basis_usd) * 100.0
+            } else {
+                0.0
+            };
+            let meta = ledger.get_position_meta(&p.symbol).ok().flatten();
+            positions.push(PositionDigest {
+                symbol: p.symbol.to_ascii_uppercase(),
+                qty_fmt: p.qty_fmt,
+                price_usd,
+                value_usd: (val_usd * 100.0).round() / 100.0,
+                avg_entry_usd,
+                unrealized_pnl_pct: (pnl_pct * 100.0).round() / 100.0,
+                alloc_pct: ((val_usd / total_eq_den) * 1000.0).round() / 10.0,
+                halal_status: p.halal_status,
+                algo_family: meta
+                    .as_ref()
+                    .map(|m| m.algo_family.clone())
+                    .unwrap_or_else(|| "adopted_holding".to_string()),
+                stop_loss_bps: meta.as_ref().map(|m| m.stop_loss_bps).unwrap_or(0),
+                take_profit_bps: meta.as_ref().map(|m| m.take_profit_bps).unwrap_or(0),
+            });
+        }
+        positions.sort_by(|a, b| {
+            b.value_usd
+                .partial_cmp(&a.value_usd)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let recent_unwinds: Vec<String> = ledger
+            .get_shariah_audit()
+            .ok()
+            .map(|au| {
+                au.unwind_log
+                    .into_iter()
+                    .take(4)
+                    .map(|u| {
+                        format!(
+                            "{} ({}, proceeds {:.2} AED, purif {:.2} AED)",
+                            u.symbol,
+                            u.outcome,
+                            (u.exit_proceeds_subfils as f64) / 10_000.0,
+                            (u.purification_routed_subfils as f64) / 10_000.0
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let reg = self.jepa_regime_view();
+        let (j_gen, j_tr, _, j_oos, j_alpha, j_pholm, j_mse, j_rmse, _, _, _) =
+            self.jepa_weights_meta(ledger);
+        let (j_ep_tot, j_ep_res) = ledger.count_jepa_episodes();
+
+        let active_hypotheses: Vec<String> = ledger
+            .list_jepa_hypotheses(12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| h.status == "active")
+            .take(4)
+            .map(|h| {
+                format!(
+                    "{} (bias {:+}bps, OOS {:+}bps, p={:.3})",
+                    h.description, h.action_bias_bps, h.oos_gain_bps, h.p_holm
+                )
+            })
+            .collect();
+
+        let recent_post_mortems: Vec<String> = ledger
+            .list_recent_jepa_episodes(5, true)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ep| {
+                format!(
+                    "{} {} (pred {:+}bps vs real {:+}bps): {}",
+                    ep.symbol, ep.chosen_action, ep.pred_ret_bps, ep.realized_net_bps, ep.plain_lesson
+                )
+            })
+            .collect();
+
+        let mut jepa_decisions = self.latest_jepa_decisions();
+        if let Ok(latest_dec) = serde_json::from_str::<CounterfactualDecision>(
+            &ledger.get_meta("jepa_latest_decision_json", ""),
+        ) {
+            jepa_decisions
+                .entry(latest_dec.symbol.to_ascii_uppercase())
+                .or_insert(latest_dec);
+        }
+
+        let cmm_st = self.cmm_status(ledger);
+        let cmm_signals = self.latest_cmm_signals(ledger);
+        let cycle_blocks = self.latest_cycle_block_reasons();
+        let recent_decisions: Vec<String> = ledger
+            .list_decisions(8)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| format!("{} {}: {}", d.action, d.symbol, d.headline))
+            .collect();
+        let recent_news = self.cached_news_headlines(6);
+        let ipm = read_ip_monitor_status(ledger, vault);
+        let (pending_outflow_usd, pending_inflow_usd) = ledger.get_pending_unclassified_usd(usd_to_aed);
+        let unread_important_notifs = ledger
+            .list_notifications(40)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| {
+                !n.read
+                    && (n.requires_prompt
+                        || n.severity == "warn"
+                        || n.severity == "danger"
+                        || n.severity == "error")
+            })
+            .count();
+        let catalog = self.list_local_models();
+        let is_auto = profile.ai_mode != "manual";
+
+        LiveBrainContext {
+            seq,
+            updated_iso: now_iso.to_string(),
+            reason: reason.to_string(),
+            account_environment: profile.account_environment,
+            has_matching_key,
+            ai_mode: profile.ai_mode,
+            bot_paused: profile.bot_paused,
+            display_currency: profile.display_currency,
+            user_name: profile.user_name,
+            equity_usd: (equity_usd * 100.0).round() / 100.0,
+            free_cash_usd: (cash_usd * 100.0).round() / 100.0,
+            spot_pnl_usd: (spot_pnl_usd * 100.0).round() / 100.0,
+            card_outflows_usd: (card_outflows_usd * 100.0).round() / 100.0,
+            discrepancy_aed,
+            zakat_due_usd: (zakat_due_usd * 100.0).round() / 100.0,
+            purification_owed_usd: (purification_owed_usd * 100.0).round() / 100.0,
+            nisab_standard: stmt
+                .as_ref()
+                .map(|s| s.zakat.nisab_standard.clone())
+                .unwrap_or_else(|| "silver_595g".to_string()),
+            hawl_day: stmt.as_ref().map(|s| s.zakat.hawl_day).unwrap_or(1),
+            active_max_coin_pct: if is_auto {
+                auto_cal.dynamic_max_coin_pct
+            } else {
+                profile.max_coin_alloc_pct
+            },
+            active_reserve_floor_pct: if is_auto {
+                auto_cal.dynamic_cash_reserve_pct
+            } else {
+                profile.reserve_cash_pct
+            },
+            active_daily_loss_stop_pct: if is_auto {
+                auto_cal.dynamic_daily_loss_stop_pct
+            } else {
+                profile.daily_loss_stop_pct
+            },
+            active_drawdown_pause_pct: if is_auto {
+                auto_cal.dynamic_max_drawdown_pct
+            } else {
+                profile.max_drawdown_pct
+            },
+            active_drawdown_pct: perf.as_ref().map(|p| p.active_drawdown_pct).unwrap_or(0.0),
+            max_drawdown_pct: perf.as_ref().map(|p| p.max_drawdown_pct).unwrap_or(0.0),
+            tradable_held_red_count: perf
+                .as_ref()
+                .map(|p| p.tradable_held_red_count)
+                .unwrap_or(0),
+            quarantined_or_dust_red_count: perf
+                .as_ref()
+                .map(|p| p.quarantined_or_dust_red_count)
+                .unwrap_or(0),
+            recent_unwinds,
+            positions,
+            jepa_generation: j_gen,
+            jepa_trained: j_tr,
+            jepa_oos_net_bps: j_oos,
+            jepa_skill_alpha_bps: j_alpha,
+            jepa_p_holm: j_pholm,
+            jepa_live_rmse_bps: j_rmse,
+            jepa_latent_mse: j_mse,
+            jepa_episodes_resolved: j_ep_res,
+            jepa_episodes_total: j_ep_tot,
+            regime_label: reg.dominant_label,
+            regime_probs: reg.probabilities,
+            regime_transition_risk: reg.transition_risk,
+            active_hypotheses,
+            recent_post_mortems,
+            jepa_decisions,
+            cmm_trained: cmm_st.trained,
+            cmm_tracked_symbols: cmm_st.tracked_symbols,
+            cmm_signals,
+            cycle_blocks,
+            recent_decisions,
+            recent_news,
+            ip_current: ipm.current_ip,
+            ip_needs_binance_update: ipm.needs_binance_update,
+            ip_telegram_connected: ipm.telegram_connected,
+            last_sync_iso: ledger.get_meta("last_exchange_sync_iso", ""),
+            last_internal_exec_iso: ledger.get_meta("last_internal_exec_iso", ""),
+            unread_important_notifs,
+            pending_outflow_usd,
+            pending_inflow_usd,
+            active_ai_model_title: catalog.active_display_title,
+            active_ai_thinking_supported: catalog.thinking_supported,
         }
     }
 
@@ -181,12 +563,52 @@ impl BrainEngine {
         self.harness.model_setup_status()
     }
 
+    pub fn hydrate_active_model_id(&self, id: &str) {
+        self.harness.hydrate_active_model_id(id);
+    }
+
+    pub fn list_local_models(&self) -> HarnessModelCatalogResponse {
+        self.harness.list_local_models()
+    }
+
+    pub async fn switch_active_model(
+        &self,
+        ledger: &LedgerDb,
+        target_id: &str,
+    ) -> Result<HarnessModelCatalogResponse, String> {
+        let cat = self.harness.switch_active_model(ledger, target_id).await?;
+        self.invalidate_briefing_cache();
+        Ok(cat)
+    }
+
     pub fn start_model_download(&self, url: Option<String>) -> ModelSetupStatus {
         self.harness.start_model_download(url)
     }
 
+    pub fn start_model_download_for(
+        &self,
+        model_id: Option<&str>,
+        url: Option<String>,
+    ) -> ModelSetupStatus {
+        self.harness.start_model_download_for(model_id, url)
+    }
+
     pub fn cancel_model_download(&self) -> ModelSetupStatus {
         self.harness.cancel_model_download()
+    }
+
+    pub fn cached_news_headlines(&self, limit: usize) -> Vec<String> {
+        if let Ok(guard) = self.cached_news.lock() {
+            if let Some(c) = guard.as_ref() {
+                return c
+                    .items
+                    .iter()
+                    .take(limit)
+                    .map(|it| format!("[{}] {}", it.sentiment, it.title))
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     fn ensure_cmm_hydrated(&self, ledger: &LedgerDb) {
@@ -1180,7 +1602,6 @@ impl BrainEngine {
     }
 
     /// Routes redacted user input through Aras AI (non-streaming, used by `POST /api/chat`).
-    /// Supports both the built-in on-device engine and optional user-configured OpenAI-compatible/Ollama endpoints.
     pub async fn answer_query(
         &self,
         redacted_message: &str,
@@ -1188,6 +1609,33 @@ impl BrainEngine {
         handles_created: &[String],
         ledger: &LedgerDb,
         vault: &VaultManager,
+    ) -> BrainReply {
+        self.answer_query_with_context(
+            redacted_message,
+            secret_intercepted,
+            handles_created,
+            ledger,
+            vault,
+            None,
+            ThinkingMode::Fast,
+            None,
+        )
+        .await
+    }
+
+    /// Context-aware non-streaming Aras AI turn with live `LiveBrainContext`, UI focus, and
+    /// selectable `Fast` vs `Deep` reasoning mode.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_query_with_context(
+        &self,
+        redacted_message: &str,
+        secret_intercepted: bool,
+        handles_created: &[String],
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        ui_ctx: Option<&UiContextHint>,
+        thinking_mode: ThinkingMode,
+        eco_snap: Option<&LiveBrainContext>,
     ) -> BrainReply {
         let chat_cfg = ledger.get_chat_provider_config(vault.has_custom_chat_api_key());
         match self
@@ -1197,11 +1645,16 @@ impl BrainEngine {
                 handles_created,
                 ledger,
                 vault,
+                ui_ctx,
+                thinking_mode,
+                eco_snap,
             )
             .await
         {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
+                let enable_thinking = thinking_mode == ThinkingMode::Deep;
+                let max_toks = if enable_thinking { 1400 } else { 360 };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()
                     && !chat_cfg.model_name.trim().is_empty()
@@ -1212,7 +1665,7 @@ impl BrainEngine {
                         api_key.as_deref(),
                         &req.system_prompt,
                         &req.history_turns,
-                        280,
+                        max_toks,
                         req.temperature,
                     )
                     .await
@@ -1221,8 +1674,8 @@ impl BrainEngine {
                         .chat_complete_history(
                             &req.system_prompt,
                             &req.history_turns,
-                            240,
-                            false,
+                            max_toks,
+                            enable_thinking,
                             req.temperature,
                         )
                         .await
@@ -1237,8 +1690,7 @@ impl BrainEngine {
         }
     }
 
-    /// Routes redacted user input through Aras AI with live token-by-token streaming via `delta_tx`
-    /// (used by `POST /api/chat/stream`).
+    /// Routes redacted user input through Aras AI with live token-by-token streaming via `delta_tx`.
     pub async fn answer_query_stream(
         &self,
         redacted_message: &str,
@@ -1248,6 +1700,48 @@ impl BrainEngine {
         vault: &VaultManager,
         delta_tx: mpsc::Sender<String>,
     ) -> BrainReply {
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(64);
+        let fwd = tokio::spawn(async move {
+            while let Some(c) = chunk_rx.recv().await {
+                if let StreamChunk::Answer(s) = c {
+                    if delta_tx.send(s).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let reply = self
+            .answer_query_stream_v2(
+                redacted_message,
+                secret_intercepted,
+                handles_created,
+                ledger,
+                vault,
+                None,
+                ThinkingMode::Fast,
+                None,
+                chunk_tx,
+            )
+            .await;
+        let _ = fwd.await;
+        reply
+    }
+
+    /// Context-aware streaming Aras AI turn forwarding both optional `Thinking` reasoning deltas
+    /// (in `Deep` mode) and clean `Answer` deltas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_query_stream_v2(
+        &self,
+        redacted_message: &str,
+        secret_intercepted: bool,
+        handles_created: &[String],
+        ledger: &LedgerDb,
+        vault: &VaultManager,
+        ui_ctx: Option<&UiContextHint>,
+        thinking_mode: ThinkingMode,
+        eco_snap: Option<&LiveBrainContext>,
+        chunk_tx: mpsc::Sender<StreamChunk>,
+    ) -> BrainReply {
         let chat_cfg = ledger.get_chat_provider_config(vault.has_custom_chat_api_key());
         match self
             .prepare_chat_turn(
@@ -1256,35 +1750,55 @@ impl BrainEngine {
                 handles_created,
                 ledger,
                 vault,
+                ui_ctx,
+                thinking_mode,
+                eco_snap,
             )
             .await
         {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
+                let max_toks = if thinking_mode == ThinkingMode::Deep {
+                    1400
+                } else {
+                    360
+                };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()
                     && !chat_cfg.model_name.trim().is_empty()
                 {
                     let api_key = vault.get_custom_chat_api_key().ok().flatten();
-                    self.call_custom_chat_provider_stream(
-                        &chat_cfg,
-                        api_key.as_deref(),
-                        &req.system_prompt,
-                        &req.history_turns,
-                        280,
-                        req.temperature,
-                        delta_tx.clone(),
-                    )
-                    .await
-                } else {
-                    self.harness
-                        .chat_complete_stream(
+                    let (d_tx, mut d_rx) = mpsc::channel::<String>(64);
+                    let c_tx = chunk_tx.clone();
+                    let fwd = tokio::spawn(async move {
+                        while let Some(s) = d_rx.recv().await {
+                            if c_tx.send(StreamChunk::Answer(s)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let r = self
+                        .call_custom_chat_provider_stream(
+                            &chat_cfg,
+                            api_key.as_deref(),
                             &req.system_prompt,
                             &req.history_turns,
-                            240,
-                            false,
+                            max_toks,
                             req.temperature,
-                            delta_tx.clone(),
+                            d_tx,
+                        )
+                        .await;
+                    let _ = fwd.await;
+                    r
+                } else {
+                    self.harness
+                        .chat_complete_stream_v2(
+                            &req.system_prompt,
+                            &req.history_turns,
+                            max_toks,
+                            thinking_mode,
+                            req.temperature,
+                            chunk_tx.clone(),
                         )
                         .await
                 };
@@ -1294,7 +1808,7 @@ impl BrainEngine {
                     }
                 }
                 let fb = offline_fallback_reply(&req);
-                let _ = delta_tx.send(fb.content.clone()).await;
+                let _ = chunk_tx.send(StreamChunk::Answer(fb.content.clone())).await;
                 fb
             }
         }
@@ -1574,6 +2088,7 @@ impl BrainEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_chat_turn(
         &self,
         redacted_message: &str,
@@ -1581,6 +2096,9 @@ impl BrainEngine {
         handles_created: &[String],
         ledger: &LedgerDb,
         vault: &VaultManager,
+        ui_ctx: Option<&UiContextHint>,
+        thinking_mode: ThinkingMode,
+        eco_snap: Option<&LiveBrainContext>,
     ) -> PreparedChatTurn {
         if secret_intercepted {
             let handles_str = if handles_created.is_empty() {
@@ -1643,140 +2161,36 @@ impl BrainEngine {
         }
 
         let profile = ledger.get_profile().unwrap_or_default();
-        let stmt = ledger.compute_statement().ok();
         let audit = ledger.get_shariah_audit().ok();
-        let positions = ledger.list_positions().unwrap_or_default();
-        let user_label = if profile.user_name.is_empty() {
-            "the user".to_string()
-        } else {
-            profile.user_name.clone()
-        };
-
         let fx = self.cached_fx_or_default();
-        let aed_rate = *fx.rates.get("AED").unwrap_or(&3.6725);
         let disp_rate = *fx.rates.get(&profile.display_currency).unwrap_or(&1.0);
-        let aed_to_disp = if aed_rate > 0.0 {
-            disp_rate / aed_rate
-        } else {
-            1.0
-        };
-        let fmt_disp = |subfils: i64| -> String {
-            let aed = subfils as f64 / 10_000.0;
-            let val = aed * aed_to_disp;
+        let fmt_usd_disp = |usd: f64| -> String {
+            let val = usd * disp_rate;
             format!("{:.2} {}", val, profile.display_currency)
         };
 
-        let now_local = Local::now();
-        let cmm_trained_now = self.cmm_status(ledger).trained;
-        let auto_cal = resolve_current_calibration(ledger, vault);
-        let has_key = has_matching_binance_key(vault, &profile.account_environment);
-        let clock_context = format!(
-            "Local Clock: {} ({}) | Environment: {} | Connection: {} | AI Mode: {} | Regime: {} | CMM Side-Brain: {}",
-            now_local.format("%A, %Y-%m-%d %H:%M"),
-            now_local.format("%Z"),
-            if profile.account_environment == "live" {
-                "Official Binance (Live)"
-            } else {
-                "Binance Testnet"
-            },
-            if has_key {
-                "Verified Binance API Key Connected"
-            } else {
-                "Explore Mode (No Binance API Key Connected)"
-            },
-            profile.ai_mode,
-            auto_cal.regime,
-            if cmm_trained_now {
-                "trained_active"
-            } else {
-                "standby"
+        // Use live in-RAM BrainEngine cross-module snapshot (or build one deterministically in RAM — zero network calls)
+        let owned_snap;
+        let snap: &LiveBrainContext = match eco_snap {
+            Some(s) if s.seq > 0 => s,
+            _ => {
+                owned_snap = self.build_live_context_snapshot(
+                    0,
+                    &Utc::now().to_rfc3339(),
+                    "chat_turn",
+                    ledger,
+                    vault,
+                );
+                &owned_snap
             }
-        );
-
-        let authority_line = if profile.ai_mode == "advisory" {
-            "Active Risk Authority: MONITORING ONLY (Advisory mode: analyzes live holdings, candles, RSI, Shariah screening, and news to advise with zero order execution)".to_string()
-        } else if profile.ai_mode == "autonomous" {
-            format!(
-                "Active Risk Authority: FULL AUTONOMOUS ARAS AI (Status: {}, Regime: {}, MaxCoin {:.1}%, CashReserve {:.1}%, DailyStop {:.1}%, MaxDD {:.1}%, AvgRSI14 {:.1}, Vol {:.2}%, Breadth {:.0}%, News: {})",
-                auto_cal.status,
-                auto_cal.regime,
-                auto_cal.dynamic_max_coin_pct,
-                auto_cal.dynamic_cash_reserve_pct,
-                auto_cal.dynamic_daily_loss_stop_pct,
-                auto_cal.dynamic_max_drawdown_pct,
-                auto_cal.signals.avg_rsi_14,
-                auto_cal.signals.avg_volatility_pct,
-                auto_cal.signals.trend_breadth_pct,
-                auto_cal.signals.news_sentiment
-            )
-        } else {
-            format!(
-                "Active Risk Authority: MANUAL LIMITS (Aras AI makes decisions from live candles/RSI/Shariah/news while strictly obeying user caps: MaxCoin {:.1}%, DailyStop {:.1}%, MaxDD {:.1}%, CashReserve {:.1}%)",
-                profile.max_coin_alloc_pct,
-                profile.daily_loss_stop_pct,
-                profile.max_drawdown_pct,
-                profile.reserve_cash_pct
-            )
         };
 
-        let portfolio_context = if let Some(st) = &stmt {
-            let mut sorted_pos = positions.clone();
-            sorted_pos.sort_by(|a, b| b.value_subfils.cmp(&a.value_subfils));
-            let total_pos_count = sorted_pos.len();
-            let mut pos_list: Vec<String> = sorted_pos
-                .iter()
-                .take(8)
-                .map(|p| {
-                    format!(
-                        "{} ({} @ {})",
-                        p.symbol,
-                        p.qty_fmt,
-                        fmt_disp(p.market_price_subfils)
-                    )
-                })
-                .collect();
-            if total_pos_count > 8 {
-                pos_list.push(format!("(+{} more)", total_pos_count - 8));
-            }
-            format!(
-                "{clock_context}\n\
-                 User: {user_label} | Currency: {} | Mode: {} ({})\n\
-                 Equity: {} | Cash: {} | Spot P&L: {} | Card Outflows (isolated): {}\n\
-                 {authority_line}\n\
-                 Positions: {}\n\
-                 Zakat: {}, Hawl {}/354, Due {}, Purification {}",
-                profile.display_currency,
-                profile.execution_mode,
-                if profile.bot_paused { "Paused" } else { "Active" },
-                fmt_disp(st.reconciliation.actual_total_equity_subfils),
-                fmt_disp(
-                    st.reconciliation
-                        .actual_total_equity_subfils
-                        .saturating_sub(positions.iter().map(|p| p.value_subfils).sum::<i64>())
-                ),
-                fmt_disp(st.reconciliation.trading_pnl_subfils),
-                fmt_disp(st.reconciliation.card_personal_outflows_subfils),
-                if pos_list.is_empty() {
-                    "None synced yet".to_string()
-                } else {
-                    pos_list.join(", ")
-                },
-                st.zakat.nisab_standard,
-                st.zakat.hawl_day,
-                fmt_disp(st.zakat.zakat_due_lunar_subfils),
-                fmt_disp(st.zakat.purification_owed_subfils),
-            )
-        } else {
-            format!(
-                "{clock_context}\nUser: {user_label} | Currency: {}\n{authority_line}",
-                profile.display_currency
-            )
-        };
+        let turn_state =
+            render_scoped_turn_state(snap, ui_ctx, redacted_message, ledger, disp_rate);
 
-        // Keep `shariah_context` static across turns so llama-server's KV cache is NEVER invalidated
-        // on follow-ups; any coin specifically named in the current turn is attached to the final user turn.
+        // Extract any coins specifically named in the current turn for Shariah verification
         let mut mentioned_shariah: Vec<String> = Vec::new();
-        let shariah_context = if let Some(au) = &audit {
+        if let Some(au) = &audit {
             let msg_upper = redacted_message.to_ascii_uppercase();
             for t in &au.tokens {
                 let base = t.symbol.trim_end_matches("USDT");
@@ -1789,81 +2203,9 @@ impl BrainEngine {
                     mentioned_shariah.push(format!("{}={}", t.symbol, t.consensus));
                 }
             }
-            let greens: Vec<String> = au
-                .tokens
-                .iter()
-                .filter(|t| t.consensus == "GREEN")
-                .take(8)
-                .map(|t| t.symbol.clone())
-                .collect();
-            let reds: Vec<String> = au
-                .tokens
-                .iter()
-                .filter(|t| t.consensus == "RED")
-                .take(8)
-                .map(|t| t.symbol.clone())
-                .collect();
-            format!(
-                "GREEN: [{}]; RED: [{}].",
-                greens.join(", "),
-                reds.join(", ")
-            )
-        } else {
-            "1x Spot-Only Shariah screening active.".to_string()
-        };
-
-        let fmt_usd_disp = |usd: f64| -> String {
-            let val = usd * disp_rate;
-            format!("{:.2} {}", val, profile.display_currency)
-        };
-        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
-        let engine_context = {
-            let spot_str = SpotEngine::status(ledger, vault, usd_to_aed)
-                .ok()
-                .map(|st| {
-                    format!(
-                        "Spot Engine ({}, {}): equity={}, free_cash={}, cycles={}, orders={}, \
-                         open_positions={}, shariah_red_holdings={}, evo_gen={}, promoted={}, active_cooldowns=[{}].",
-                        st.account_environment,
-                        st.execution_state,
-                        fmt_usd_disp(st.account_equity_usd),
-                        fmt_usd_disp(st.free_cash_usd),
-                        st.cycles_completed,
-                        st.orders_executed,
-                        st.active_positions_count,
-                        st.held_red_count,
-                        st.evolution.generation,
-                        st.evolution.total_promotions,
-                        st.cooldown_symbols.join(", ")
-                    )
-                })
-                .unwrap_or_else(|| "Spot Engine standing by.".to_string());
-            let reg = self.jepa_regime_view();
-            let (j_gen, j_tr, _, j_oos, j_alpha, _, _, _, _, _, _) = self.jepa_weights_meta(ledger);
-            let latest_pm = ledger
-                .list_recent_jepa_episodes(1, true)
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .map(|ep| format!(" Latest causal post-mortem ({}): {}", ep.symbol, ep.plain_lesson))
-                .unwrap_or_default();
-            format!(
-                "{} | Aras JEPA-Core Gen {} ({}): Markov Regime={} (Trend {:.0}%, Range {:.0}%, Stress {:.0}%, ShiftRisk {:.0}%, OOS {:+}bps, Alpha {:+}bps).{}",
-                spot_str,
-                j_gen,
-                if j_tr { "verified" } else { "calibrating" },
-                reg.dominant_label,
-                reg.probabilities[0] * 100.0,
-                reg.probabilities[1] * 100.0,
-                reg.probabilities[2] * 100.0,
-                reg.transition_risk * 100.0,
-                j_oos,
-                j_alpha,
-                latest_pm
-            )
-        };
+        }
 
         // Fetch verified real-time Binance Spot quotes ONLY when the user asks about coin prices.
-        // Attached to the final user turn (NOT system_prompt) so prior-turn KV cache stays 100% hot!
         let price_syms = extract_price_query_symbols(redacted_message);
         let mut live_quotes_context = String::new();
         let mut fetched_live_quotes = false;
@@ -1879,7 +2221,8 @@ impl BrainEngine {
                     let formatted: Vec<String> = tickers
                         .iter()
                         .map(|t| {
-                            if profile.display_currency == "USD" || profile.display_currency == "USDT" {
+                            if profile.display_currency == "USD" || profile.display_currency == "USDT"
+                            {
                                 format!(
                                     "{}=${:.2} ({:+.2}% 24h)",
                                     t.symbol, t.price, t.change_24h_pct
@@ -1902,43 +2245,21 @@ impl BrainEngine {
                 }
             }
             if !fetched_live_quotes {
-                live_quotes_context = "Live Binance Spot Quotes: UNAVAILABLE right now (offline; do NOT guess any price).".to_string();
+                live_quotes_context =
+                    "Live Binance Spot Quotes: UNAVAILABLE right now (offline; do NOT guess any price)."
+                        .to_string();
             }
         }
 
-        let mem_items = ledger.list_user_memories(14).unwrap_or_default();
-        let personalization_ctx = if mem_items.is_empty() {
-            "No custom user habits recorded yet (adapts naturally over time).".to_string()
-        } else {
-            mem_items
-                .into_iter()
-                .map(|m| format!("{}: {}", m.key, m.value))
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-
-        // Concise, KV-cache-invariant system prompt (~260 tokens): static rules first, [LIVE_CONTEXT] at end.
-        let system_prompt = format!(
-            "You are Aras AI, the local personal assistant inside SBTA (a Halal 1x Spot crypto desktop app).\n\
-             Rules:\n\
-             - Reply naturally, directly, and concisely in 1 to 3 crisp sentences without em-dashes, adapting to any user preferences in Personalization.\n\
-             - Never repeat self-introductions unless asked who you are. Never end answers with repetitive filler offers (like \"Would you like to adjust your layout?\").\n\
-             - For short feedback or follow-ups (like \"i don't like it\" or \"why?\"), engage directly with the prior turn.\n\
-             - ZERO HALLUCINATION: Quote ONLY exact figures from [LIVE_CONTEXT] or [TURN_DATA]. Never invent prices, returns, or balances. If a quote is UNAVAILABLE or missing, say so honestly.\n\
-             - SHARIAH: Strictly 1x Spot ownership on Halal GREEN coins only. Refuse leverage, margin, shorting, futures, riba, and RED-listed coins clearly (citing both leverage and RED status when both apply) and suggest a compliant 1x Spot GREEN alternative.\n\n\
-             [LIVE_CONTEXT]\n\
-             {portfolio_context}\n\
-             {engine_context}\n\
-             Personalization: {personalization_ctx}\n\
-             Shariah: {shariah_context}\n\
-             [/LIVE_CONTEXT]"
-        );
+        // 100% STATIC system prompt (zero clock, zero balances, zero volatile counters!) so
+        // `sbta-infer`'s prompt KV-cache prefix stays warm across every single turn.
+        let system_prompt = STATIC_ARAS_SYSTEM_PROMPT.to_string();
 
         let raw_msgs = ledger.list_chat_messages().unwrap_or_default();
         let mut history_turns = build_clean_history(&raw_msgs, redacted_message);
 
-        // Attach per-turn verified lookups to ONLY the final user message (never stored in SQLite)
-        // so the system prompt + prior conversation prefix stays 100% KV-cached!
+        // Attach compact, UI-aware ephemeral `[TURN_STATE]` + `[TURN_DATA]` ONLY to the final
+        // `"user"` turn sent to the model (never persisted to SQLite).
         let mut turn_notes: Vec<String> = Vec::new();
         if !mentioned_shariah.is_empty() {
             turn_notes.push(format!("Shariah Check: {}", mentioned_shariah.join(", ")));
@@ -1946,9 +2267,12 @@ impl BrainEngine {
         if !live_quotes_context.is_empty() {
             turn_notes.push(live_quotes_context.clone());
         }
-        if !turn_notes.is_empty() {
-            if let Some((role, content)) = history_turns.last_mut() {
-                if role == "user" {
+        if let Some((role, content)) = history_turns.last_mut() {
+            if role == "user" {
+                content.push_str("\n\n[TURN_STATE]\n");
+                content.push_str(&turn_state);
+                content.push_str("\n[/TURN_STATE]");
+                if !turn_notes.is_empty() {
                     content.push_str("\n[TURN_DATA: ");
                     content.push_str(&turn_notes.join(" | "));
                     content.push(']');
@@ -1958,18 +2282,36 @@ impl BrainEngine {
 
         let is_greeting = is_casual_greeting(redacted_message);
         let is_conversational = is_greeting || is_short_conversational_followup(redacted_message);
-        let temperature = if is_conversational { 0.55 } else { 0.25 };
-        let audit_context = format!("{portfolio_context} {engine_context} {live_quotes_context}");
+        let temperature = if thinking_mode == ThinkingMode::Deep {
+            0.55
+        } else if is_conversational {
+            0.55
+        } else {
+            0.25
+        };
+
+        // Include both display-currency and raw USD figures in `audit_context` so grounded replies
+        // referencing either currency from `[TURN_STATE]` pass zero-hallucination checks cleanly.
+        let raw_usd_audit = format!(
+            "${:.2} ${:.2} ${:.2} ${:.2} ${:.2} ${:.2}",
+            snap.equity_usd,
+            snap.free_cash_usd,
+            snap.spot_pnl_usd,
+            snap.card_outflows_usd,
+            snap.zakat_due_usd,
+            snap.purification_owed_usd
+        );
+        let audit_context = format!("{turn_state} {live_quotes_context} {raw_usd_audit}");
 
         PreparedChatTurn::Llm(PreparedLlmTurn {
             system_prompt,
             history_turns,
             audit_context,
-            has_live_prices: !positions.is_empty() || fetched_live_quotes,
+            has_live_prices: !snap.positions.is_empty() || fetched_live_quotes,
             is_greeting,
             temperature,
             user_name: profile.user_name,
-            portfolio_context,
+            portfolio_context: turn_state,
         })
     }
 
@@ -2353,6 +2695,277 @@ impl BrainEngine {
             .map(|(p, _)| p)
     }
 }
+
+/// Renders a compact, scoped ephemeral `[TURN_STATE]` block (~260-380 tokens) attached ONLY to
+/// the final user message sent to the local LLM (never persisted to SQLite), keeping the
+/// system prompt 100% static so prompt KV-cache reuse stays hot across turns.
+pub fn render_scoped_turn_state(
+    snap: &LiveBrainContext,
+    ui_ctx: Option<&UiContextHint>,
+    user_message: &str,
+    ledger: &LedgerDb,
+    disp_rate: f64,
+) -> String {
+    let cur = if snap.display_currency.is_empty() {
+        "USD"
+    } else {
+        snap.display_currency.as_str()
+    };
+    let fmt_cur = |usd: f64| -> String { format!("{:.2} {cur}", usd * disp_rate) };
+    let now_local = Local::now();
+
+    let mut lines: Vec<String> = Vec::with_capacity(14);
+    let ui_line = if let Some(u) = ui_ctx {
+        let mut parts = Vec::new();
+        if !u.active_page.is_empty() {
+            parts.push(format!("page={}", u.active_page));
+        }
+        if !u.active_account_tab.is_empty() && u.active_page == "account" {
+            parts.push(format!("tab={}", u.active_account_tab));
+        }
+        if let Some(ref sym) = u.selected_symbol {
+            if !sym.trim().is_empty() {
+                parts.push(format!("open_coin={}", sym.trim().to_ascii_uppercase()));
+            }
+        }
+        if u.setup_wizard_open {
+            parts.push("setup_wizard=open".to_string());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" | UI: {}", parts.join(", "))
+        }
+    } else {
+        String::new()
+    };
+
+    lines.push(format!(
+        "Clock: {} ({}) | User: {} | Env: {} ({}) | Mode: {} ({}) | AI Brain: {}{}",
+        now_local.format("%Y-%m-%d %H:%M"),
+        now_local.format("%Z"),
+        if snap.user_name.is_empty() { "user" } else { snap.user_name.as_str() },
+        if snap.account_environment == "live" { "Live Binance Spot" } else { "Binance Testnet" },
+        if snap.has_matching_key { "Key Verified" } else { "Explore Mode" },
+        snap.ai_mode,
+        if snap.bot_paused { "Paused" } else { "Active" },
+        snap.active_ai_model_title,
+        ui_line
+    ));
+
+    lines.push(format!(
+        "Portfolio: Equity {} | FreeCash {} | SpotPnL {} | Outflows {} | Discrepancy {} AED | Limits: MaxCoin {:.1}%, Reserve {:.1}%, DailyStop {:.1}%, MaxDD {:.1}% (ActiveDD {:.2}%, HistMaxDD {:.2}%) | Zakat: {} Hawl {}/354 Due {} Purif {}",
+        fmt_cur(snap.equity_usd),
+        fmt_cur(snap.free_cash_usd),
+        fmt_cur(snap.spot_pnl_usd),
+        fmt_cur(snap.card_outflows_usd),
+        snap.discrepancy_aed,
+        snap.active_max_coin_pct,
+        snap.active_reserve_floor_pct,
+        snap.active_daily_loss_stop_pct,
+        snap.active_drawdown_pause_pct,
+        snap.active_drawdown_pct,
+        snap.max_drawdown_pct,
+        snap.nisab_standard,
+        snap.hawl_day,
+        fmt_cur(snap.zakat_due_usd),
+        fmt_cur(snap.purification_owed_usd),
+    ));
+
+    let mut health_parts = vec![format!(
+        "TradableRED={} DustOrQuarantinedRED={}",
+        snap.tradable_held_red_count, snap.quarantined_or_dust_red_count
+    )];
+    if snap.pending_outflow_usd > 0.01 || snap.pending_inflow_usd > 0.01 {
+        health_parts.push(format!(
+            "PendingGapOut={} PendingGapIn={}",
+            fmt_cur(snap.pending_outflow_usd),
+            fmt_cur(snap.pending_inflow_usd)
+        ));
+    } else {
+        health_parts.push("BalanceGaps=None(0.00)".to_string());
+    }
+    if !snap.recent_unwinds.is_empty() {
+        health_parts.push(format!(
+            "RecentInternalUnwinds=[{}]",
+            snap.recent_unwinds.iter().take(2).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    if !snap.ip_current.is_empty() {
+        health_parts.push(format!(
+            "IPWatch={}({}{})",
+            snap.ip_current,
+            if snap.ip_needs_binance_update { "UPDATE_BINANCE_NEEDED" } else { "stable" },
+            if snap.ip_telegram_connected { ",TelegramReady" } else { "" }
+        ));
+    }
+    lines.push(format!("Health: {}", health_parts.join(" | ")));
+
+    lines.push(format!(
+        "JEPA Gen {} ({}, eps {}/{}): Regime={} [Trend {:.0}%, Range {:.0}%, Stress {:.0}%, PostShock {:.0}%, FlipRisk {:.0}%] | OOS {:+}bps Alpha {:+}bps p_holm={:.3} RMSE={:.0}bps MSE={:.3} | CMM: {} ({} coins)",
+        snap.jepa_generation,
+        if snap.jepa_trained { "verified" } else { "calibrating" },
+        snap.jepa_episodes_resolved,
+        snap.jepa_episodes_total,
+        snap.regime_label,
+        snap.regime_probs[0] * 100.0,
+        snap.regime_probs[1] * 100.0,
+        snap.regime_probs[2] * 100.0,
+        snap.regime_probs[3] * 100.0,
+        snap.regime_transition_risk * 100.0,
+        snap.jepa_oos_net_bps,
+        snap.jepa_skill_alpha_bps,
+        snap.jepa_p_holm,
+        snap.jepa_live_rmse_bps,
+        snap.jepa_latent_mse,
+        if snap.cmm_trained { "active" } else { "standby" },
+        snap.cmm_tracked_symbols
+    ));
+
+    if !snap.active_hypotheses.is_empty() {
+        lines.push(format!(
+            "ActiveHypotheses: {}",
+            snap.active_hypotheses.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+        ));
+    }
+
+    let mut focus_syms: Vec<String> = Vec::new();
+    let mut focus_set: HashSet<String> = HashSet::new();
+    let mut add_focus = |raw: &str| {
+        let up = raw.trim().to_ascii_uppercase();
+        if up.is_empty() {
+            return;
+        }
+        let norm = if up.ends_with("USDT") { up } else { format!("{up}USDT") };
+        if focus_set.insert(norm.clone()) {
+            focus_syms.push(norm);
+        }
+    };
+    if let Some(sel) = ui_ctx.and_then(|u| u.selected_symbol.as_deref()) {
+        add_focus(sel);
+    }
+    let audit = ledger.get_shariah_audit().ok();
+    let msg_upper = user_message.to_ascii_uppercase();
+    let tokens_set: HashSet<&str> = msg_upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2 && w.len() <= 12)
+        .collect();
+    if let Some(ref au) = audit {
+        for t in &au.tokens {
+            let base = t.symbol.trim_end_matches("USDT");
+            if tokens_set.contains(t.symbol.as_str()) || tokens_set.contains(base) {
+                add_focus(&t.symbol);
+            }
+        }
+    }
+    for p in &snap.positions {
+        let base = p.symbol.trim_end_matches("USDT");
+        if tokens_set.contains(p.symbol.as_str()) || tokens_set.contains(base) {
+            add_focus(&p.symbol);
+        }
+    }
+
+    for sym in focus_syms.iter().take(4) {
+        let mut details = Vec::new();
+        if let Some(ref au) = audit {
+            if let Some(t) = au.tokens.iter().find(|t| t.symbol.eq_ignore_ascii_case(sym)) {
+                details.push(format!("Shariah={}", t.consensus));
+            }
+        }
+        if let Some(pos) = snap.positions.iter().find(|p| &p.symbol == sym) {
+            details.push(format!(
+                "Held={} val={} entry=${:.4} uPnL={:+.2}% alloc={:.1}% src={} SL={}bp TP={}bp",
+                pos.qty_fmt,
+                fmt_cur(pos.value_usd),
+                pos.avg_entry_usd,
+                pos.unrealized_pnl_pct,
+                pos.alloc_pct,
+                pos.algo_family,
+                pos.stop_loss_bps,
+                pos.take_profit_bps
+            ));
+        }
+        if let Some(jdec) = snap.jepa_decisions.get(sym) {
+            let top_br: Vec<String> = jdec
+                .branches
+                .iter()
+                .take(3)
+                .map(|b| format!("{}:{}({:+}bp)", b.action, b.horizon_label, b.bellman_score_bps))
+                .collect();
+            details.push(format!(
+                "JEPA={}({}) edge={:+}bp ntz={} branches=[{}]",
+                jdec.chosen_action.code(),
+                jdec.chosen_horizon_label,
+                jdec.bellman_edge_bps,
+                jdec.blocked_by_no_trade_zone,
+                top_br.join(",")
+            ));
+        }
+        if let Some(cs) = snap.cmm_signals.get(sym) {
+            details.push(format!(
+                "CMM(bull={:.0}%,riskOff={:.0}%,conv={:+.2},sink={:.0}%)",
+                cs.bull_edge_prob * 100.0,
+                cs.risk_off_score * 100.0,
+                cs.conviction,
+                cs.sink_attention_share * 100.0
+            ));
+        }
+        if let Some(blk) = snap.cycle_blocks.get(sym) {
+            details.push(format!("BlockReason={blk}"));
+        }
+        if !details.is_empty() {
+            lines.push(format!("FocusCoin {sym}: {}", details.join(" | ")));
+        }
+    }
+
+    if let Some(global_blk) = snap.cycle_blocks.get("_GLOBAL") {
+        lines.push(format!("EngineGate: {global_blk}"));
+    }
+
+    if !snap.positions.is_empty() {
+        let top_p: Vec<String> = snap
+            .positions
+            .iter()
+            .take(5)
+            .map(|p| format!("{}({},{:+.1}%,{})", p.symbol, fmt_cur(p.value_usd), p.unrealized_pnl_pct, p.halal_status))
+            .collect();
+        lines.push(format!("TopHoldings({} total): {}", snap.positions.len(), top_p.join(", ")));
+    }
+    if !snap.recent_decisions.is_empty() {
+        lines.push(format!(
+            "RecentDecisions: {}",
+            snap.recent_decisions.iter().take(4).cloned().collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    if !snap.recent_post_mortems.is_empty() {
+        lines.push(format!(
+            "RecentLessons: {}",
+            snap.recent_post_mortems.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    if !snap.recent_news.is_empty() {
+        lines.push(format!(
+            "NewsRadar: {}",
+            snap.recent_news.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    let mems = ledger.list_user_memories(8).unwrap_or_default();
+    if !mems.is_empty() {
+        let mem_s: Vec<String> = mems.into_iter().map(|m| format!("{}: {}", m.key, m.value)).collect();
+        lines.push(format!("UserPreferences: {}", mem_s.join(" | ")));
+    }
+
+    lines.join("\n")
+}
+
+pub const STATIC_ARAS_SYSTEM_PROMPT: &str = "You are Aras AI, the local personal assistant inside SBTA (a Halal 1x Spot crypto desktop app).\n\
+Rules:\n\
+- Reply naturally, directly, and concisely in 1 to 4 crisp sentences without em-dashes, adapting to any user preferences in [TURN_STATE].\n\
+- Never repeat self-introductions unless asked who you are. Never end answers with repetitive filler offers.\n\
+- For short feedback or follow-ups (like \"i don't like it\" or \"why?\"), engage directly with the prior turn.\n\
+- FULL ECOSYSTEM AWARENESS: Read the live [TURN_STATE] attached to the user's message. It gives you real-time visibility into the user's active screen, open coin, balances, reconciliation health, recent Shariah unwinds, 4-state Aras JEPA regime & counterfactual branches, CMM Market Memory conviction, block reasons, IP Watch, and News Radar. Never ask the user to repeat details already present in [TURN_STATE].\n\
+- ZERO HALLUCINATION: Quote ONLY exact figures from [TURN_STATE] or [TURN_DATA]. Never invent prices, returns, or balances. If a quote is UNAVAILABLE or missing, say so honestly.\n\
+- SHARIAH: Strictly 1x Spot ownership on Halal GREEN coins only. Refuse leverage, margin, shorting, futures, riba, and RED-listed coins clearly (citing both leverage and RED status when both apply) and suggest a compliant 1x Spot GREEN alternative.";
 
 struct PreparedLlmTurn {
     system_prompt: String,
@@ -2980,6 +3593,88 @@ mod tests {
             (50.0..=62.0).contains(&clean_rmse),
             "aligned crypto episodes should hydrate near 50..62 bps, got {clean_rmse}"
         );
+    }
+
+    #[tokio::test]
+    async fn kv_cache_system_prompt_is_static_and_turn_state_carries_ecosystem_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "sbta_brain_eco_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ledger = LedgerDb::open(&dir.join("ledger.sqlite3")).expect("open ledger");
+        let vault = VaultManager::open_at(dir.join("vault")).expect("open vault");
+        let brain = BrainEngine::new();
+
+        let snap1 = LiveBrainContext {
+            seq: 1,
+            account_environment: "testnet".to_string(),
+            has_matching_key: true,
+            ai_mode: "autonomous".to_string(),
+            equity_usd: 10_000.0,
+            free_cash_usd: 4_000.0,
+            discrepancy_aed: "0.0000".to_string(),
+            regime_label: "Trend Expansion".to_string(),
+            regime_probs: [0.62, 0.21, 0.10, 0.07],
+            recent_unwinds: vec!["DOGEUSDT (SOLD, proceeds 500.00 AED, purif 0.00 AED)".to_string()],
+            active_ai_model_title: "Nanbeige 4.3 · 3B Reasoning".to_string(),
+            ..Default::default()
+        };
+        let mut snap2 = snap1.clone();
+        snap2.seq = 2;
+        snap2.equity_usd = 12_345.67;
+
+        let ui = UiContextHint {
+            active_page: "screening".to_string(),
+            selected_symbol: Some("ARUSDT".to_string()),
+            ..Default::default()
+        };
+
+        let turn1 = brain
+            .prepare_chat_turn(
+                "How is AR looking?",
+                false,
+                &[],
+                &ledger,
+                &vault,
+                Some(&ui),
+                ThinkingMode::Fast,
+                Some(&snap1),
+            )
+            .await;
+        let turn2 = brain
+            .prepare_chat_turn(
+                "What about my balance?",
+                false,
+                &[],
+                &ledger,
+                &vault,
+                Some(&ui),
+                ThinkingMode::Deep,
+                Some(&snap2),
+            )
+            .await;
+
+        let (sys1, h1) = match turn1 {
+            PreparedChatTurn::Llm(t) => (t.system_prompt, t.history_turns),
+            PreparedChatTurn::Immediate(_) => panic!("expected Llm turn1"),
+        };
+        let (sys2, h2) = match turn2 {
+            PreparedChatTurn::Llm(t) => (t.system_prompt, t.history_turns),
+            PreparedChatTurn::Immediate(_) => panic!("expected Llm turn2"),
+        };
+        assert_eq!(sys1, sys2, "system_prompt must be 100% byte-identical for KV cache hits");
+        assert!(!sys1.contains("10000") && !sys1.contains("12345"));
+        let last1 = &h1.last().expect("last user turn").1;
+        assert!(last1.contains("[TURN_STATE]"));
+        assert!(last1.contains("open_coin=ARUSDT"));
+        assert!(last1.contains("PostShock 7%"));
+        assert!(last1.contains("RecentInternalUnwinds=[DOGEUSDT"));
+        let last2 = &h2.last().expect("last user turn 2").1;
+        assert!(last2.contains("12345.67"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

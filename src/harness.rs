@@ -11,29 +11,113 @@
 //! - Exact microsecond prefill/decode tok/s, TTFT, and live RSS MB telemetry
 //! - Strict memory isolation (`#![forbid(unsafe_code)]`, zero `.unwrap()`, zero Vault keys exposed)
 
+use crate::ledger::LedgerDb;
 use crate::system_guard::configure_no_window;
 use crate::vault::VaultManager;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 
 const MODEL_CANDIDATES: &[&str] = &[
+    "Nanbeige4.3-3B-Q4_K_M.gguf",
+    "Nanbeige4.3-3B-Q6_K.gguf",
+    "Aras-AI-4B-Q4_K_M.gguf",
     "aras-ai-4b-q4_k_m.gguf",
     "Qwen3-4B-Q4_K_M.gguf",
-    "Aras-AI-4B-Q4_K_M.gguf",
     "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
 ];
-pub const DEFAULT_MODEL_FILENAME: &str = "aras-ai-4b-q4_k_m.gguf";
+pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
 pub const DEFAULT_MODEL_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf";
+pub const ARAS_4B_DOWNLOAD_URL: &str =
     "https://shariah.proaras.app/downloads/aras-ai-4b-q4_k_m.gguf";
+pub const NANBEIGE_HQ_DOWNLOAD_URL: &str =
+    "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf";
 const LORA_CANDIDATES: &[&str] = &["aras-ai-lora.gguf"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingMode {
+    Fast,
+    Deep,
+}
+
+impl Default for ThinkingMode {
+    fn default() -> Self {
+        Self::Fast
+    }
+}
+
+impl ThinkingMode {
+    pub fn from_opt_str(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("deep" | "thinking" | "reason" | "reasoning") => Self::Deep,
+            _ => Self::Fast,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum StreamChunk {
+    Answer(String),
+    Thinking(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GgufHeaderMeta {
+    pub version: u32,
+    pub architecture: String,
+    pub name: String,
+    pub num_loops: u32,
+    pub file_type: u32,
+    pub file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalAiModelCard {
+    pub id: String,
+    pub display_title: String,
+    pub display_subtitle: String,
+    pub approx_size_label: String,
+    pub installed: bool,
+    pub active: bool,
+    pub recommended: bool,
+    pub supports_thinking: bool,
+    pub size_bytes: u64,
+    pub downloading: bool,
+    pub download_progress_pct: f64,
+    #[serde(skip_serializing)]
+    pub resolved_path: Option<PathBuf>,
+    #[serde(skip_serializing)]
+    pub download_url: String,
+    #[serde(skip_serializing)]
+    pub target_filename: String,
+    #[serde(skip_serializing)]
+    pub kv_k: String,
+    #[serde(skip_serializing)]
+    pub kv_v: String,
+    #[serde(skip_serializing)]
+    pub default_temp: f64,
+    #[serde(skip_serializing)]
+    pub default_top_p: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessModelCatalogResponse {
+    pub active_model_id: String,
+    pub active_display_title: String,
+    pub thinking_supported: bool,
+    pub infer_binary_present: bool,
+    pub downloading_model_id: Option<String>,
+    pub models: Vec<LocalAiModelCard>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharedInferEndpoint {
@@ -248,6 +332,8 @@ struct LastTimings {
 #[derive(Debug, Clone, Default)]
 struct ModelDownloadProgress {
     downloading: bool,
+    model_id: String,
+    target_filename: String,
     downloaded_bytes: u64,
     total_bytes: u64,
     last_error: String,
@@ -255,6 +341,7 @@ struct ModelDownloadProgress {
 
 pub struct QwenHarness {
     worker: Mutex<Option<WorkerHandle>>,
+    active_model_override: RwLock<Option<String>>,
     spawn_gate: AsyncMutex<()>,
     infer_slot: Arc<Semaphore>,
     interactive_waiters: Arc<AtomicUsize>,
@@ -325,6 +412,7 @@ impl QwenHarness {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             worker: Mutex::new(None),
+            active_model_override: RwLock::new(None),
             spawn_gate: AsyncMutex::new(()),
             infer_slot: Arc::new(Semaphore::new(1)),
             interactive_waiters: Arc::new(AtomicUsize::new(0)),
@@ -332,6 +420,16 @@ impl QwenHarness {
             model_dl: Arc::new(Mutex::new(ModelDownloadProgress::default())),
             download_cancel: Arc::new(AtomicBool::new(false)),
             http,
+        }
+    }
+
+    pub fn hydrate_active_model_id(&self, model_id: &str) {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut w) = self.active_model_override.write() {
+            *w = Some(trimmed.to_string());
         }
     }
 
@@ -467,17 +565,22 @@ impl QwenHarness {
     }
 
     pub fn model_setup_status(&self) -> ModelSetupStatus {
-        let model_path_opt = Self::resolve_model_path();
+        let model_path_opt = self.resolve_active_model_path();
         let infer_binary_present = Self::resolve_infer_binary().is_some();
         let model_present = model_path_opt.is_some();
         let target_dir = Self::primary_models_dir();
-        let part_path = target_dir.join(format!("{DEFAULT_MODEL_FILENAME}.part"));
-        let part_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let dl = self
             .model_dl
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let part_fname = if dl.target_filename.is_empty() {
+            DEFAULT_MODEL_FILENAME
+        } else {
+            dl.target_filename.as_str()
+        };
+        let part_path = target_dir.join(format!("{part_fname}.part"));
+        let part_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let downloaded_bytes = if dl.downloading {
             dl.downloaded_bytes
         } else if model_present {
@@ -489,12 +592,20 @@ impl QwenHarness {
         } else {
             part_bytes
         };
-        let total_bytes = if model_present {
+        let total_bytes = if dl.downloading {
+            dl.total_bytes
+        } else if model_present {
             downloaded_bytes
         } else {
             dl.total_bytes
         };
-        let progress_pct = if model_present {
+        let progress_pct = if dl.downloading {
+            if total_bytes > 0 {
+                ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9)
+            } else {
+                0.0
+            }
+        } else if model_present {
             100.0
         } else if total_bytes > 0 {
             ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9)
@@ -533,13 +644,59 @@ impl QwenHarness {
     }
 
     pub fn start_model_download(&self, url_override: Option<String>) -> ModelSetupStatus {
-        if Self::resolve_model_path().is_some() {
+        self.start_model_download_for(None, url_override)
+    }
+
+    pub fn start_model_download_for(
+        &self,
+        model_id: Option<&str>,
+        url_override: Option<String>,
+    ) -> ModelSetupStatus {
+        let catalog = self.list_local_models();
+        let chosen = model_id
+            .map(|id| id.trim().to_ascii_lowercase())
+            .and_then(|id| catalog.models.iter().find(|m| m.id == id).cloned())
+            .or_else(|| catalog.models.iter().find(|m| !m.installed).cloned())
+            .unwrap_or_else(|| LocalAiModelCard {
+                id: "nanbeige-4.3-3b".to_string(),
+                display_title: "Nanbeige 4.3 · 3B Reasoning".to_string(),
+                display_subtitle: String::new(),
+                approx_size_label: "2.6 GB".to_string(),
+                installed: false,
+                active: false,
+                recommended: true,
+                supports_thinking: true,
+                size_bytes: 0,
+                downloading: false,
+                download_progress_pct: 0.0,
+                resolved_path: None,
+                download_url: DEFAULT_MODEL_DOWNLOAD_URL.to_string(),
+                target_filename: DEFAULT_MODEL_FILENAME.to_string(),
+                kv_k: "q5_1".to_string(),
+                kv_v: "q5_1".to_string(),
+                default_temp: 0.6,
+                default_top_p: 0.95,
+            });
+        if chosen.installed && model_id.is_none() {
             return self.model_setup_status();
         }
         let target_dir = Self::primary_models_dir();
+        let target_filename = if chosen.target_filename.is_empty() {
+            DEFAULT_MODEL_FILENAME.to_string()
+        } else {
+            chosen.target_filename.clone()
+        };
+        let target_id = chosen.id.clone();
         let url = url_override
             .map(|s| s.trim().to_string())
             .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .or_else(|| {
+                if !chosen.download_url.is_empty() {
+                    Some(chosen.download_url.clone())
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 std::env::var("SBTA_MODEL_DOWNLOAD_URL")
                     .ok()
@@ -557,14 +714,18 @@ impl QwenHarness {
             }
             self.download_cancel.store(false, Ordering::SeqCst);
             g.downloading = true;
+            g.model_id = target_id;
+            g.target_filename = target_filename.clone();
+            g.downloaded_bytes = 0;
+            g.total_bytes = 0;
             g.last_error.clear();
         }
 
         let dl_state = Arc::clone(&self.model_dl);
         let cancel_flag = Arc::clone(&self.download_cancel);
         tokio::spawn(async move {
-            let final_path = target_dir.join(DEFAULT_MODEL_FILENAME);
-            let part_path = target_dir.join(format!("{DEFAULT_MODEL_FILENAME}.part"));
+            let final_path = target_dir.join(&target_filename);
+            let part_path = target_dir.join(format!("{target_filename}.part"));
             let res: Result<(), String> = async {
                 fs::create_dir_all(&target_dir).map_err(|e| {
                     format!(
@@ -760,7 +921,362 @@ impl QwenHarness {
                 }
             }
         }
+        for dir in &search_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("gguf"))
+                            .unwrap_or(false)
+                        && !p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|n| n.to_ascii_lowercase().contains("lora"))
+                            .unwrap_or(false)
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+        }
         None
+    }
+
+    pub fn list_local_models(&self) -> HarnessModelCatalogResponse {
+        let search_dirs = Self::model_search_dirs();
+        let find_any = |names: &[&str]| -> Option<PathBuf> {
+            for fname in names {
+                for dir in &search_dirs {
+                    let p = dir.join(fname);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+        let dl = self
+            .model_dl
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let dl_pct = if dl.downloading && dl.total_bytes > 0 {
+            round1(((dl.downloaded_bytes as f64 / dl.total_bytes as f64) * 100.0).clamp(0.0, 99.9))
+        } else {
+            0.0
+        };
+
+        let mut known_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut models: Vec<LocalAiModelCard> = Vec::new();
+        let defs: [(&str, &str, &str, &str, &[&str], &str, &str, &str, bool, f64, f64); 4] = [
+            (
+                "nanbeige-4.3-3b",
+                "Nanbeige 4.3 · 3B Reasoning",
+                "High-intelligence private reasoning brain with Quick Reply and Deep Analysis modes.",
+                "2.6 GB",
+                &["Nanbeige4.3-3B-Q4_K_M.gguf"],
+                DEFAULT_MODEL_DOWNLOAD_URL,
+                "q5_1",
+                "q5_1",
+                true,
+                0.60,
+                0.95,
+            ),
+            (
+                "aras-ai-4b",
+                "Aras AI · 4B Halal Finance",
+                "Domain-tuned private Spot, Shariah screening, and Zakat companion.",
+                "2.5 GB",
+                &["Aras-AI-4B-Q4_K_M.gguf", "aras-ai-4b-q4_k_m.gguf"],
+                ARAS_4B_DOWNLOAD_URL,
+                "q4_0",
+                "q4_0",
+                false,
+                0.45,
+                0.90,
+            ),
+            (
+                "nanbeige-4.3-3b-hq",
+                "Nanbeige 4.3 · 3B Extended Precision",
+                "Extended precision private reasoning brain for computers with 16 GB+ memory.",
+                "3.5 GB",
+                &["Nanbeige4.3-3B-Q6_K.gguf"],
+                NANBEIGE_HQ_DOWNLOAD_URL,
+                "q8_0",
+                "q5_1",
+                false,
+                0.60,
+                0.95,
+            ),
+            (
+                "qwen3-4b",
+                "Standard Companion · 4B",
+                "General-purpose private on-device conversational assistant.",
+                "2.5 GB",
+                &["Qwen3-4B-Q4_K_M.gguf"],
+                "",
+                "q4_0",
+                "q4_0",
+                false,
+                0.45,
+                0.85,
+            ),
+        ];
+
+        for (id, title, sub, approx, names, url, kv_k, kv_v, rec, temp, top_p) in defs {
+            let found = find_any(names);
+            let size_bytes = found
+                .as_ref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if let Some(ref p) = found {
+                known_paths.insert(canonical_string(p));
+            }
+            let installed = found.is_some();
+            if id == "qwen3-4b" && !installed {
+                continue;
+            }
+            let is_dl = dl.downloading && dl.model_id == id;
+            models.push(LocalAiModelCard {
+                id: id.to_string(),
+                display_title: title.to_string(),
+                display_subtitle: sub.to_string(),
+                approx_size_label: approx.to_string(),
+                installed,
+                active: false,
+                recommended: rec,
+                supports_thinking: true,
+                size_bytes,
+                downloading: is_dl,
+                download_progress_pct: if is_dl {
+                    dl_pct
+                } else if installed {
+                    100.0
+                } else {
+                    0.0
+                },
+                resolved_path: found,
+                download_url: url.to_string(),
+                target_filename: names[0].to_string(),
+                kv_k: kv_k.to_string(),
+                kv_v: kv_v.to_string(),
+                default_temp: temp,
+                default_top_p: top_p,
+            });
+        }
+
+        // Auto-discover any extra local GGUFs dropped into the models folder
+        for dir in &search_dirs {
+            let Ok(rd) = fs::read_dir(dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let is_gguf = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("gguf"))
+                    .unwrap_or(false);
+                if !is_gguf {
+                    continue;
+                }
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if fname.to_ascii_lowercase().contains("lora") {
+                    continue;
+                }
+                let canon = canonical_string(&p);
+                if known_paths.contains(&canon) {
+                    continue;
+                }
+                known_paths.insert(canon);
+                let meta = inspect_gguf_header(&p);
+                let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let gb = (size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                let id_slug: String = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom-model")
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let is_nanbeige = meta
+                    .as_ref()
+                    .map(|m| m.architecture.eq_ignore_ascii_case("nanbeige"))
+                    .unwrap_or(false);
+                let clean_name = meta
+                    .as_ref()
+                    .map(|m| m.name.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Custom Local Brain".to_string());
+                models.push(LocalAiModelCard {
+                    id: format!("local-{id_slug}"),
+                    display_title: clean_name,
+                    display_subtitle: "Custom private on-device model detected on this computer."
+                        .to_string(),
+                    approx_size_label: format!("{gb:.1} GB"),
+                    installed: true,
+                    active: false,
+                    recommended: false,
+                    supports_thinking: is_nanbeige
+                        || meta
+                            .as_ref()
+                            .map(|m| m.architecture.eq_ignore_ascii_case("qwen3"))
+                            .unwrap_or(false),
+                    size_bytes,
+                    downloading: false,
+                    download_progress_pct: 100.0,
+                    resolved_path: Some(p),
+                    download_url: String::new(),
+                    target_filename: fname,
+                    kv_k: if is_nanbeige { "q8_0" } else { "q4_0" }.to_string(),
+                    kv_v: if is_nanbeige { "q5_1" } else { "q4_0" }.to_string(),
+                    default_temp: if is_nanbeige { 0.60 } else { 0.45 },
+                    default_top_p: if is_nanbeige { 0.95 } else { 0.90 },
+                });
+            }
+        }
+
+        let override_id = self
+            .active_model_override
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let env_path = std::env::var("SBTA_MODEL_PATH")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| p.is_file());
+
+        let mut active_idx: Option<usize> = None;
+        if let Some(ref oid) = override_id {
+            active_idx = models
+                .iter()
+                .position(|m| m.installed && m.id.eq_ignore_ascii_case(oid));
+        }
+        if active_idx.is_none() {
+            if let Some(ref ep) = env_path {
+                let ec = canonical_string(ep);
+                active_idx = models.iter().position(|m| {
+                    m.resolved_path
+                        .as_ref()
+                        .map(|p| canonical_string(p) == ec)
+                        .unwrap_or(false)
+                });
+            }
+        }
+        if active_idx.is_none() {
+            active_idx = models.iter().position(|m| m.installed);
+        }
+
+        let mut active_model_id = String::new();
+        let mut active_display_title = "Aras AI (Offline)".to_string();
+        let mut thinking_supported = false;
+        if let Some(idx) = active_idx {
+            models[idx].active = true;
+            active_model_id = models[idx].id.clone();
+            active_display_title = models[idx].display_title.clone();
+            thinking_supported = models[idx].supports_thinking;
+        }
+
+        HarnessModelCatalogResponse {
+            active_model_id,
+            active_display_title,
+            thinking_supported,
+            infer_binary_present: Self::resolve_infer_binary().is_some(),
+            downloading_model_id: if dl.downloading && !dl.model_id.is_empty() {
+                Some(dl.model_id)
+            } else {
+                None
+            },
+            models,
+        }
+    }
+
+    pub fn resolve_active_model_card(&self) -> Option<LocalAiModelCard> {
+        let cat = self.list_local_models();
+        cat.models.into_iter().find(|m| m.active && m.installed)
+    }
+
+    pub fn resolve_active_model_path(&self) -> Option<PathBuf> {
+        if let Some(card) = self.resolve_active_model_card() {
+            if let Some(p) = card.resolved_path {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        Self::resolve_model_path()
+    }
+
+    /// Zero-restart live hot-swap between installed local AI brains under `infer_slot` + `spawn_gate`.
+    pub async fn switch_active_model(
+        &self,
+        ledger: &LedgerDb,
+        target_id: &str,
+    ) -> Result<HarnessModelCatalogResponse, String> {
+        let target_norm = target_id.trim().to_ascii_lowercase();
+        let cat = self.list_local_models();
+        let target = cat
+            .models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&target_norm))
+            .ok_or_else(|| format!("Unknown local AI model '{target_id}'."))?
+            .clone();
+        if !target.installed || target.resolved_path.is_none() {
+            return Err(format!(
+                "{} is not downloaded on this computer yet. Download it first.",
+                target.display_title
+            ));
+        }
+
+        let _permit = self.acquire_slot(true).await?;
+        {
+            let _in_proc_guard = self.spawn_gate.lock().await;
+            let (primary_ep_path, _, _) = Self::resolve_endpoint_paths();
+            let _file_lock = acquire_spawn_lock(&primary_ep_path).await?;
+
+            ledger.set_meta("active_local_model_id", &target.id)?;
+            if let Ok(mut w) = self.active_model_override.write() {
+                *w = Some(target.id.clone());
+            }
+
+            {
+                if let Ok(mut guard) = self.worker.lock() {
+                    if let Some(prev) = guard.take() {
+                        match prev {
+                            WorkerHandle::Owned(mut old) => {
+                                let _ = old.child.kill();
+                                let _ = old.child.wait();
+                                remove_endpoint_if_pid_matches(&old.endpoint_path, old.pid);
+                            }
+                            WorkerHandle::Attached(att) => {
+                                terminate_sbta_infer_pid(att.pid);
+                                remove_endpoint_if_pid_matches(&att.endpoint_path, att.pid);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(stale) = read_endpoint_file(&primary_ep_path) {
+                if is_sbta_infer_pid_alive(stale.pid) {
+                    terminate_sbta_infer_pid(stale.pid);
+                }
+                let _ = fs::remove_file(&primary_ep_path);
+            }
+        }
+
+        let _ = self.ensure_ready().await?;
+        Ok(self.list_local_models())
     }
 
     pub fn resolve_lora_path() -> Option<PathBuf> {
@@ -875,10 +1391,15 @@ impl QwenHarness {
     /// Lazily attaches to an already-healthy shared `sbta-infer` worker or spawns a single
     /// shared loopback worker under a cross-process lockfile.
     pub async fn ensure_ready(&self) -> Result<(u16, u32, PathBuf, bool, usize), String> {
-        let model_path = Self::resolve_model_path().ok_or_else(|| {
-            "No local Aras AI model found. Download the Aras AI Brain Pack in Setup or Account."
-                .to_string()
-        })?;
+        let active_card = self.resolve_active_model_card();
+        let model_path = active_card
+            .as_ref()
+            .and_then(|c| c.resolved_path.clone())
+            .or_else(|| self.resolve_active_model_path())
+            .ok_or_else(|| {
+                "No local Aras AI model found. Download an On-Device AI Brain in Setup or Account."
+                    .to_string()
+            })?;
         let lora_path = Self::resolve_lora_path();
         let (primary_ep_path, readonly_shared_path, is_shared_default) =
             Self::resolve_endpoint_paths();
@@ -893,7 +1414,10 @@ impl QwenHarness {
                 if w.matches_model(&model_path, lora_path.as_deref()) && w.is_process_alive() {
                     Some(w.info())
                 } else {
-                    *guard = None;
+                    if let Some(WorkerHandle::Owned(mut old)) = guard.take() {
+                        let _ = old.child.kill();
+                        let _ = old.child.wait();
+                    }
                     None
                 }
             } else {
@@ -1014,12 +1538,26 @@ impl QwenHarness {
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .map(|v| v.clamp(1536, 8192))
-            .unwrap_or(3072);
+            .unwrap_or(4096);
         let idle_sleep_secs = std::env::var("SBTA_INFER_IDLE_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
             .map(|v| v.clamp(60, 86_400))
             .unwrap_or(600);
+
+        let (kv_k, kv_v) = active_card
+            .as_ref()
+            .map(|c| (c.kv_k.as_str(), c.kv_v.as_str()))
+            .unwrap_or_else(|| {
+                let is_nb = inspect_gguf_header(&model_path)
+                    .map(|m| m.architecture.eq_ignore_ascii_case("nanbeige"))
+                    .unwrap_or(false);
+                if is_nb {
+                    ("q5_1", "q5_1")
+                } else {
+                    ("q4_0", "q4_0")
+                }
+            });
 
         let mut cmd = Command::new(&bin);
         cmd.arg("-m")
@@ -1040,9 +1578,9 @@ impl QwenHarness {
                 "--ubatch-size",
                 "256",
                 "--cache-type-k",
-                "q4_0",
+                kv_k,
                 "--cache-type-v",
-                "q4_0",
+                kv_v,
                 "--flash-attn",
                 "on",
                 "--load-mode",
@@ -1055,8 +1593,11 @@ impl QwenHarness {
                 "--sleep-idle-seconds",
                 &idle_sleep_secs.to_string(),
                 "--no-webui",
-                "--reasoning-budget",
-                "0",
+                "--jinja",
+                "--reasoning",
+                "auto",
+                "--reasoning-format",
+                "deepseek",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1147,14 +1688,27 @@ impl QwenHarness {
 
         match self.ensure_ready().await {
             Ok((port, pid, model_path, lora_active, threads)) => {
-                let model_label = model_path
+                let active_card = self.resolve_active_model_card();
+                let model_label = active_card
+                    .as_ref()
+                    .map(|c| c.display_title.clone())
+                    .unwrap_or_else(|| {
+                        model_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Aras AI")
+                            .to_string()
+                    });
+                let stem_low = model_path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("Aras-AI")
-                    .to_string();
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 let mode = if lora_active {
                     "aras-ai-lora".to_string()
-                } else if model_label.starts_with("Aras-AI") {
+                } else if stem_low.contains("nanbeige") {
+                    "nanbeige-local-reasoning".to_string()
+                } else if stem_low.starts_with("aras-ai") {
                     "aras-ai-local".to_string()
                 } else {
                     "local-stock-instruct".to_string()
@@ -1217,20 +1771,33 @@ impl QwenHarness {
     ) -> Result<HarnessCompletion, String> {
         let _permit = self.acquire_slot(true).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let active_card = self.resolve_active_model_card();
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = active_card
+            .as_ref()
+            .map(|c| c.display_title.clone())
+            .unwrap_or_else(|| {
+                model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Aras AI")
+                    .to_string()
+            });
+        let top_p = active_card.as_ref().map(|c| c.default_top_p).unwrap_or(0.92);
+        let eff_temp = if enable_thinking {
+            active_card.as_ref().map(|c| c.default_temp).unwrap_or(0.60)
+        } else {
+            temperature
+        };
 
-        let payload = build_chat_payload(
+        let payload = build_chat_payload_v2(
             &model_label,
             system,
             history,
             max_tokens,
             enable_thinking,
-            temperature,
+            eff_temp,
+            top_p,
             false,
         );
         self.execute_completion(&url, pid, &model_label, &payload).await
@@ -1247,22 +1814,69 @@ impl QwenHarness {
         temperature: f64,
         delta_tx: mpsc::Sender<String>,
     ) -> Result<HarnessCompletion, String> {
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<StreamChunk>(64);
+        let fwd = tokio::spawn(async move {
+            while let Some(chunk) = chunk_rx.recv().await {
+                if let StreamChunk::Answer(s) = chunk {
+                    if delta_tx.send(s).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mode = if enable_thinking {
+            ThinkingMode::Deep
+        } else {
+            ThinkingMode::Fast
+        };
+        let res = self
+            .chat_complete_stream_v2(system, history, max_tokens, mode, temperature, chunk_tx)
+            .await;
+        let _ = fwd.await;
+        res
+    }
+
+    /// Streams both optional deep-reasoning deltas (`StreamChunk::Thinking`) and final answer deltas
+    /// (`StreamChunk::Answer`) with zero chain-of-thought leakage into the main reply.
+    pub async fn chat_complete_stream_v2(
+        &self,
+        system: &str,
+        history: &[(String, String)],
+        max_tokens: u32,
+        thinking_mode: ThinkingMode,
+        temperature: f64,
+        chunk_tx: mpsc::Sender<StreamChunk>,
+    ) -> Result<HarnessCompletion, String> {
         let _permit = self.acquire_slot(true).await?;
         let (port, pid, model_path, _, _) = self.ensure_ready().await?;
+        let active_card = self.resolve_active_model_card();
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-        let model_label = model_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Aras-AI-4B-Q4_K_M")
-            .to_string();
+        let model_label = active_card
+            .as_ref()
+            .map(|c| c.display_title.clone())
+            .unwrap_or_else(|| {
+                model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Aras AI")
+                    .to_string()
+            });
+        let enable_thinking = thinking_mode == ThinkingMode::Deep;
+        let top_p = active_card.as_ref().map(|c| c.default_top_p).unwrap_or(0.92);
+        let eff_temp = if enable_thinking {
+            active_card.as_ref().map(|c| c.default_temp).unwrap_or(0.60)
+        } else {
+            temperature
+        };
 
-        let payload = build_chat_payload(
+        let payload = build_chat_payload_v2(
             &model_label,
             system,
             history,
             max_tokens,
             enable_thinking,
-            temperature,
+            eff_temp,
+            top_p,
             true,
         );
 
@@ -1285,7 +1899,11 @@ impl QwenHarness {
 
         let mut line_buf = String::new();
         let mut utf8_carry: Vec<u8> = Vec::new();
-        let mut filter = StreamThinkFilter::new();
+        let mut filter = if enable_thinking {
+            StreamThinkFilter::new_with_prefill_guard()
+        } else {
+            StreamThinkFilter::new()
+        };
         let mut full_text = String::new();
         let mut first_token_ms: Option<f64> = None;
         let mut streamed_chunks: u64 = 0;
@@ -1335,11 +1953,25 @@ impl QwenHarness {
                     continue;
                 };
 
-                if let Some(delta_str) = val
+                let delta_obj = val
                     .get("choices")
                     .and_then(serde_json::Value::as_array)
                     .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
+                    .and_then(|c| c.get("delta"));
+
+                if enable_thinking {
+                    if let Some(reason_str) = delta_obj
+                        .and_then(|d| d.get("reasoning_content"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        if !reason_str.is_empty() {
+                            let clean_r = reason_str.replace('—', " - ");
+                            let _ = chunk_tx.send(StreamChunk::Thinking(clean_r)).await;
+                        }
+                    }
+                }
+
+                if let Some(delta_str) = delta_obj
                     .and_then(|d| d.get("content"))
                     .and_then(serde_json::Value::as_str)
                 {
@@ -1351,7 +1983,7 @@ impl QwenHarness {
                                 first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
                             }
                             full_text.push_str(&clean);
-                            let _ = delta_tx.send(clean).await;
+                            let _ = chunk_tx.send(StreamChunk::Answer(clean)).await;
                         }
                     }
                 }
@@ -1401,7 +2033,7 @@ impl QwenHarness {
                 first_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
             }
             full_text.push_str(&tail);
-            let _ = delta_tx.send(tail).await;
+            let _ = chunk_tx.send(StreamChunk::Answer(tail)).await;
         }
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1496,6 +2128,7 @@ impl QwenHarness {
                     "schema": schema
                 }
             },
+            "reasoning_budget": 0,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 { "role": "system", "content": system },
@@ -1559,6 +2192,7 @@ impl QwenHarness {
                     "schema": schema
                 }
             },
+            "reasoning_budget": 0,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 { "role": "system", "content": system },
@@ -1614,6 +2248,7 @@ impl QwenHarness {
                     "schema": schema
                 }
             },
+            "reasoning_budget": 0,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 { "role": "system", "content": system },
@@ -1676,6 +2311,7 @@ impl QwenHarness {
                     "schema": schema
                 }
             },
+            "reasoning_budget": 0,
             "chat_template_kwargs": { "enable_thinking": false },
             "messages": [
                 {
@@ -1832,6 +2468,7 @@ impl QwenHarness {
     }
 }
 
+#[cfg(test)]
 fn build_chat_payload(
     model_label: &str,
     system: &str,
@@ -1841,6 +2478,29 @@ fn build_chat_payload(
     temperature: f64,
     stream: bool,
 ) -> serde_json::Value {
+    build_chat_payload_v2(
+        model_label,
+        system,
+        history,
+        max_tokens,
+        enable_thinking,
+        temperature,
+        0.92,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chat_payload_v2(
+    model_label: &str,
+    system: &str,
+    history: &[(String, String)],
+    max_tokens: u32,
+    enable_thinking: bool,
+    temperature: f64,
+    top_p: f64,
+    stream: bool,
+) -> serde_json::Value {
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(serde_json::json!({ "role": "system", "content": system }));
     for (role, content) in history {
@@ -1848,18 +2508,23 @@ fn build_chat_payload(
         messages.push(serde_json::json!({ "role": r, "content": content }));
     }
 
+    let reasoning_budget: i32 = if enable_thinking { 1024 } else { 0 };
     let mut payload = serde_json::json!({
         "model": model_label,
         "stream": stream,
         "cache_prompt": true,
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "top_p": 0.85,
+        "top_p": top_p,
         "top_k": 20,
-        "repeat_penalty": 1.06,
+        "repeat_penalty": 1.05,
         "presence_penalty": 0.0,
         "frequency_penalty": 0.0,
-        "chat_template_kwargs": { "enable_thinking": enable_thinking },
+        "reasoning_budget": reasoning_budget,
+        "chat_template_kwargs": {
+            "enable_thinking": enable_thinking,
+            "preserve_thinking": false
+        },
         "messages": messages
     });
     if stream {
@@ -1877,6 +2542,7 @@ fn build_chat_payload(
 /// across arbitrary streaming token chunk boundaries.
 struct StreamThinkFilter {
     in_think: bool,
+    prefill_check_pending: bool,
     pending: String,
     emitted_any: bool,
 }
@@ -1885,6 +2551,18 @@ impl StreamThinkFilter {
     fn new() -> Self {
         Self {
             in_think: false,
+            prefill_check_pending: false,
+            pending: String::new(),
+            emitted_any: false,
+        }
+    }
+
+    /// Use when a chat template may have prefilled `<think>\n` in the prompt so any leading
+    /// text before an orphan `</think>` is held back and stripped if `</think>` arrives.
+    fn new_with_prefill_guard() -> Self {
+        Self {
+            in_think: false,
+            prefill_check_pending: true,
             pending: String::new(),
             emitted_any: false,
         }
@@ -1893,6 +2571,25 @@ impl StreamThinkFilter {
     fn push(&mut self, chunk: &str) -> String {
         self.pending.push_str(chunk);
         let mut out = String::new();
+
+        if self.prefill_check_pending {
+            if let Some(orphan_end) = self.pending.find("</think>") {
+                let has_open = self.pending[..orphan_end].contains("<think>");
+                if !has_open {
+                    self.pending.drain(..orphan_end + "</think>".len());
+                    self.prefill_check_pending = false;
+                } else {
+                    self.prefill_check_pending = false;
+                }
+            } else if self.pending.contains("<think>") {
+                self.prefill_check_pending = false;
+            } else if self.pending.len() < 4096 {
+                return String::new();
+            } else {
+                // Exceeded plausible prefilled thought without seeing `</think>` — release cleanly
+                self.prefill_check_pending = false;
+            }
+        }
 
         loop {
             if self.in_think {
@@ -1916,9 +2613,17 @@ impl StreamThinkFilter {
                 self.pending.drain(..start_idx + "<think>".len());
                 self.in_think = true;
                 out.push_str(&prefix);
+            } else if let Some(orphan_end) = self.pending.find("</think>") {
+                // Defense-in-depth for prefilled `<think>\n` templates (e.g. Nanbeige) if any
+                // closing tag appears without an opening tag: strip everything before `</think>`.
+                self.pending.drain(..orphan_end + "</think>".len());
+                if !self.emitted_any {
+                    out.clear();
+                }
             } else {
-                // Hold back any trailing prefix that could start "<think>"
-                let hold = trailing_tag_prefix_len(&self.pending, "<think>");
+                // Hold back any trailing prefix that could start "<think>" or "</think>"
+                let hold = trailing_tag_prefix_len(&self.pending, "<think>")
+                    .max(trailing_tag_prefix_len(&self.pending, "</think>"));
                 let emit_len = self.pending.len().saturating_sub(hold);
                 if emit_len > 0 {
                     out.push_str(&self.pending[..emit_len]);
@@ -2342,6 +3047,14 @@ fn terminate_sbta_infer_pid(pid: u32) {
 
 fn strip_think_tags(raw: &str) -> String {
     let mut s = raw.trim().to_string();
+    // Defense-in-depth: if a prefilled `<think>\n` template leaves an orphan closing `</think>`
+    // before any `<think>`, drop the pre-answer chain-of-thought cleanly.
+    if let Some(close_idx) = s.find("</think>") {
+        let has_earlier_open = s[..close_idx].contains("<think>");
+        if !has_earlier_open {
+            s.drain(..close_idx + "</think>".len());
+        }
+    }
     while let Some(start) = s.find("<think>") {
         if let Some(end_rel) = s[start..].find("</think>") {
             let end = start + end_rel + "</think>".len();
@@ -2352,6 +3065,157 @@ fn strip_think_tags(raw: &str) -> String {
         }
     }
     s.trim().to_string()
+}
+
+/// Safe, bounded pure-Rust GGUF v2/v3 header reader (`#![forbid(unsafe_code)]`).
+/// Reads at most the first 512 KB of a GGUF file to inspect `general.architecture`,
+/// `general.name`, `general.file_type`, and looped-transformer `nanbeige.num_loops`.
+pub fn inspect_gguf_header(path: &Path) -> Option<GgufHeaderMeta> {
+    let file_bytes = fs::metadata(path).ok()?.len();
+    let f = File::open(path).ok()?;
+    let mut r = BufReader::new(f.take(512 * 1024));
+
+    let read_u32 = |r: &mut BufReader<std::io::Take<File>>| -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut BufReader<std::io::Take<File>>| -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+    let read_str = |r: &mut BufReader<std::io::Take<File>>, max_len: usize| -> Option<String> {
+        let len = read_u64(r)? as usize;
+        if len > max_len {
+            let mut to_skip = len;
+            let mut scratch = [0u8; 4096];
+            while to_skip > 0 {
+                let n = to_skip.min(scratch.len());
+                r.read_exact(&mut scratch[..n]).ok()?;
+                to_skip -= n;
+            }
+            return Some(String::new());
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    };
+    let skip_bytes = |r: &mut BufReader<std::io::Take<File>>, mut n: usize| -> Option<()> {
+        let mut scratch = [0u8; 4096];
+        while n > 0 {
+            let k = n.min(scratch.len());
+            r.read_exact(&mut scratch[..k]).ok()?;
+            n -= k;
+        }
+        Some(())
+    };
+    let scalar_size = |vtype: u32| -> Option<usize> {
+        match vtype {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4 | 5 | 6 => Some(4),
+            10 | 11 | 12 => Some(8),
+            _ => None,
+        }
+    };
+
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != b"GGUF" {
+        return None;
+    }
+    let version = read_u32(&mut r)?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let _tensor_count = read_u64(&mut r)?;
+    let kv_count = read_u64(&mut r)?;
+
+    let mut architecture = String::new();
+    let mut name = String::new();
+    let mut num_loops: u32 = 1;
+    let mut file_type: u32 = 0;
+
+    let max_kv = kv_count.min(256);
+    for _ in 0..max_kv {
+        let key = match read_str(&mut r, 256) {
+            Some(k) => k,
+            None => break,
+        };
+        let vtype = match read_u32(&mut r) {
+            Some(t) => t,
+            None => break,
+        };
+        match vtype {
+            8 => {
+                let val = match read_str(&mut r, 4096) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if key == "general.architecture" {
+                    architecture = val;
+                } else if key == "general.name" {
+                    name = val;
+                }
+            }
+            4 | 5 => {
+                let Some(val) = read_u32(&mut r) else { break };
+                if key == "general.file_type" {
+                    file_type = val;
+                } else if key.ends_with(".num_loops") && val > 0 {
+                    num_loops = val;
+                }
+            }
+            9 => {
+                let Some(elem_type) = read_u32(&mut r) else { break };
+                let Some(arr_len) = read_u64(&mut r) else { break };
+                if arr_len > 200_000 {
+                    break;
+                }
+                if let Some(es) = scalar_size(elem_type) {
+                    if skip_bytes(&mut r, (arr_len as usize).saturating_mul(es)).is_none() {
+                        break;
+                    }
+                } else if elem_type == 8 {
+                    let mut ok = true;
+                    for _ in 0..arr_len {
+                        if read_str(&mut r, 4096).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            other => {
+                let Some(sz) = scalar_size(other) else { break };
+                if skip_bytes(&mut r, sz).is_none() {
+                    break;
+                }
+            }
+        }
+        if !architecture.is_empty()
+            && !name.is_empty()
+            && (!architecture.eq_ignore_ascii_case("nanbeige") || num_loops > 1)
+            && file_type > 0
+        {
+            break;
+        }
+    }
+
+    Some(GgufHeaderMeta {
+        version,
+        architecture,
+        name,
+        num_loops,
+        file_type,
+        file_bytes,
+    })
 }
 
 fn round1(v: f64) -> f64 {
@@ -2458,5 +3322,39 @@ mod tests {
         assert_eq!(p["cache_prompt"], true);
         assert_eq!(p["stream"], true);
         assert_eq!(p["stream_options"]["include_usage"], true);
+        assert_eq!(p["reasoning_budget"], 0);
+        let p_deep = build_chat_payload("Nanbeige", "Sys", &hist, 1200, true, 0.6, true);
+        assert_eq!(p_deep["reasoning_budget"], 1024);
+        assert_eq!(p_deep["chat_template_kwargs"]["enable_thinking"], true);
+    }
+
+    #[test]
+    fn strip_think_and_stream_filter_handle_orphan_closing_think_tag() {
+        let raw = "internal prefilled chain of thought</think>\nFinal clean Halal answer.";
+        assert_eq!(strip_think_tags(raw), "Final clean Halal answer.");
+
+        let mut f = StreamThinkFilter::new_with_prefill_guard();
+        let mut out = String::new();
+        for piece in ["step 1 thinking</th", "ink>\n\nClean reply."] {
+            out.push_str(&f.push(piece));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "Clean reply.");
+    }
+
+    #[test]
+    fn gguf_header_inspector_parses_nanbeige_and_rejects_bad_magic() {
+        let bad = std::env::temp_dir().join(format!("sbta_bad_gguf_{}.bin", rand::random::<u64>()));
+        let _ = fs::write(&bad, b"NOT_GGUF_HEADER_DATA");
+        assert!(inspect_gguf_header(&bad).is_none());
+        let _ = fs::remove_file(&bad);
+
+        let nb = Path::new("/data/SBTA/models/Nanbeige4.3-3B-Q4_K_M.gguf");
+        if nb.is_file() {
+            let meta = inspect_gguf_header(nb).expect("Nanbeige4.3-3B GGUF header must parse");
+            assert_eq!(meta.architecture, "nanbeige");
+            assert_eq!(meta.num_loops, 2);
+            assert!(meta.file_bytes > 2_000_000_000);
+        }
     }
 }

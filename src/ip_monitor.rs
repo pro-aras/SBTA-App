@@ -593,6 +593,9 @@ mod tests {
         assert!(validate_chat_id_against_bot(777001, "777001").is_err());
         assert!(validate_chat_id_against_bot(777001, "abc").is_err());
         assert!(validate_chat_id_against_bot(777001, "987654321").is_ok());
+        assert_eq!(mask_chat_id("987654321"), "****4321");
+        assert_eq!(mask_chat_id("1234"), "****");
+        assert_eq!(mask_chat_id(""), "");
     }
 
     #[test]
