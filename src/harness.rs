@@ -193,6 +193,8 @@ pub struct AmbientPulseJson {
     pub statement_insight: String,
     #[serde(default)]
     pub account_insight: String,
+    #[serde(default)]
+    pub notifications_insight: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -466,6 +468,41 @@ impl QwenHarness {
         }
         if let Ok(mut w) = self.active_model_override.write() {
             *w = Some(trimmed.to_string());
+        }
+    }
+
+    /// Stops any owned or sole-client local `sbta-infer` worker cleanly before an in-app update
+    /// binary swap and restart so executable handles and RAM are freed cleanly.
+    pub fn stop_worker_for_update_restart(&self) {
+        let handle = match self.worker.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        let my_pid = std::process::id();
+        match handle {
+            WorkerHandle::Owned(mut w) => {
+                if w.is_shared_default
+                    && current_process_is_sbta_live()
+                    && other_sbta_live_running(my_pid)
+                {
+                    return;
+                }
+                let _ = w.child.kill();
+                let _ = w.child.wait();
+                remove_endpoint_if_pid_matches(&w.endpoint_path, w.pid);
+            }
+            WorkerHandle::Attached(a) => {
+                if a.is_shared_default
+                    && current_process_is_sbta_live()
+                    && !other_sbta_live_running(my_pid)
+                {
+                    terminate_sbta_infer_pid(a.pid);
+                    remove_endpoint_if_pid_matches(&a.endpoint_path, a.pid);
+                }
+            }
         }
     }
 
@@ -2316,8 +2353,8 @@ impl QwenHarness {
     }
 
     /// Fast ambient executive intelligence synthesis (non-interactive slot).
-    /// Focuses the LLM on the 5 core executive narrative slots (`POSTURE`, `HEADLINE`,
-    /// `REASONING`, `TRADES`, `PERFORMANCE`) with generous `max_tokens: 130` headroom so it
+    /// Focuses the LLM on the 6 core executive narrative slots (`POSTURE`, `HEADLINE`,
+    /// `REASONING`, `TRADES`, `PERFORMANCE`, `ALERTS`) with `max_tokens: 155` headroom so it
     /// finishes cleanly in <9.5s on CPU without mid-number truncation.
     pub async fn synthesize_ambient_pulse_json(
         &self,
@@ -2328,7 +2365,7 @@ impl QwenHarness {
         let (port, pid, _model_path, _, _) = self.ensure_ready().await?;
         let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
         let model_label = ARAS_DISPLAY_NAME.to_string();
-        let max_tokens: u32 = 130;
+        let max_tokens: u32 = 155;
 
         let payload = serde_json::json!({
             "model": &model_label,
@@ -3178,6 +3215,7 @@ fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientP
                 &parsed.activity_insight,
                 &parsed.statement_insight,
                 &parsed.account_insight,
+                &parsed.notifications_insight,
             ]
             .iter()
             .filter(|s| !s.trim().is_empty())
@@ -3204,7 +3242,7 @@ fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientP
         let lower = line_clean.to_ascii_lowercase();
 
         let mut matched_slot: Option<(usize, String)> = None;
-        let named_prefixes: [(&str, usize); 12] = [
+        let named_prefixes: [(&str, usize); 15] = [
             ("posture:", 1),
             ("state_posture:", 1),
             ("stance:", 1),
@@ -3217,6 +3255,9 @@ fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientP
             ("activity:", 7),
             ("statement:", 8),
             ("account:", 9),
+            ("alerts:", 10),
+            ("notifications:", 10),
+            ("triage:", 10),
         ];
         for (pfx, slot) in named_prefixes {
             if lower.starts_with(pfx) {
@@ -3255,6 +3296,7 @@ fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientP
                 7 => &mut out.activity_insight,
                 8 => &mut out.statement_insight,
                 9 => &mut out.account_insight,
+                10 => &mut out.notifications_insight,
                 _ => continue,
             };
             if target.is_empty() {
@@ -3277,6 +3319,7 @@ fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientP
             7 => &mut out.activity_insight,
             8 => &mut out.statement_insight,
             9 => &mut out.account_insight,
+            10 => &mut out.notifications_insight,
             _ => &mut out.account_insight,
         };
         let ends_clean = tail.ends_with('.') || tail.ends_with('!') || tail.ends_with('?');

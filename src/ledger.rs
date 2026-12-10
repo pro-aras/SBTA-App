@@ -2904,7 +2904,18 @@ impl LedgerDb {
         };
         guard
             .query_row(
-                "SELECT COUNT(*) FROM notifications WHERE read = 0",
+                "SELECT COUNT(*) FROM notifications
+                 WHERE read = 0
+                   AND resolved = 0
+                   AND (
+                     requires_prompt = 1
+                     OR lower(severity) IN ('warn', 'warning', 'danger', 'error')
+                     OR lower(kind) LIKE '%ip_change%'
+                     OR lower(kind) LIKE '%shariah%'
+                     OR lower(kind) LIKE '%gap%'
+                     OR lower(kind) LIKE '%mismatch%'
+                     OR lower(kind) LIKE '%drawdown%'
+                   )",
                 [],
                 |r| r.get::<_, i64>(0),
             )

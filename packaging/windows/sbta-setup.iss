@@ -26,6 +26,8 @@ SetupIconFile=..\..\assets\sbta-logo.ico
 UninstallDisplayIcon={app}\sbta-logo.ico
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -51,6 +53,7 @@ Name: "{autodesktop}\SBTA"; Filename: "{app}\sbta-live.exe"; IconFilename: "{app
 
 [Run]
 Filename: "{app}\sbta-live.exe"; Description: "Launch SBTA and begin guided setup"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\sbta-live.exe"; Flags: nowait skipifnotsilent
 
 [Code]
 var

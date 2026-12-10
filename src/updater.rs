@@ -105,6 +105,29 @@ pub struct ApplyUpdateResult {
     pub relaunch_required: bool,
     #[serde(default)]
     pub install_mode: String,
+    #[serde(default)]
+    pub staged_artifact_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchPlan {
+    SelfRelaunch,
+    MacosAppBundleRelaunch,
+    WindowsSilentInstaller(PathBuf),
+    LinuxDebPkexec(PathBuf),
+}
+
+pub fn relaunch_plan_from_result(res: &ApplyUpdateResult) -> RelaunchPlan {
+    match res.install_mode.as_str() {
+        "windows_silent_upgrade" if !res.staged_artifact_path.trim().is_empty() => {
+            RelaunchPlan::WindowsSilentInstaller(PathBuf::from(&res.staged_artifact_path))
+        }
+        "linux_deb_pkexec" if !res.staged_artifact_path.trim().is_empty() => {
+            RelaunchPlan::LinuxDebPkexec(PathBuf::from(&res.staged_artifact_path))
+        }
+        "macos_bundle_swap" => RelaunchPlan::MacosAppBundleRelaunch,
+        _ => RelaunchPlan::SelfRelaunch,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -204,6 +227,7 @@ fn build_update_http_client(timeout_secs: u64) -> Result<reqwest::Client, String
     let mut http_b = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(0)
         .user_agent(format!("SBTADesktop/{APP_VERSION}"));
     if !crate::binance::use_env_proxy_opt_in() {
         http_b = http_b.no_proxy();
@@ -382,7 +406,70 @@ fn is_tar_gz_artifact(art: &ReleaseArtifact) -> bool {
         || art.name.to_ascii_lowercase().ends_with(".tar.gz")
 }
 
-fn determine_install_mode(art: &ReleaseArtifact, os: &str, exe_writable: bool) -> &'static str {
+fn is_deb_artifact(art: &ReleaseArtifact) -> bool {
+    art.format.eq_ignore_ascii_case("deb") || art.name.to_ascii_lowercase().ends_with(".deb")
+}
+
+fn is_exe_artifact(art: &ReleaseArtifact) -> bool {
+    art.format.eq_ignore_ascii_case("exe") || art.name.to_ascii_lowercase().ends_with(".exe")
+}
+
+fn is_dmg_artifact(art: &ReleaseArtifact) -> bool {
+    art.format.eq_ignore_ascii_case("dmg") || art.name.to_ascii_lowercase().ends_with(".dmg")
+}
+
+#[allow(dead_code)]
+fn pkexec_is_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        ["/usr/bin/pkexec", "/bin/pkexec", "/usr/local/bin/pkexec"]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[allow(dead_code)]
+fn detect_macos_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let name = app_bundle.file_name().and_then(|n| n.to_str())?;
+    if name.ends_with(".app") {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn current_macos_app_bundle_writable() -> Option<PathBuf> {
+    let exe = capture_current_exe_path().ok()?;
+    let bundle = detect_macos_app_bundle_from_exe(&exe)?;
+    let parent = bundle.parent()?;
+    if is_dir_writable(parent) {
+        Some(bundle)
+    } else {
+        None
+    }
+}
+
+fn determine_install_mode_with_caps(
+    art: &ReleaseArtifact,
+    os: &str,
+    exe_writable: bool,
+    has_pkexec: bool,
+    macos_bundle_writable: bool,
+) -> &'static str {
     let norm_os = match os {
         "macos" | "darwin" => "macos",
         "windows" => "windows",
@@ -390,9 +477,25 @@ fn determine_install_mode(art: &ReleaseArtifact, os: &str, exe_writable: bool) -
     };
     if norm_os == "linux" && exe_writable && is_tar_gz_artifact(art) {
         "atomic_swap"
+    } else if norm_os == "linux" && is_deb_artifact(art) && has_pkexec {
+        "linux_deb_pkexec"
+    } else if norm_os == "windows" && is_exe_artifact(art) {
+        "windows_silent_upgrade"
+    } else if norm_os == "macos" && is_dmg_artifact(art) && macos_bundle_writable {
+        "macos_bundle_swap"
     } else {
         "system_package"
     }
+}
+
+fn determine_install_mode(art: &ReleaseArtifact, os: &str, exe_writable: bool) -> &'static str {
+    determine_install_mode_with_caps(
+        art,
+        os,
+        exe_writable,
+        pkexec_is_available(),
+        current_macos_app_bundle_writable().is_some(),
+    )
 }
 
 pub fn active_verifying_key_hex() -> String {
@@ -699,6 +802,20 @@ pub fn get_update_status(ledger: &LedgerDb, vault: &VaultManager) -> Result<Upda
         && (latest_format.trim().is_empty() || latest_format.eq_ignore_ascii_case("tar.gz"))
     {
         "atomic_swap".to_string()
+    } else if cfg!(target_os = "linux")
+        && (latest_format.trim().is_empty() || latest_format.eq_ignore_ascii_case("deb"))
+        && pkexec_is_available()
+    {
+        "linux_deb_pkexec".to_string()
+    } else if cfg!(target_os = "windows")
+        && (latest_format.trim().is_empty() || latest_format.eq_ignore_ascii_case("exe"))
+    {
+        "windows_silent_upgrade".to_string()
+    } else if cfg!(target_os = "macos")
+        && (latest_format.trim().is_empty() || latest_format.eq_ignore_ascii_case("dmg"))
+        && current_macos_app_bundle_writable().is_some()
+    {
+        "macos_bundle_swap".to_string()
     } else {
         "system_package".to_string()
     };
@@ -743,70 +860,98 @@ pub async fn check_live_release_manifest(
     let url = active_release_manifest_url();
     let http = build_update_http_client(10)?;
 
-    if let Ok(resp) = http.get(&url).send().await {
-        if resp.status().is_success() {
-            if let Ok(signed) = resp.json::<SignedReleaseManifest>().await {
-                let pubkey = active_verifying_key_hex();
-                match verify_signed_manifest(&signed, &pubkey) {
-                    Ok(true) => {
-                        let signed_json = serde_json::to_string(&signed)
-                            .map_err(|e| format!("failed serializing verified manifest: {e}"))?;
-                        let _ = ledger.set_meta("latest_remote_version", &signed.payload.version);
-                        let _ = ledger.set_meta("latest_manifest_verified", "true");
-                        let _ = ledger.set_meta("latest_signed_manifest_json", &signed_json);
-                        let _ = ledger
-                            .set_meta("latest_release_notes", &signed.payload.notes.join("\n"));
-                        if let Some(art) = select_inapp_artifact_for_current_platform(&signed.payload)
-                        {
-                            let full_url = resolve_artifact_url(&art.url, &url);
-                            let _ = ledger.set_meta("latest_artifact_url", &full_url);
-                            let _ = ledger.set_meta("latest_artifact_name", &art.name);
-                            let _ = ledger.set_meta("latest_artifact_sha256", &art.sha256);
-                            let _ = ledger.set_meta(
-                                "latest_artifact_size_bytes",
-                                &art.size_bytes.to_string(),
-                            );
-                            let _ = ledger.set_meta("latest_artifact_format", &art.format);
+    match http.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<SignedReleaseManifest>().await {
+                Ok(signed) => {
+                    let pubkey = active_verifying_key_hex();
+                    match verify_signed_manifest(&signed, &pubkey) {
+                        Ok(true) => {
+                            let signed_json = serde_json::to_string(&signed)
+                                .map_err(|e| format!("failed serializing verified manifest: {e}"))?;
+                            let _ = ledger.set_meta("latest_remote_version", &signed.payload.version);
+                            let _ = ledger.set_meta("latest_manifest_verified", "true");
+                            let _ = ledger.set_meta("latest_signed_manifest_json", &signed_json);
+                            let _ = ledger
+                                .set_meta("latest_release_notes", &signed.payload.notes.join("\n"));
+                            if let Some(art) =
+                                select_inapp_artifact_for_current_platform(&signed.payload)
+                            {
+                                let full_url = resolve_artifact_url(&art.url, &url);
+                                let _ = ledger.set_meta("latest_artifact_url", &full_url);
+                                let _ = ledger.set_meta("latest_artifact_name", &art.name);
+                                let _ = ledger.set_meta("latest_artifact_sha256", &art.sha256);
+                                let _ = ledger.set_meta(
+                                    "latest_artifact_size_bytes",
+                                    &art.size_bytes.to_string(),
+                                );
+                                let _ = ledger.set_meta("latest_artifact_format", &art.format);
+                            }
+                            update_download_state(|s| {
+                                if !s.downloading {
+                                    s.last_error.clear();
+                                }
+                            });
+                            return get_update_status(ledger, vault);
                         }
-                        update_download_state(|s| {
-                            if !s.downloading {
-                                s.last_error.clear();
-                            }
-                        });
-                        return get_update_status(ledger, vault);
+                        Ok(false) => {
+                            let _ = ledger.set_meta("latest_manifest_verified", "false");
+                            let _ = ledger.set_meta("latest_signed_manifest_json", "");
+                            update_download_state(|s| {
+                                if !s.downloading {
+                                    s.last_error =
+                                        "Release verification failed. Update blocked for safety."
+                                            .to_string();
+                                }
+                            });
+                            return get_update_status(ledger, vault);
+                        }
+                        Err(err) => {
+                            let _ = ledger.set_meta("latest_manifest_verified", "false");
+                            let _ = ledger.set_meta("latest_signed_manifest_json", "");
+                            update_download_state(|s| {
+                                if !s.downloading {
+                                    s.last_error = format!("Release manifest rejected: {err}");
+                                }
+                            });
+                            return get_update_status(ledger, vault);
+                        }
                     }
-                    Ok(false) => {
-                        let _ = ledger.set_meta("latest_manifest_verified", "false");
-                        let _ = ledger.set_meta("latest_signed_manifest_json", "");
-                        update_download_state(|s| {
-                            if !s.downloading {
-                                s.last_error =
-                                    "Release manifest Ed25519 verification failed.".to_string();
-                            }
-                        });
-                        return get_update_status(ledger, vault);
-                    }
-                    Err(err) => {
-                        let _ = ledger.set_meta("latest_manifest_verified", "false");
-                        let _ = ledger.set_meta("latest_signed_manifest_json", "");
-                        update_download_state(|s| {
-                            if !s.downloading {
-                                s.last_error = format!("Release manifest rejected: {err}");
-                            }
-                        });
-                        return get_update_status(ledger, vault);
-                    }
+                }
+                Err(_) => {
+                    update_download_state(|s| {
+                        if !s.downloading {
+                            s.last_error =
+                                "Update server returned an unexpected response. Please try again."
+                                    .to_string();
+                        }
+                    });
+                    return get_update_status(ledger, vault);
                 }
             }
         }
+        Ok(resp) => {
+            let status = resp.status();
+            update_download_state(|s| {
+                if !s.downloading {
+                    s.last_error = format!(
+                        "Could not reach the SBTA update server (status {status}). Try again shortly."
+                    );
+                }
+            });
+            return get_update_status(ledger, vault);
+        }
+        Err(_) => {
+            update_download_state(|s| {
+                if !s.downloading {
+                    s.last_error =
+                        "Could not reach the SBTA update server. Check your internet connection and try again."
+                            .to_string();
+                }
+            });
+            return get_update_status(ledger, vault);
+        }
     }
-    let current = ledger.get_meta("current_version", APP_VERSION);
-    let _ = ledger.set_meta("latest_remote_version", &current);
-    let _ = ledger.set_meta(
-        "latest_release_notes",
-        "Up to date (checked live release endpoint).",
-    );
-    get_update_status(ledger, vault)
 }
 
 #[derive(Debug, Clone)]
@@ -1318,6 +1463,69 @@ fn install_optional_sibling_assets(exe_dir: &Path, bundle: &ExtractedUpdateBundl
     }
 }
 
+#[cfg(target_os = "macos")]
+fn apply_macos_dmg_bundle_swap(dmg_path: &Path, target_bundle: &Path) -> Result<(), String> {
+    let mount_dir = std::env::temp_dir().join(format!(
+        "sbta-dmg-mnt-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    fs::create_dir_all(&mount_dir)
+        .map_err(|e| format!("failed creating macOS mount directory: {e}"))?;
+
+    let attach = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(dmg_path)
+        .output()
+        .map_err(|e| format!("failed mounting verified macOS update image: {e}"))?;
+    if !attach.status.success() {
+        let _ = fs::remove_dir_all(&mount_dir);
+        return Err("could not mount verified macOS update image".to_string());
+    }
+
+    let swap_result = (|| -> Result<(), String> {
+        let src_app = mount_dir.join("SBTA.app");
+        if !src_app.is_dir() {
+            return Err("verified update image is missing SBTA.app".to_string());
+        }
+        let parent = target_bundle
+            .parent()
+            .ok_or_else(|| "cannot determine parent folder of SBTA.app".to_string())?;
+        let new_bundle = parent.join("SBTA.app.new");
+        let old_bundle = parent.join("SBTA.app.old");
+        let _ = fs::remove_dir_all(&new_bundle);
+        let _ = fs::remove_dir_all(&old_bundle);
+
+        let ditto = Command::new("ditto")
+            .arg(&src_app)
+            .arg(&new_bundle)
+            .output()
+            .map_err(|e| format!("failed staging updated SBTA.app: {e}"))?;
+        if !ditto.status.success() {
+            let _ = fs::remove_dir_all(&new_bundle);
+            return Err("failed copying updated SBTA.app bundle".to_string());
+        }
+
+        fs::rename(target_bundle, &old_bundle)
+            .map_err(|e| format!("failed moving previous SBTA.app aside: {e}"))?;
+        if let Err(e) = fs::rename(&new_bundle, target_bundle) {
+            let _ = fs::rename(&old_bundle, target_bundle);
+            let _ = fs::remove_dir_all(&new_bundle);
+            return Err(format!("failed activating updated SBTA.app: {e}"));
+        }
+        let _ = fs::remove_dir_all(&old_bundle);
+        Ok(())
+    })();
+
+    let _ = Command::new("hdiutil")
+        .args(["detach", "-force"])
+        .arg(&mount_dir)
+        .output();
+    let _ = fs::remove_dir_all(&mount_dir);
+    swap_result
+}
+
 fn launch_system_package_installer(artifact_path: &Path) -> Result<(), String> {
     if !artifact_path.is_file() {
         return Err(format!(
@@ -1423,10 +1631,11 @@ pub fn install_staged_update(
     // 2. Re-verify full artifact SHA-256 against the Ed25519-signed manifest before any mutation.
     verify_file_sha256(&staged_artifact_path, &artifact.sha256)?;
 
-    let effective_mode = if staged_mode == "atomic_swap"
-        && determine_install_mode(artifact, std::env::consts::OS, exe_writable) == "atomic_swap"
-    {
-        "atomic_swap".to_string()
+    let detected_mode = determine_install_mode(artifact, std::env::consts::OS, exe_writable);
+    let effective_mode = if staged_mode == detected_mode {
+        detected_mode.to_string()
+    } else if detected_mode != "system_package" {
+        detected_mode.to_string()
     } else {
         "system_package".to_string()
     };
@@ -1440,6 +1649,7 @@ pub fn install_staged_update(
     // 4. Snapshot SQLite to `.bak` before any swap or installer launch.
     let backup_path = ledger.snapshot_backup()?;
 
+    let mut deferred_artifact_for_relaunch = String::new();
     let relaunch_required = if effective_mode == "atomic_swap" {
         // Re-extract freshly from the SHA-256-verified archive to prevent post-download tampering.
         let extracted_dir = staged_artifact_path
@@ -1453,6 +1663,41 @@ pub fn install_staged_update(
             install_optional_sibling_assets(exe_dir, &bundle);
         }
         ledger.set_meta("current_version", &target_version)?;
+        clear_staged_update_meta(ledger);
+        update_download_state(|s| {
+            s.downloading = false;
+            s.downloaded_bytes = 0;
+            s.total_bytes = 0;
+            s.target_version.clear();
+            s.last_error.clear();
+        });
+        true
+    } else if effective_mode == "macos_bundle_swap" {
+        #[cfg(target_os = "macos")]
+        {
+            let target_bundle = current_macos_app_bundle_writable()
+                .ok_or_else(|| "SBTA.app folder is not writable for direct update.".to_string())?;
+            apply_macos_dmg_bundle_swap(&staged_artifact_path, &target_bundle)?;
+            ledger.set_meta("current_version", &target_version)?;
+            clear_staged_update_meta(ledger);
+            update_download_state(|s| {
+                s.downloading = false;
+                s.downloaded_bytes = 0;
+                s.total_bytes = 0;
+                s.target_version.clear();
+                s.last_error.clear();
+            });
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            launch_system_package_installer(&staged_artifact_path)?;
+            false
+        }
+    } else if effective_mode == "windows_silent_upgrade" || effective_mode == "linux_deb_pkexec" {
+        // Verified artifact stays on disk so the detached post-exit helper applies it silently
+        // right after SBTA exits and releases port/file locks, then relaunches SBTA cleanly.
+        deferred_artifact_for_relaunch = staged_artifact_path.display().to_string();
         clear_staged_update_meta(ledger);
         update_download_state(|s| {
             s.downloading = false;
@@ -1494,6 +1739,7 @@ pub fn install_staged_update(
         vault_handles_count: handles_after.len(),
         relaunch_required,
         install_mode: effective_mode,
+        staged_artifact_path: deferred_artifact_for_relaunch,
     })
 }
 
@@ -1608,6 +1854,7 @@ pub fn apply_verified_update(
             vault_handles_count: handles_after.len(),
             relaunch_required: true,
             install_mode: "atomic_swap".to_string(),
+            staged_artifact_path: String::new(),
         });
     }
 
@@ -1668,30 +1915,167 @@ pub fn apply_verified_update(
         vault_handles_count: handles_after.len(),
         relaunch_required: false,
         install_mode: "simulate".to_string(),
+        staged_artifact_path: String::new(),
     })
 }
 
+fn spawn_detached_relaunch_helper(
+    plan: &RelaunchPlan,
+    exe_path: Option<&Path>,
+    args: &[std::ffi::OsString],
+) {
+    use std::process::Stdio;
+    let old_pid = std::process::id();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let flags = DETACHED_PROCESS | CREATE_NO_WINDOW;
+
+        match plan {
+            RelaunchPlan::WindowsSilentInstaller(setup_exe) => {
+                // Wait cleanly for the current SBTA PID to exit, then run Inno Setup silently
+                // (no wizard UI, no reboot) which swaps binaries and auto-relaunches sbta-live.exe.
+                let setup_str = setup_exe.display().to_string().replace('\'', "''");
+                let ps_script = format!(
+                    "try {{ Wait-Process -Id {old_pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                     Start-Sleep -Milliseconds 250; \
+                     Start-Process -FilePath '{setup_str}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS','/SP-'"
+                );
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags)
+                    .spawn();
+            }
+            _ => {
+                if let Some(exe) = exe_path {
+                    let exe_str = exe.display().to_string().replace('\'', "''");
+                    let ps_script = format!(
+                        "try {{ Wait-Process -Id {old_pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                         Start-Sleep -Milliseconds 250; \
+                         Start-Process -FilePath '{exe_str}'"
+                    );
+                    let _ = Command::new("powershell.exe")
+                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(flags)
+                        .spawn();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        match plan {
+            RelaunchPlan::LinuxDebPkexec(deb_path) => {
+                if let Some(exe) = exe_path {
+                    // Wait for old SBTA PID to exit & free TCP port, install verified .deb via
+                    // single pkexec prompt, then exec the freshly installed SBTA binary cleanly.
+                    let script = "pid=$1; deb=$2; shift 2; n=0; \
+                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
+                                  if pkexec dpkg -i \"$deb\"; then exec \"$@\"; fi";
+                    let _ = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("_")
+                        .arg(old_pid.to_string())
+                        .arg(deb_path)
+                        .arg(exe)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+            RelaunchPlan::MacosAppBundleRelaunch => {
+                if let Some(bundle) = exe_path.and_then(detect_macos_app_bundle_from_exe) {
+                    let script = "pid=$1; app=$2; n=0; \
+                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
+                                  exec open -n \"$app\"";
+                    let _ = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("_")
+                        .arg(old_pid.to_string())
+                        .arg(bundle)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                } else if let Some(exe) = exe_path {
+                    let script = "pid=$1; shift; n=0; \
+                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
+                                  exec \"$@\"";
+                    let _ = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("_")
+                        .arg(old_pid.to_string())
+                        .arg(exe)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+            _ => {
+                if let Some(exe) = exe_path {
+                    // Wait until old SBTA process exits cleanly (releasing port 8795 and SQLite WAL
+                    // locks) before launching the freshly swapped binary — zero port collision.
+                    let script = "pid=$1; shift; n=0; \
+                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
+                                  exec \"$@\"";
+                    let _ = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(script)
+                        .arg("_")
+                        .arg(old_pid.to_string())
+                        .arg(exe)
+                        .args(args)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                }
+            }
+        }
+    }
+}
+
 /// Spawns a detached task that waits 450ms for the HTTP install response to flush,
-/// relaunches the freshly swapped executable with the same CLI arguments, and exits 0.
-pub fn schedule_self_relaunch_after_install() {
+/// stops the owned local AI worker cleanly, spawns a detached PID-watcher helper that waits
+/// for this process to exit (releasing TCP port and file handles), and exits 0.
+pub fn schedule_self_relaunch_after_install<F>(plan: RelaunchPlan, before_exit: F)
+where
+    F: FnOnce() + Send + 'static,
+{
     let exe_path = capture_current_exe_path()
-        .or_else(|_| std::env::current_exe().map(|p| strip_deleted_suffix_if_exists(&p)));
+        .or_else(|_| std::env::current_exe().map(|p| strip_deleted_suffix_if_exists(&p)))
+        .ok();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-            if let Ok(exe) = exe_path {
-                let _ = Command::new(&exe).args(&args).spawn();
-            }
+            before_exit();
+            spawn_detached_relaunch_helper(&plan, exe_path.as_deref(), &args);
             std::process::exit(0);
         });
     } else {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(450));
-            if let Ok(exe) = exe_path {
-                let _ = Command::new(&exe).args(&args).spawn();
-            }
+            before_exit();
+            spawn_detached_relaunch_helper(&plan, exe_path.as_deref(), &args);
             std::process::exit(0);
         });
     }
@@ -1986,7 +2370,11 @@ mod tests {
         );
         assert_eq!(
             linux_x64_root.map(|a| determine_install_mode(a, "linux", false)),
-            Some("system_package")
+            Some(if pkexec_is_available() {
+                "linux_deb_pkexec"
+            } else {
+                "system_package"
+            })
         );
 
         assert_eq!(
@@ -2142,5 +2530,82 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn seamless_inapp_install_modes_cover_all_desktop_platforms() {
+        let mk = |name: &str, os: &str, format: &str| ReleaseArtifact {
+            name: name.into(),
+            os: os.into(),
+            arch: "x64".into(),
+            format: format.into(),
+            size_bytes: 1024,
+            sha256: "a".repeat(64),
+            url: format!("/downloads/{name}"),
+        };
+
+        assert_eq!(
+            determine_install_mode_with_caps(
+                &mk("sbta-linux-x64.tar.gz", "linux", "tar.gz"),
+                "linux",
+                true,
+                true,
+                false
+            ),
+            "atomic_swap"
+        );
+        assert_eq!(
+            determine_install_mode_with_caps(
+                &mk("sbta_3.2.7_amd64.deb", "linux", "deb"),
+                "linux",
+                false,
+                true,
+                false
+            ),
+            "linux_deb_pkexec"
+        );
+        assert_eq!(
+            determine_install_mode_with_caps(
+                &mk("SBTA-3.2.7-Windows-x64-Setup.exe", "windows", "exe"),
+                "windows",
+                false,
+                false,
+                false
+            ),
+            "windows_silent_upgrade"
+        );
+        assert_eq!(
+            determine_install_mode_with_caps(
+                &mk("SBTA-3.2.7-macOS-arm64.dmg", "macos", "dmg"),
+                "macos",
+                false,
+                false,
+                true
+            ),
+            "macos_bundle_swap"
+        );
+        assert_eq!(
+            detect_macos_app_bundle_from_exe(Path::new("/Applications/SBTA.app/Contents/MacOS/sbta-live")),
+            Some(PathBuf::from("/Applications/SBTA.app"))
+        );
+
+        let win_res = ApplyUpdateResult {
+            ok: true,
+            previous_version: "3.2.6".into(),
+            new_version: "3.2.7".into(),
+            signature_verified: true,
+            backup_path: "/tmp/bak".into(),
+            vault_intact: true,
+            db_rows_intact: true,
+            memo_slots_intact: true,
+            vault_handles_count: 1,
+            relaunch_required: true,
+            install_mode: "windows_silent_upgrade".into(),
+            staged_artifact_path: "C:\\Users\\demo\\Setup.exe".into(),
+        };
+        assert_eq!(
+            relaunch_plan_from_result(&win_res),
+            RelaunchPlan::WindowsSilentInstaller(PathBuf::from("C:\\Users\\demo\\Setup.exe"))
+        );
     }
 }

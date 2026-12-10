@@ -1087,6 +1087,7 @@ async fn api_notifications_read(
     let req = body.map(|b| b.0).unwrap_or_default();
     match st.ledger.mark_notifications_read(req.id, req.all) {
         Ok(_) => {
+            st.refresh_ecosystem("notifications_read");
             let notifications = st.ledger.list_notifications(50).unwrap_or_default();
             let unread_count = st.ledger.unread_notifications_count();
             st.broadcast_event(json!({
@@ -3875,11 +3876,16 @@ async fn api_updates_install(
                 "type": "state_changed",
                 "reason": "update_installed",
                 "relaunch_required": res.relaunch_required,
+                "install_mode": res.install_mode,
                 "ts_iso": Utc::now().to_rfc3339()
             }));
             #[cfg(not(test))]
             if res.ok && res.relaunch_required && should_relaunch {
-                crate::updater::schedule_self_relaunch_after_install();
+                let st_ref = Arc::clone(&st);
+                let plan = crate::updater::relaunch_plan_from_result(&res);
+                crate::updater::schedule_self_relaunch_after_install(plan, move || {
+                    st_ref.brain.stop_infer_for_update_restart();
+                });
             }
             #[cfg(test)]
             let _ = should_relaunch;

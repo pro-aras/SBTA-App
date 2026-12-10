@@ -4118,7 +4118,7 @@ html[data-theme="light"] .verify-check-card.is-fail {
   color: var(--c-pos);
 }
 
-/* Notification Center Categorized Tabs & Subtle Bell Pulse */
+/* Notification Center Categorized Tabs, AI Triage & Subtle Bell Pulse */
 .notif-badge.is-neutral {
   background: var(--bg-well);
   color: var(--c-ink);
@@ -4129,60 +4129,181 @@ html[data-theme="light"] .verify-check-card.is-fail {
   45% { transform: scale(1.1); opacity: 0.85; }
   100% { transform: scale(1); opacity: 1; }
 }
+@keyframes notifTargetHighlight {
+  0% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); border-color: var(--ch-warn); }
+  55% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0.16); border-color: var(--ch-warn); }
+  100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+}
+.notif-target-highlight {
+  animation: notifTargetHighlight 1.8s var(--e-out);
+  border-radius: var(--r-md);
+}
 .notif-btn.has-pulse {
   animation: notifBellPulse 420ms var(--e-out);
 }
 @media (prefers-reduced-motion: reduce) {
-  .notif-btn.has-pulse { animation: none; }
+  .notif-btn.has-pulse,
+  .notif-target-highlight { animation: none; }
 }
-.notif-dd-tabs {
+.notif-ai-card {
+  margin: 10px 14px 4px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.notif-ai-card.is-action {
+  border-color: color-mix(in srgb, var(--ch-warn) 48%, var(--border-strong));
+  background: color-mix(in srgb, var(--ch-warn) 8%, var(--bg-elev));
+}
+.notif-ai-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-popover);
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.notif-ai-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--c-ink);
+  min-width: 0;
+}
+.notif-ai-summary {
+  font-size: 12.25px;
+  line-height: 1.46;
+  color: var(--c-ink-2);
+  overflow-wrap: break-word;
+}
+.notif-ai-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.notif-dd-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  margin: 8px 14px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg-well);
 }
 .notif-tab-btn {
-  flex: 1;
   min-width: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--c-ink-2);
   font-size: 11.5px;
   font-weight: 600;
-  padding: 6px 8px;
-  border-radius: var(--r-pill);
+  padding: 6px 6px;
+  border-radius: 8px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background-color 140ms var(--e-std), color 140ms var(--e-std), border-color 140ms var(--e-std);
 }
-.notif-tab-btn:hover { color: var(--c-ink); background: var(--bg-elev); }
+.notif-tab-btn:hover { color: var(--c-ink); background: var(--bg-hover); }
 .notif-tab-btn.active {
-  background: var(--bg-elev);
+  background: var(--bg-card);
   color: var(--c-ink);
   border-color: var(--border-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.notif-tab-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .notif-tab-cnt {
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 10px;
-  padding: 1px 5px;
+  line-height: 1;
+  padding: 2px 5px;
   border-radius: var(--r-pill);
-  background: var(--bg-well);
+  background: var(--bg-elev);
   color: var(--c-ink-2);
+}
+.notif-tab-cnt.is-alert {
+  background: color-mix(in srgb, var(--ch-warn) 22%, var(--bg-elev));
+  color: var(--c-warn);
 }
 .notif-dd-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 14px;
+  padding: 9px 14px;
   border-top: 1px solid var(--border);
   background: var(--bg-elev);
+}
+
+/* 3-Step In-App Update Stepper */
+.update-stepper {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.update-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-well);
+  color: var(--c-ink-3);
+  font-size: 12px;
+  font-weight: 600;
+  min-width: 0;
+}
+.update-step.is-active {
+  border-color: var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--c-ink);
+}
+.update-step.is-done {
+  border-color: color-mix(in srgb, var(--ch-pos) 38%, var(--border));
+  background: color-mix(in srgb, var(--ch-pos) 8%, var(--bg-well));
+  color: var(--c-pos);
+}
+.update-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-pill);
+  border: 1px solid currentColor;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.update-step-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .update-stepper { grid-template-columns: 1fr; }
 }
 
 /* Telegram Status Banner, Quick Jump Bar & Wizard Cards */
@@ -4499,11 +4620,11 @@ html[data-theme="light"] .notif-badge {
 .notif-dropdown {
   position: absolute;
   pointer-events: auto;
-  width: min(400px, calc(100vw - 24px));
-  max-height: min(520px, calc(100vh - 82px));
+  width: min(440px, calc(100vw - 20px));
+  max-height: min(580px, calc(100vh - 78px));
   background: var(--bg-popover);
   border: 1px solid var(--border-strong);
-  border-radius: var(--r-lg);
+  border-radius: 16px;
   box-shadow: var(--card-specular), var(--shadow-popover);
   display: flex;
   flex-direction: column;
@@ -4516,6 +4637,13 @@ html[data-theme="light"] .notif-badge {
   opacity: 1;
   transform: translate3d(0, 0, 0);
 }
+.notif-dropdown .pill {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .notif-dd-head {
   display: flex;
   align-items: center;
@@ -4524,6 +4652,7 @@ html[data-theme="light"] .notif-badge {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
+  min-width: 0;
 }
 .notif-dd-title {
   font-size: 13.5px;
@@ -4532,57 +4661,126 @@ html[data-theme="light"] .notif-badge {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .notif-dd-list {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  padding: 0 10px 10px;
+  gap: 7px;
 }
 .notif-item {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  position: relative;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  background: transparent;
-  transition: background-color 140ms var(--e-std);
+  gap: 6px;
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: background-color 140ms var(--e-std), border-color 140ms var(--e-std), transform 140ms var(--e-std);
 }
-.notif-item:last-child { border-bottom: none; }
+.notif-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.notif-item:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
 .notif-item.is-unread {
   background: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+.notif-item.is-priority {
+  border-left: 3px solid var(--ch-warn);
+}
+.notif-item.is-danger {
+  border-left: 3px solid var(--ch-neg);
 }
 .notif-item-head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 .notif-item-title {
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  align-items: flex-start;
   gap: 7px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--c-ink);
-  line-height: 1.3;
+  line-height: 1.35;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: break-word;
+}
+.notif-item-title .status-dot {
+  margin-top: 5px;
+  flex-shrink: 0;
+}
+.notif-item-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--c-ink-3);
+  flex-shrink: 0;
+  margin-top: 2px;
+  transition: transform 140ms var(--e-std), color 140ms var(--e-std);
+}
+.notif-item:hover .notif-item-chevron {
+  transform: translateX(2px);
+  color: var(--c-ink);
 }
 .notif-item-msg {
   font-size: 12px;
   color: var(--c-ink-2);
-  line-height: 1.48;
+  line-height: 1.46;
+  overflow-wrap: break-word;
+}
+.notif-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.notif-item-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .notif-item-time {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--c-ink-3);
   white-space: nowrap;
   flex-shrink: 0;
+}
+.notif-item-go {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-ink-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.notif-item:hover .notif-item-go {
+  color: var(--c-ink);
 }
 .notif-item-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  margin-top: 2px;
+  margin-top: 3px;
 }
 
 /* Auto-Synced status chip on Overview header */
@@ -7074,12 +7272,13 @@ html[data-theme="light"] .mismatch-prompt-banner {
         message: text,
         tone: tone || 'neutral',
         category,
-        read: false
+        target: opts.target || '',
+        read: category !== 'important'
       });
       localActivityFeed = localActivityFeed.slice(0, 40);
       saveActivityFeed(localActivityFeed);
     }
-    pulseNotifBell();
+    if (isImportant) pulseNotifBell();
     if (typeof renderNotificationBadge === 'function') renderNotificationBadge();
     if (typeof notifPopover !== 'undefined' && notifPopover.open && typeof renderNotifDropdownContent === 'function') {
       renderNotifDropdownContent();
@@ -8012,18 +8211,144 @@ html[data-theme="light"] .mismatch-prompt-banner {
     return (app.state && Array.isArray(app.state.notifications)) ? app.state.notifications : [];
   }
 
+  function highlightTargetElement(el) {
+    if (!el) return;
+    el.scrollIntoView({ behavior: reducedMotionQuery.matches ? 'auto' : 'smooth', block: 'center' });
+    el.classList.remove('notif-target-highlight');
+    void el.offsetWidth;
+    el.classList.add('notif-target-highlight');
+    setTimeout(() => el.classList.remove('notif-target-highlight'), 1900);
+  }
+
+  function formatResolutionLabel(kind) {
+    const k = String(kind || '').trim().toLowerCase();
+    const map = {
+      auto_reconciled_sync_glitch: 'Auto-synced',
+      external_deposit: 'Deposit recorded',
+      personal_card_spend: 'Card spend',
+      cash_withdrawal: 'Withdrawal',
+      external_transfer: 'Transfer',
+      dismiss_remind_later: 'Deferred'
+    };
+    if (map[k]) return map[k];
+    const clean = humanizeLabel(k || 'Resolved');
+    return clean.length > 18 ? clean.slice(0, 17).trimEnd() + '…' : clean;
+  }
+
   function openTelegramIpSettings() {
     closeNotifDropdown(false);
     switchPage('account');
     switchAccountTab('exchange');
     requestAnimationFrame(() => {
       const sec = $('#ipWatchSection');
-      if (sec) sec.scrollIntoView({ behavior: reducedMotionQuery.matches ? 'auto' : 'smooth', block: 'start' });
+      highlightTargetElement(sec);
       const ipm = app.state && app.state.ip_monitor;
       if (!ipm || !ipm.telegram_connected) {
         $('#tgChatIdInput')?.focus();
       }
     });
+  }
+
+  function navigateToCanonicalTarget(targetKey, extraSymbol = '') {
+    closeNotifDropdown(false);
+    if (extraSymbol && typeof openCoinDetail === 'function') {
+      openCoinDetail(extraSymbol);
+      return;
+    }
+    const key = String(targetKey || 'overview').toLowerCase();
+    if (key === 'ip_whitelist' || key === 'telegram' || key === 'exchange') {
+      openTelegramIpSettings();
+      return;
+    }
+    if (key === 'updates') {
+      switchPage('account');
+      switchAccountTab('updates');
+      requestAnimationFrame(() => highlightTargetElement($('#updatesInfoList')?.closest('.card') || $('#updatesInfoList')));
+      return;
+    }
+    if (key === 'screening' || key === 'shariah') {
+      switchPage('screening');
+      requestAnimationFrame(() => highlightTargetElement($('#screeningRedBannerSlot')?.firstElementChild || $('#screeningArasSlot')?.firstElementChild || $('#page-screening')));
+      return;
+    }
+    if (key === 'reconciliation' || key === 'balance') {
+      switchPage('overview');
+      requestAnimationFrame(() => highlightTargetElement($('#overviewMismatchBanner') || $('#page-overview .kpi-grid') || $('#page-overview')));
+      return;
+    }
+    if (key === 'statement' || key === 'zakat') {
+      switchPage('statement');
+      requestAnimationFrame(() => highlightTargetElement($('#zakatDueVal')?.closest('.card') || $('#page-statement')));
+      return;
+    }
+    if (key === 'performance') {
+      switchPage('performance');
+      requestAnimationFrame(() => highlightTargetElement($('#page-performance .card') || $('#page-performance')));
+      return;
+    }
+    if (key === 'news') {
+      switchPage('news');
+      requestAnimationFrame(() => highlightTargetElement($('#page-news .card') || $('#page-news')));
+      return;
+    }
+    if (key === 'activity' || key === 'trades') {
+      switchPage('activity');
+      requestAnimationFrame(() => {
+        const tc = $('#activityTradesCard');
+        highlightTargetElement((tc && !tc.hidden) ? tc : $('#decisionsList')?.closest('.card') || $('#page-activity'));
+      });
+      return;
+    }
+    if (key === 'account_profile' || key === 'settings') {
+      switchPage('account');
+      switchAccountTab('profile');
+      requestAnimationFrame(() => highlightTargetElement($('#page-account .card') || $('#page-account')));
+      return;
+    }
+    switchPage('overview');
+    requestAnimationFrame(() => highlightTargetElement($('#page-overview .card') || $('#page-overview')));
+  }
+
+  function resolveNotificationTarget(notif) {
+    if (notif && notif.target) {
+      return { key: notif.target, label: 'Open alert', symbol: '' };
+    }
+    const kind = String((notif && notif.kind) || '').toLowerCase();
+    const hay = `${kind} ${(notif && notif.title) || ''} ${(notif && notif.message) || ''}`.toLowerCase();
+    const symMatch = String(`${(notif && notif.title) || ''} ${(notif && notif.message) || ''}`).match(/\b([A-Z]{2,10}USDT)\b/);
+    const sym = symMatch ? symMatch[1] : '';
+
+    if (kind.includes('ip') || /\b(public ip|whitelist|telegram)\b/.test(hay)) {
+      return { key: 'ip_whitelist', label: 'IP & Whitelist', symbol: '' };
+    }
+    if (kind.includes('balance_mismatch') || /\b(balance|external funds|cash gap|reconcil|outflow|inflow|discrepancy)\b/.test(hay)) {
+      return { key: 'reconciliation', label: 'Balance Check', symbol: '' };
+    }
+    if (kind.includes('shariah') || /\b(shariah|red coin|non-compliant|unwind|halal)\b/.test(hay)) {
+      return { key: 'screening', label: 'Screening', symbol: '' };
+    }
+    if (/\b(update|version|v3\.\d|download|installer)\b/.test(hay)) {
+      return { key: 'updates', label: 'Updates', symbol: '' };
+    }
+    if (/\b(zakat|hawl|nisab|purification|statement)\b/.test(hay)) {
+      return { key: 'statement', label: 'Statement', symbol: '' };
+    }
+    if (/\b(news|headline|radar)\b/.test(hay)) {
+      return { key: 'news', label: 'News Radar', symbol: '' };
+    }
+    if (sym) {
+      return { key: 'activity', label: `Inspect ${sym}`, symbol: sym };
+    }
+    if (/\b(buy|sell|trade|spot|stop-loss|jepa|evolution|strategy|cycle)\b/.test(hay)) {
+      return { key: 'activity', label: 'Activity', symbol: '' };
+    }
+    if (/\b(api key|binance|testnet|live key|exchange)\b/.test(hay)) {
+      return { key: 'ip_whitelist', label: 'Exchange', symbol: '' };
+    }
+    if (/\b(theme|currency|mode|profile|risk|pause|resume|setting|calibrat)\b/.test(hay)) {
+      return { key: 'account_profile', label: 'Account', symbol: '' };
+    }
+    return { key: 'overview', label: 'Overview', symbol: '' };
   }
 
   function getMergedNotifications() {
@@ -8033,7 +8358,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       const isImportant = Boolean(
         n.requires_prompt ||
         sev === 'warn' || sev === 'warning' || sev === 'danger' || sev === 'error' ||
-        kind.includes('ip_change') || kind.includes('shariah') || kind.includes('gap') || kind.includes('drawdown')
+        kind.includes('ip_change') || kind.includes('shariah') || kind.includes('gap') || kind.includes('mismatch') || kind.includes('drawdown')
       );
       return {
         source: 'backend',
@@ -8049,6 +8374,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         resolution_kind: n.resolution_kind || '',
         requires_prompt: Boolean(n.requires_prompt),
         amount_usd: n.amount_usd || 0,
+        target: '',
         category: isImportant ? 'important' : 'activity'
       };
     });
@@ -8066,22 +8392,33 @@ html[data-theme="light"] .mismatch-prompt-banner {
       resolution_kind: '',
       requires_prompt: false,
       amount_usd: 0,
+      target: it.target || '',
       category: it.category === 'important' ? 'important' : 'activity'
     }));
-    return [...backend, ...localItems].sort((a, b) => (b.ts_ms || 0) - (a.ts_ms || 0));
+    // AI-prioritized sort: active unresolved important alerts first, then newest first
+    const priorityRank = (item) => {
+      if (item.category === 'important' && !item.resolved && !item.read) {
+        return (item.severity === 'danger' || item.severity === 'error' || item.requires_prompt) ? 3 : 2;
+      }
+      if (item.category === 'important' && !item.resolved) return 1;
+      return 0;
+    };
+    return [...backend, ...localItems].sort((a, b) => {
+      const pr = priorityRank(b) - priorityRank(a);
+      if (pr !== 0) return pr;
+      return (b.ts_ms || 0) - (a.ts_ms || 0);
+    });
   }
 
   function renderNotificationBadge() {
     const badge = $('#notifBadge');
     if (!badge) return;
     const all = getMergedNotifications();
+    // Strict important-only counter: routine settings/activity confirmations NEVER trigger a numeric popup badge
     const unreadImportant = all.filter(n => n.category === 'important' && !n.read && !n.resolved).length;
-    const unreadActivity = all.filter(n => n.category === 'activity' && !n.read).length;
-    const total = unreadImportant + unreadActivity;
-    badge.hidden = total <= 0;
-    badge.classList.toggle('is-neutral', unreadImportant === 0 && unreadActivity > 0);
-    const displayNum = unreadImportant > 0 ? unreadImportant : unreadActivity;
-    badge.textContent = displayNum > 99 ? '99+' : String(displayNum);
+    badge.hidden = unreadImportant <= 0;
+    badge.classList.remove('is-neutral');
+    badge.textContent = unreadImportant > 99 ? '99+' : String(unreadImportant);
   }
 
   async function resolveNotificationAction(notifId, resolutionKind, amountUsd) {
@@ -8151,8 +8488,6 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const importantList = all.filter(n => n.category === 'important');
     const activityList = all.filter(n => n.category === 'activity');
     const unreadImportant = importantList.filter(n => !n.read && !n.resolved).length;
-    const unreadActivity = activityList.filter(n => !n.read).length;
-    const unreadTotal = unreadImportant + unreadActivity;
     const activeTab = notifPopover.activeTab || 'all';
     const filtered = activeTab === 'important'
       ? importantList
@@ -8160,63 +8495,101 @@ html[data-theme="light"] .mismatch-prompt-banner {
         ? activityList
         : all;
 
+    const amb = (app.state && app.state.aras_ambient) || {};
+    const leadAlert = importantList.find(n => !n.resolved && !n.read) || importantList.find(n => !n.resolved);
+    const leadTarget = leadAlert ? resolveNotificationTarget(leadAlert) : null;
+    const aiPriority = String(amb.notifications_priority || (unreadImportant > 0 ? 'action_needed' : 'calm')).toLowerCase();
+    const isActionNeeded = aiPriority === 'action_needed' || unreadImportant > 0;
+    const aiSummary = cleanText(amb.notifications_summary || (
+      leadAlert
+        ? `${leadAlert.title}. Open this alert to review and resolve it.`
+        : 'All exchange, Shariah, and balance guards are clear right now.'
+    ));
+    const aiActionTarget = amb.notifications_action_target || (leadTarget ? leadTarget.key : 'overview');
+    const aiActionLabel = cleanText(amb.notifications_action_label || (leadTarget ? `Lead me to ${leadTarget.label}` : 'View Activity'));
+    const aiPillCls = isActionNeeded ? 'pill-warn' : aiPriority === 'watch' ? 'pill-info' : 'pill-pos';
+    const aiPillText = isActionNeeded ? 'Action Needed' : aiPriority === 'watch' ? 'Watching' : 'All Clear';
+    const aiDotTone = isActionNeeded ? 'tone-warn' : aiPriority === 'watch' ? 'tone-info' : 'tone-pos';
+
     const emptyCopy = activeTab === 'important'
-      ? 'No important alerts right now. Balance changes, IP alerts, and Shariah compliance notices appear here.'
+      ? 'No active alerts right now. IP changes, balance discrepancies, and Shariah compliance notices appear here.'
       : activeTab === 'activity'
         ? 'No recent settings or activity confirmations yet.'
-        : 'No notifications yet. Important alerts and settings confirmations appear here.';
+        : 'No notifications yet. Priority alerts and quiet activity confirmations appear here.';
+
+    const chevronSvg = '<svg class="notif-item-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 4.5L13 10l-5.5 5.5"/></svg>';
 
     const bodyHtml = !filtered.length
       ? `<div class="empty-state empty-m-12"><p>${emptyCopy}</p></div>`
-      : filtered.slice(0, 30).map(n => {
+      : filtered.slice(0, 30).map((n, idx) => {
           const sevDot = n.severity === 'warn' || n.severity === 'warning' ? 'warn' : n.severity === 'error' || n.severity === 'danger' ? 'neg' : n.severity === 'pos' || n.severity === 'success' ? 'pos' : '';
           const showResolve = Boolean(n.source === 'backend' && n.requires_prompt && !n.resolved);
-          const isIpNotif = String(n.kind || '').toLowerCase().includes('ip') || /public ip/i.test(String(n.title || '') + ' ' + String(n.message || ''));
-          const resolvedPill = n.resolved
-            ? `<span class="pill pill-pos">${esc(humanizeLabel(n.resolution_kind || 'Resolved'))}</span>`
-            : '';
-          const catBadge = n.category === 'important'
-            ? '<span class="pill pill-warn pill-xs">Important</span>'
-            : '<span class="pill pill-neutral pill-xs">Activity</span>';
-          const ipJumpBtn = isIpNotif
-            ? '<button type="button" class="btn btn-sm" data-open-tg-ip>Telegram &amp; IP Settings</button>'
-            : '';
+          const isActivePriority = n.category === 'important' && !n.resolved && !n.read;
+          const isDanger = isActivePriority && (n.severity === 'danger' || n.severity === 'error');
+          const dest = resolveNotificationTarget(n);
+          const statusPill = n.resolved
+            ? `<span class="pill pill-pos pill-xs" title="${esc(humanizeLabel(n.resolution_kind || 'Resolved'))}">${esc(formatResolutionLabel(n.resolution_kind))}</span>`
+            : n.category === 'important'
+              ? `<span class="pill ${isDanger ? 'pill-neg' : 'pill-warn'} pill-xs">${isActivePriority ? 'Priority' : 'Alert'}</span>`
+              : '<span class="pill pill-neutral pill-xs">Activity</span>';
           const actionRow = showResolve
-            ? `<div class="notif-item-actions">${buildMismatchResolveButtons(n)}${ipJumpBtn}</div>`
-            : (resolvedPill || ipJumpBtn)
-              ? `<div class="notif-item-actions">${resolvedPill}${ipJumpBtn}</div>`
-              : '';
+            ? `<div class="notif-item-actions">${buildMismatchResolveButtons(n)}</div>`
+            : '';
           return `
-            <div class="notif-item ${(!n.read && !n.resolved) ? 'is-unread' : ''}" data-notif-row="${esc(String(n.id))}">
+            <div class="notif-item ${(!n.read && !n.resolved && n.category === 'important') ? 'is-unread' : ''} ${isActivePriority ? 'is-priority' : ''} ${isDanger ? 'is-danger' : ''}" role="button" tabindex="0" data-notif-idx="${idx}" data-notif-id="${esc(String(n.id))}" data-notif-src="${esc(n.source)}" data-notif-target="${esc(dest.key)}" data-notif-sym="${esc(dest.symbol)}">
               <div class="notif-item-head">
                 <span class="notif-item-title"><span class="status-dot ${sevDot}" aria-hidden="true"></span><span>${esc(cleanText(n.title))}</span></span>
-                <span class="notif-item-time mono">${esc(fmtLocalTime(n.created_utc))}</span>
+                ${chevronSvg}
               </div>
               <div class="notif-item-msg">${esc(cleanText(n.message))}</div>
-              <div class="row-between sub-mt-2">${catBadge}</div>
+              <div class="notif-item-meta">
+                <div class="notif-item-pills">
+                  ${statusPill}
+                  <span class="notif-item-time mono">${esc(fmtLocalTime(n.created_utc))}</span>
+                </div>
+                <span class="notif-item-go">${esc(dest.label)} &rarr;</span>
+              </div>
               ${actionRow}
             </div>`;
         }).join('');
 
     notifPopover.el.innerHTML = `
       <div class="notif-dd-head">
-        <span class="notif-dd-title">Notification Center ${unreadTotal > 0 ? `<span class="pill ${unreadImportant > 0 ? 'pill-warn' : 'pill-neutral'}">${unreadTotal} new</span>` : ''}</span>
-        ${unreadTotal > 0 ? '<button type="button" class="btn btn-sm btn-ghost" id="notifMarkAllReadBtn">Mark all read</button>' : '<span class="card-meta">All caught up</span>'}
+        <span class="notif-dd-title">Notifications ${unreadImportant > 0 ? `<span class="pill pill-warn pill-xs">${unreadImportant} alert${unreadImportant === 1 ? '' : 's'}</span>` : ''}</span>
+        ${unreadImportant > 0 ? '<button type="button" class="btn btn-sm btn-ghost" id="notifMarkAllReadBtn">Mark read</button>' : '<span class="card-meta">All clear</span>'}
+      </div>
+      <div class="notif-ai-card ${isActionNeeded ? 'is-action' : ''}">
+        <div class="notif-ai-head">
+          <span class="notif-ai-label"><span class="aras-pulse-dot ${aiDotTone}" aria-hidden="true"></span><span>Aras AI Triage</span></span>
+          <span class="pill ${aiPillCls} pill-xs">${aiPillText}</span>
+        </div>
+        <div class="notif-ai-summary">${esc(aiSummary)}</div>
+        ${isActionNeeded ? `
+          <div class="notif-ai-foot">
+            <span class="card-meta meta-2xs">Guided directly to the alert</span>
+            <button type="button" class="btn btn-sm btn-primary" id="notifAiLeadBtn" data-ai-target="${esc(aiActionTarget)}">${esc(aiActionLabel)} &rarr;</button>
+          </div>` : ''}
       </div>
       <div class="notif-dd-tabs" role="tablist" aria-label="Notification categories">
-        <button type="button" class="notif-tab-btn ${activeTab === 'all' ? 'active' : ''}" data-notif-tab="all" role="tab" aria-selected="${activeTab === 'all'}">All <span class="notif-tab-cnt">${all.length}</span></button>
-        <button type="button" class="notif-tab-btn ${activeTab === 'important' ? 'active' : ''}" data-notif-tab="important" role="tab" aria-selected="${activeTab === 'important'}">Important <span class="notif-tab-cnt">${importantList.length}</span></button>
-        <button type="button" class="notif-tab-btn ${activeTab === 'activity' ? 'active' : ''}" data-notif-tab="activity" role="tab" aria-selected="${activeTab === 'activity'}">Settings &amp; Activity <span class="notif-tab-cnt">${activityList.length}</span></button>
+        <button type="button" class="notif-tab-btn ${activeTab === 'all' ? 'active' : ''}" data-notif-tab="all" role="tab" aria-selected="${activeTab === 'all'}"><span class="notif-tab-lbl">All</span><span class="notif-tab-cnt">${all.length}</span></button>
+        <button type="button" class="notif-tab-btn ${activeTab === 'important' ? 'active' : ''}" data-notif-tab="important" role="tab" aria-selected="${activeTab === 'important'}"><span class="notif-tab-lbl">Alerts</span><span class="notif-tab-cnt ${unreadImportant > 0 ? 'is-alert' : ''}">${importantList.length}</span></button>
+        <button type="button" class="notif-tab-btn ${activeTab === 'activity' ? 'active' : ''}" data-notif-tab="activity" role="tab" aria-selected="${activeTab === 'activity'}"><span class="notif-tab-lbl">Activity</span><span class="notif-tab-cnt">${activityList.length}</span></button>
       </div>
       <div class="notif-dd-list">${bodyHtml}</div>
       ${localActivityFeed.length ? `
         <div class="notif-dd-foot">
-          <span class="card-meta meta-2xs">Routine confirmations stay out of your workspace</span>
+          <span class="card-meta meta-2xs">Routine updates stay quiet without badge popups</span>
           <button type="button" class="btn btn-sm btn-ghost" id="notifClearActivityBtn">Clear activity</button>
         </div>` : ''}`;
 
     const listEl = notifPopover.el.querySelector('.notif-dd-list');
     if (listEl && prevScroll > 0) listEl.scrollTop = prevScroll;
+
+    $('#notifAiLeadBtn', notifPopover.el)?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const target = e.currentTarget.dataset.aiTarget || 'overview';
+      navigateToCanonicalTarget(target, leadTarget ? leadTarget.symbol : '');
+    });
 
     $$('[data-notif-tab]', notifPopover.el).forEach(btn => {
       btn.addEventListener('click', (e) => {
@@ -8243,10 +8616,34 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderNotifDropdownContent();
     });
 
-    $$('[data-open-tg-ip]', notifPopover.el).forEach(btn => {
-      btn.addEventListener('click', (e) => {
+    const activateNotifRow = (rowEl) => {
+      const nid = rowEl.dataset.notifId;
+      const src = rowEl.dataset.notifSrc;
+      const target = rowEl.dataset.notifTarget || 'overview';
+      const sym = rowEl.dataset.notifSym || '';
+      if (src === 'backend' && nid) {
+        markNotificationsRead(nid);
+      } else if (src === 'local' && nid) {
+        localActivityFeed = localActivityFeed.map(it => String(it.id) === String(nid) ? { ...it, read: true } : it);
+        saveActivityFeed(localActivityFeed);
+        renderNotificationBadge();
+      }
+      navigateToCanonicalTarget(target, sym);
+    };
+
+    $$('.notif-item[data-notif-target]', notifPopover.el).forEach(row => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
         e.stopPropagation();
-        openTelegramIpSettings();
+        activateNotifRow(row);
+      });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if (e.target.closest('button')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          activateNotifRow(row);
+        }
       });
     });
 
@@ -12148,20 +12545,34 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }, 600);
   }
 
-  function waitForServerReconnect() {
+  function waitForServerReconnect(expectedVersion = '') {
     const startedAt = Date.now();
+    let sawDrop = false;
     const timer = setInterval(async () => {
-      if (Date.now() - startedAt < 1600) return;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed < 1200) return;
+      if (elapsed > 90000) {
+        clearInterval(timer);
+        app.updateRestarting = false;
+        renderUpdates();
+        showToast('Restart took longer than expected. Reload or reopen SBTA to finish.', 'warn', { important: true, target: 'updates' });
+        return;
+      }
       try {
         const res = await fetch(`/api/health?r=${Date.now()}`, { cache: 'no-store' });
         if (res.ok) {
-          clearInterval(timer);
-          window.location.reload();
+          const data = await res.json().catch(() => ({}));
+          const liveVer = String(data.version || '');
+          const versionMatched = expectedVersion && liveVer && liveVer === expectedVersion;
+          if (sawDrop || versionMatched || elapsed > 5000) {
+            clearInterval(timer);
+            window.location.reload();
+          }
         }
       } catch {
-        // Expected while new SBTA binary swaps and restarts
+        sawDrop = true;
       }
-    }, 900);
+    }, 800);
   }
 
   async function loadUpdatesStatus() {
@@ -12182,15 +12593,26 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const listEl = $('#updatesInfoList');
     if (!listEl) return;
 
-    const dlUrl = u.recommended_download_url || 'https://shariah.proaras.app/#download';
+    const dlUrl = u.recommended_download_url || 'https://shariah.proaras.app/#/download';
     const pct = Math.min(100, Math.max(0, Number(u.download_progress_pct || 0)));
     const scaleX = Math.max(0.02, pct / 100).toFixed(3);
     const notesHtml = (u.changelog || []).length
       ? `<div class="update-changelog-list">${(u.changelog || []).map(c => `<div class="list-row-sub aras-prose">• ${renderCleanProse(c)}</div>`).join('')}</div>`
-      : '<div class="list-row-sub">Verified release metadata synced.</div>';
+      : '<div class="list-row-sub">Verified release notes synced.</div>';
     const errHtml = u.last_error
-      ? `<div class="update-error-box" role="alert">${esc(cleanText(u.last_error))}</div>`
+      ? `<div class="update-error-box" role="alert">${esc(cleanText(u.last_error))} <button type="button" class="btn btn-sm btn-ghost" id="openDownloadFallbackBtn" style="margin-left:8px;">Manual download</button></div>`
       : '';
+
+    const isSeamless = u.install_mode !== 'system_package';
+    const step1State = (u.update_available || u.downloading || u.ready_to_install || app.updateRestarting) ? 'is-done' : 'is-active';
+    const step2State = (u.ready_to_install || app.updateRestarting) ? 'is-done' : (u.update_available || u.downloading) ? 'is-active' : '';
+    const step3State = app.updateRestarting ? 'is-done' : u.ready_to_install ? 'is-active' : '';
+    const stepperHtml = `
+      <div class="update-stepper" aria-label="3-step update progress">
+        <div class="update-step ${step1State}"><span class="update-step-num">${step1State === 'is-done' ? '✓' : '1'}</span><span class="update-step-lbl">Check for Updates</span></div>
+        <div class="update-step ${step2State}"><span class="update-step-num">${step2State === 'is-done' ? '✓' : '2'}</span><span class="update-step-lbl">Download Update</span></div>
+        <div class="update-step ${step3State}"><span class="update-step-num">${step3State === 'is-done' ? '✓' : '3'}</span><span class="update-step-lbl">Install &amp; Restart</span></div>
+      </div>`;
 
     let statePill = '<span class="pill pill-pos">Up to date</span>';
     let stepBodyHtml = '';
@@ -12198,23 +12620,23 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if (app.updateRestarting) {
       statePill = '<span class="pill pill-pos">Restarting SBTA</span>';
       stepBodyHtml = `
+        ${stepperHtml}
         <div class="update-restarting-box" role="status">
           <span class="aras-pulse-dot" aria-hidden="true"></span>
-          <span>Applying verified update and restarting SBTA cleanly. Reconnecting automatically...</span>
+          <span>Installing verified update and restarting SBTA automatically. Reconnecting in a few seconds...</span>
         </div>`;
     } else if (u.ready_to_install) {
       const targetVer = u.staged_version || u.latest_version || '';
-      const isSystemPkg = u.install_mode === 'system_package';
       statePill = `<span class="pill pill-pos">Ready to Install · v${esc(targetVer)}</span>`;
       stepBodyHtml = `
+        ${stepperHtml}
         <div class="row-between">
           <div class="min-w-0">
-            <div class="list-row-title">Verified package ready for v${esc(targetVer)}</div>
-            <div class="list-row-sub">${isSystemPkg ? 'Signature and SHA-256 verified. Launch the system installer while keeping your vault and history intact.' : 'Signature and SHA-256 verified. Installing preserves all encrypted keys, balances, and AI memory automatically.'}</div>
+            <div class="list-row-title">SBTA v${esc(targetVer)} is downloaded and verified</div>
+            <div class="list-row-sub">${isSeamless ? 'Signature and integrity verified. Click once to swap in-place and restart SBTA automatically with all keys, balances, and AI memory preserved.' : 'Signature and integrity verified. Click to launch the system installer while keeping all keys and history intact.'}</div>
           </div>
           <div class="head-actions">
-            <button type="button" class="btn btn-sm btn-primary" id="installStagedUpdateBtn">${isSystemPkg ? 'Launch Verified Installer' : 'Install Update &amp; Restart'}</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="openDownloadFallbackBtn">Open Download Page</button>
+            <button type="button" class="btn btn-sm btn-primary" id="installStagedUpdateBtn">${isSeamless ? 'Install &amp; Restart' : 'Install Verified Package'}</button>
           </div>
         </div>
         <div class="update-prog-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
@@ -12222,13 +12644,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </div>`;
     } else if (u.downloading) {
       const dlBytes = formatBytesCompact(u.downloaded_bytes || 0);
-      const totBytes = Number(u.total_bytes || 0) > 0 ? formatBytesCompact(u.total_bytes) : 'checking size...';
+      const totBytes = Number(u.total_bytes || 0) > 0 ? formatBytesCompact(u.total_bytes) : 'connecting...';
       statePill = `<span class="pill pill-info">Downloading ${pct.toFixed(0)}%</span>`;
       stepBodyHtml = `
+        ${stepperHtml}
         <div class="row-between">
           <div class="min-w-0">
-            <div class="list-row-title">Downloading Update v${esc(u.latest_version || '')}</div>
-            <div class="list-row-sub">Verifying package signature &amp; integrity...</div>
+            <div class="list-row-title">Downloading SBTA v${esc(u.latest_version || '')} directly inside the app</div>
+            <div class="list-row-sub">One-time direct link active; closes automatically after verification completes.</div>
           </div>
           <span class="card-meta mono">${esc(dlBytes)} / ${esc(totBytes)} (${pct.toFixed(1)}%)</span>
         </div>
@@ -12238,24 +12661,24 @@ html[data-theme="light"] .mismatch-prompt-banner {
     } else if (u.update_available) {
       statePill = `<span class="pill pill-info">v${esc(u.latest_version)} available</span>`;
       stepBodyHtml = `
+        ${stepperHtml}
         <div class="row-between">
           <div class="min-w-0">
             <div class="list-row-title">SBTA v${esc(u.latest_version)} is ready to download</div>
-            <div class="list-row-sub">Downloads directly inside SBTA with automatic cryptographic signature and SHA-256 verification.</div>
+            <div class="list-row-sub">Opens a temporary direct download link inside SBTA, verifies package integrity, and installs in-place without rebooting.</div>
           </div>
           <div class="head-actions">
             <button type="button" class="btn btn-sm btn-primary" id="startUpdateDownloadBtn">Download Update v${esc(u.latest_version)}</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="openDownloadFallbackBtn">Open Download Page</button>
           </div>
         </div>`;
     } else {
       stepBodyHtml = `
+        ${stepperHtml}
         <div class="row-between">
           <div class="min-w-0">
             <div class="list-row-title">SBTA v${esc(u.current_version)} is up to date</div>
-            <div class="list-row-sub">Automatic cryptographic release signature verification is active.</div>
+            <div class="list-row-sub">Updates download, verify, and restart in 3 clicks directly inside SBTA with zero manual reinstalls.</div>
           </div>
-          <button type="button" class="btn btn-sm" id="openDownloadFallbackBtn">Open Download Page</button>
         </div>`;
     }
 
@@ -12263,7 +12686,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       <div class="list-row">
         <div class="list-row-main">
           <div class="list-row-title">Installed Version</div>
-          <div class="list-row-sub">Cryptographic signed release verification enabled</div>
+          <div class="list-row-sub">Automatic release signature and integrity protection active</div>
         </div>
         <div class="list-row-right">
           <span class="pill pill-neutral mono">v${esc(u.current_version)}</span>
@@ -12286,15 +12709,15 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $('#startUpdateDownloadBtn', listEl)?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
-      btn.textContent = 'Starting Download...';
+      btn.textContent = 'Connecting...';
       try {
         const res = await apiJson('/api/updates/download', { method: 'POST', body: '{}' });
         app.updates = res.status || res;
         renderUpdates();
         if (app.updates && app.updates.downloading) ensureUpdatePolling();
-        showToast(`Downloading signed update v${app.updates?.latest_version || u.latest_version}`, 'pos');
+        showToast(`Downloading verified update v${app.updates?.latest_version || u.latest_version}`, 'pos', { target: 'updates' });
       } catch (e) {
-        showToast(e.message, 'neg');
+        showToast(e.message, 'neg', { target: 'updates' });
         btn.disabled = false;
         btn.textContent = `Download Update v${u.latest_version}`;
       }
@@ -12305,6 +12728,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       btn.disabled = true;
       btn.textContent = 'Installing...';
       try {
+        const expectedVer = u.staged_version || u.latest_version || '';
         const res = await apiJson('/api/updates/install', {
           method: 'POST',
           body: JSON.stringify({ relaunch: true })
@@ -12313,16 +12737,16 @@ html[data-theme="light"] .mismatch-prompt-banner {
           app.updateRestarting = true;
           stopUpdatePolling();
           renderUpdates();
-          showToast('Update installed cleanly. Restarting SBTA...', 'pos');
-          waitForServerReconnect();
+          showToast('Update installed cleanly. Restarting SBTA...', 'pos', { target: 'updates' });
+          waitForServerReconnect(expectedVer);
         } else {
-          showToast(cleanText(res.message || 'Verified installer launched cleanly'), 'pos');
+          showToast(cleanText(res.message || 'Verified installer launched cleanly'), 'pos', { target: 'updates' });
           await loadUpdatesStatus();
         }
       } catch (e) {
-        showToast(e.message, 'neg');
+        showToast(e.message, 'neg', { target: 'updates' });
         btn.disabled = false;
-        btn.textContent = 'Install Update & Restart';
+        btn.textContent = isSeamless ? 'Install & Restart' : 'Install Verified Package';
       }
     });
   }
