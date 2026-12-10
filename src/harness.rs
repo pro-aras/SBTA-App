@@ -978,8 +978,8 @@ impl QwenHarness {
                 "2.6 GB",
                 &["Nanbeige4.3-3B-Q4_K_M.gguf"],
                 DEFAULT_MODEL_DOWNLOAD_URL,
-                "q5_1",
-                "q5_1",
+                "f16",
+                "f16",
                 true,
                 0.60,
                 0.95,
@@ -991,8 +991,8 @@ impl QwenHarness {
                 "2.5 GB",
                 &["Aras-AI-4B-Q4_K_M.gguf", "aras-ai-4b-q4_k_m.gguf"],
                 ARAS_4B_DOWNLOAD_URL,
-                "q4_0",
-                "q4_0",
+                "f16",
+                "f16",
                 false,
                 0.45,
                 0.90,
@@ -1004,8 +1004,8 @@ impl QwenHarness {
                 "3.5 GB",
                 &["Nanbeige4.3-3B-Q6_K.gguf"],
                 NANBEIGE_HQ_DOWNLOAD_URL,
-                "q8_0",
-                "q5_1",
+                "f16",
+                "f16",
                 false,
                 0.60,
                 0.95,
@@ -1017,8 +1017,8 @@ impl QwenHarness {
                 "2.5 GB",
                 &["Qwen3-4B-Q4_K_M.gguf"],
                 "",
-                "q4_0",
-                "q4_0",
+                "f16",
+                "f16",
                 false,
                 0.45,
                 0.85,
@@ -1139,8 +1139,8 @@ impl QwenHarness {
                     resolved_path: Some(p),
                     download_url: String::new(),
                     target_filename: fname,
-                    kv_k: if is_nanbeige { "q8_0" } else { "q4_0" }.to_string(),
-                    kv_v: if is_nanbeige { "q5_1" } else { "q4_0" }.to_string(),
+                    kv_k: "f16".to_string(),
+                    kv_v: "f16".to_string(),
                     default_temp: if is_nanbeige { 0.60 } else { 0.45 },
                     default_top_p: if is_nanbeige { 0.95 } else { 0.90 },
                 });
@@ -1523,7 +1523,7 @@ impl QwenHarness {
         let bin = Self::resolve_infer_binary()
             .ok_or_else(|| "sbta-infer native binary not found".to_string())?;
         let threads = Self::optimal_threads();
-        let threads_batch = (threads * 2).min(16);
+        let threads_batch = threads;
 
         // Reserve a free ephemeral loopback port
         let port = {
@@ -1548,16 +1548,7 @@ impl QwenHarness {
         let (kv_k, kv_v) = active_card
             .as_ref()
             .map(|c| (c.kv_k.as_str(), c.kv_v.as_str()))
-            .unwrap_or_else(|| {
-                let is_nb = inspect_gguf_header(&model_path)
-                    .map(|m| m.architecture.eq_ignore_ascii_case("nanbeige"))
-                    .unwrap_or(false);
-                if is_nb {
-                    ("q5_1", "q5_1")
-                } else {
-                    ("q4_0", "q4_0")
-                }
-            });
+            .unwrap_or(("f16", "f16"));
 
         let mut cmd = Command::new(&bin);
         cmd.arg("-m")
@@ -1576,13 +1567,13 @@ impl QwenHarness {
                 "--batch-size",
                 "512",
                 "--ubatch-size",
-                "256",
+                "512",
                 "--cache-type-k",
                 kv_k,
                 "--cache-type-v",
                 kv_v,
                 "--flash-attn",
-                "on",
+                "off",
                 "--load-mode",
                 "none",
                 "--parallel",

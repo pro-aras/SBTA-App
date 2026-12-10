@@ -566,7 +566,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Pre-warm Aras AI live greeting cache right after startup so Overview displays it immediately.
         let st_brief = Arc::clone(&state);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             let _ = st_brief
                 .brain
                 .generate_live_briefing(&st_brief.ledger, &st_brief.vault, false)

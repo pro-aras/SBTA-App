@@ -1654,7 +1654,7 @@ impl BrainEngine {
             PreparedChatTurn::Immediate(reply) => reply,
             PreparedChatTurn::Llm(req) => {
                 let enable_thinking = thinking_mode == ThinkingMode::Deep;
-                let max_toks = if enable_thinking { 1400 } else { 360 };
+                let max_toks = if enable_thinking { 1400 } else { 260 };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()
                     && !chat_cfg.model_name.trim().is_empty()
@@ -1761,7 +1761,7 @@ impl BrainEngine {
                 let max_toks = if thinking_mode == ThinkingMode::Deep {
                     1400
                 } else {
-                    360
+                    260
                 };
                 let comp_res = if chat_cfg.mode == "custom"
                     && !chat_cfg.endpoint_url.trim().is_empty()
@@ -2712,6 +2712,9 @@ pub fn render_scoped_turn_state(
         snap.display_currency.as_str()
     };
     let fmt_cur = |usd: f64| -> String { format!("{:.2} {cur}", usd * disp_rate) };
+    let clip_line = |s: &str, max_chars: usize| -> String {
+        s.trim().chars().take(max_chars).collect()
+    };
     let now_local = Local::now();
 
     let mut lines: Vec<String> = Vec::with_capacity(14);
@@ -2825,7 +2828,12 @@ pub fn render_scoped_turn_state(
     if !snap.active_hypotheses.is_empty() {
         lines.push(format!(
             "ActiveHypotheses: {}",
-            snap.active_hypotheses.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+            snap.active_hypotheses
+                .iter()
+                .take(1)
+                .map(|s| clip_line(s, 130))
+                .collect::<Vec<_>>()
+                .join(" | ")
         ));
     }
 
@@ -2926,7 +2934,7 @@ pub fn render_scoped_turn_state(
         let top_p: Vec<String> = snap
             .positions
             .iter()
-            .take(5)
+            .take(3)
             .map(|p| format!("{}({},{:+.1}%,{})", p.symbol, fmt_cur(p.value_usd), p.unrealized_pnl_pct, p.halal_status))
             .collect();
         lines.push(format!("TopHoldings({} total): {}", snap.positions.len(), top_p.join(", ")));
@@ -2934,19 +2942,34 @@ pub fn render_scoped_turn_state(
     if !snap.recent_decisions.is_empty() {
         lines.push(format!(
             "RecentDecisions: {}",
-            snap.recent_decisions.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_decisions
+                .iter()
+                .take(1)
+                .map(|s| clip_line(s, 140))
+                .collect::<Vec<_>>()
+                .join(" | ")
         ));
     }
     if !snap.recent_post_mortems.is_empty() {
         lines.push(format!(
             "RecentLessons: {}",
-            snap.recent_post_mortems.iter().take(1).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_post_mortems
+                .iter()
+                .take(1)
+                .map(|s| clip_line(s, 140))
+                .collect::<Vec<_>>()
+                .join(" | ")
         ));
     }
     if !snap.recent_news.is_empty() {
         lines.push(format!(
             "NewsRadar: {}",
-            snap.recent_news.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
+            snap.recent_news
+                .iter()
+                .take(1)
+                .map(|s| clip_line(s, 120))
+                .collect::<Vec<_>>()
+                .join(" | ")
         ));
     }
     let mems: Vec<_> = ledger
@@ -2954,10 +2977,13 @@ pub fn render_scoped_turn_state(
         .unwrap_or_default()
         .into_iter()
         .filter(|m| m.source != "system_sync")
-        .take(5)
+        .take(3)
         .collect();
     if !mems.is_empty() {
-        let mem_s: Vec<String> = mems.into_iter().map(|m| format!("{}: {}", m.key, m.value)).collect();
+        let mem_s: Vec<String> = mems
+            .into_iter()
+            .map(|m| format!("{}: {}", m.key, clip_line(&m.value, 100)))
+            .collect();
         lines.push(format!("UserPreferences: {}", mem_s.join(" | ")));
     }
 
@@ -3065,10 +3091,11 @@ fn build_clean_history(
             || m.mode == "off_topic_web"
             || m.mode == "proactive_companion"
             || m.content.starts_with("Aras AI local model is warming up.")
+            || m.content.contains("Current verified snapshot:")
         {
             continue;
         }
-        let clipped: String = m.content.trim().chars().take(300).collect();
+        let clipped: String = m.content.trim().chars().take(220).collect();
         if clipped.is_empty() {
             continue;
         }
@@ -3084,8 +3111,8 @@ fn build_clean_history(
         }
     }
 
-    if filtered.len() > 8 {
-        let start = filtered.len() - 8;
+    if filtered.len() > 6 {
+        let start = filtered.len() - 6;
         filtered.drain(..start);
     }
     while filtered.first().map(|(r, _)| r.as_str()) == Some("assistant") {
