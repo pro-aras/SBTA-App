@@ -10,6 +10,11 @@
 use crate::algo_evo::{
     detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, ALGO_FAMILIES, HORIZONS,
 };
+use crate::aras_core::{
+    build_sim_panel_from_bars, load_embedded_aras_core, ArasCoreAllocationDecision,
+    ArasCoreEngine, ArasCoreStatusView, HardRiskConstraints, LossCausationEngine, LossCause,
+    MarketRegime, ProbationState, PurgedWalkForwardConfig, MIN_EMBARGO_BARS,
+};
 use crate::autonomous::{
     has_matching_binance_key, resolve_current_calibration, AutonomousCalibration,
 };
@@ -124,6 +129,17 @@ pub struct LiveBrainContext {
     pub cmm_trained: bool,
     pub cmm_tracked_symbols: usize,
     pub cmm_signals: HashMap<String, CmmStepSignal>,
+    pub aras_core_generation: u32,
+    pub aras_core_trained: bool,
+    pub aras_core_exposure_governor_pct: f64,
+    pub aras_core_market_dd_hazard_ema: f64,
+    pub aras_core_regime_label: String,
+    pub aras_core_probation_active: bool,
+    pub aras_core_last_weakness_top: Option<String>,
+    pub aras_core_step_depth: f64,
+    pub aras_core_surprise_z: f64,
+    pub aras_core_dominant_stance: String,
+    pub aras_core_step_trace_summary: String,
     pub cycle_blocks: HashMap<String, String>,
     pub recent_decisions: Vec<String>,
     pub recent_news: Vec<String>,
@@ -283,6 +299,8 @@ impl Drop for AmbientInFlightGuard {
 pub struct BrainEngine {
     harness: Arc<QwenHarness>,
     http: reqwest::Client,
+    aras_core: Arc<Mutex<ArasCoreEngine>>,
+    last_aras_core_allocation: Mutex<Option<ArasCoreAllocationDecision>>,
     cmm: Mutex<CmmEngine>,
     cmm_hydrated: AtomicBool,
     last_cmm_signals: Mutex<HashMap<String, CmmStepSignal>>,
@@ -311,9 +329,12 @@ impl BrainEngine {
         }
         let http = b.build().unwrap_or_else(|_| reqwest::Client::new());
         let (live_ctx_tx, _) = watch::channel(Arc::new(LiveBrainContext::default()));
+        let aras_core = Arc::new(Mutex::new(init_default_aras_core_engine()));
         Self {
             harness: Arc::new(QwenHarness::new()),
             http,
+            aras_core,
+            last_aras_core_allocation: Mutex::new(None),
             cmm: Mutex::new(CmmEngine::load_default()),
             cmm_hydrated: AtomicBool::new(false),
             last_cmm_signals: Mutex::new(HashMap::new()),
@@ -335,6 +356,430 @@ impl BrainEngine {
 
     pub fn live_context(&self) -> Arc<LiveBrainContext> {
         self.live_ctx_tx.borrow().clone()
+    }
+
+    pub fn aras_core_status(&self) -> ArasCoreStatusView {
+        if let Ok(guard) = self.aras_core.lock() {
+            return guard.status_view();
+        }
+        ArasCoreEngine::from_weights(
+            load_embedded_aras_core().unwrap_or_else(|_| {
+                crate::aras_core::ArasCoreWeights::new_untrained(
+                    crate::aras_core::ArasCoreConfig::default(),
+                    42,
+                )
+            }),
+            None,
+            None,
+            false,
+        )
+        .status_view()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_aras_core_allocation(
+        &self,
+        bars_by_sym: &HashMap<String, Vec<sbta_features::Bar>>,
+        current_weights: &HashMap<String, f64>,
+        free_cash_frac: f64,
+        user_caps: &HardRiskConstraints,
+        news_caution_cap: Option<f64>,
+        shariah_green: Option<&HashMap<String, bool>>,
+        managed_allowed: Option<&HashMap<String, bool>>,
+    ) -> ArasCoreAllocationDecision {
+        let decision = if let Ok(mut guard) = self.aras_core.lock() {
+            guard.step_and_allocate_with_eligibility(
+                bars_by_sym,
+                current_weights,
+                free_cash_frac,
+                user_caps,
+                news_caution_cap,
+                shariah_green,
+                managed_allowed,
+            )
+        } else {
+            let mut fallback = init_default_aras_core_engine();
+            fallback.step_and_allocate_with_eligibility(
+                bars_by_sym,
+                current_weights,
+                free_cash_frac,
+                user_caps,
+                news_caution_cap,
+                shariah_green,
+                managed_allowed,
+            )
+        };
+        if let Ok(mut cache) = self.last_aras_core_allocation.lock() {
+            *cache = Some(decision.clone());
+        }
+        decision
+    }
+
+    pub fn latest_aras_core_allocation(&self) -> Option<ArasCoreAllocationDecision> {
+        self.last_aras_core_allocation
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Autonomous Aras Core self-diagnosis, strict 4-control falsification, probation state update,
+    /// atomic checkpoint save, and plain-English Evolution Journal recording.
+    pub fn run_aras_core_evolution_pass(
+        &self,
+        ledger: &LedgerDb,
+        bars_by_sym: &HashMap<String, Vec<sbta_features::Bar>>,
+    ) -> Result<Option<String>, String> {
+        // 1. Align chronological hourly bars across liquid symbols (>= 120 bars each, up to 10 symbols).
+        let mut sym_candidates: Vec<(String, usize)> = bars_by_sym
+            .iter()
+            .filter(|(_, v)| v.len() >= 120)
+            .map(|(s, v)| (s.clone(), v.len()))
+            .collect();
+        sym_candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sym_candidates.truncate(10);
+        if sym_candidates.len() < 2 {
+            return Ok(None);
+        }
+
+        let mut symbols: Vec<String> = sym_candidates.into_iter().map(|(s, _)| s).collect();
+        symbols.sort();
+
+        // Build per-symbol timestamp map and find strictly shared chronological timestamps.
+        let mut per_sym_maps: Vec<HashMap<i64, sbta_features::Bar>> =
+            Vec::with_capacity(symbols.len());
+        for sym in &symbols {
+            let mut m = HashMap::new();
+            if let Some(bars) = bars_by_sym.get(sym) {
+                for &b in bars {
+                    if b.open > 0.0 && b.high > 0.0 && b.low > 0.0 && b.close > 0.0 {
+                        m.insert(b.open_time_ms, b);
+                    }
+                }
+            }
+            per_sym_maps.push(m);
+        }
+
+        let mut common_times: Vec<i64> = per_sym_maps[0]
+            .keys()
+            .copied()
+            .filter(|ts| per_sym_maps.iter().skip(1).all(|m| m.contains_key(ts)))
+            .collect();
+        common_times.sort_unstable();
+        if common_times.len() < 240 {
+            return Ok(None);
+        }
+
+        let mut bars_panel: Vec<Vec<Option<sbta_features::Bar>>> =
+            Vec::with_capacity(common_times.len());
+        for &ts in &common_times {
+            let mut row = Vec::with_capacity(symbols.len());
+            for m in &per_sym_maps {
+                row.push(m.get(&ts).copied());
+            }
+            bars_panel.push(row);
+        }
+        let shariah_flags = vec![true; symbols.len()];
+
+        // 2. Snapshot model weights & falsified ledger without holding mutex during heavy compute.
+        let (weights_snap, incumbent_algo, current_gen, falsified_snap) = {
+            let guard = self
+                .aras_core
+                .lock()
+                .map_err(|_| "aras_core mutex poisoned".to_string())?;
+            (
+                guard.weights.clone(),
+                guard.weights.algorithm,
+                guard.weights.generation,
+                guard.falsified_ledger.clone(),
+            )
+        };
+        if !weights_snap.is_trained {
+            return Ok(None);
+        }
+
+        let (panel, bar_paths) = build_sim_panel_from_bars(
+            &symbols,
+            &common_times,
+            &bars_panel,
+            &weights_snap,
+            &shariah_flags,
+        )?;
+        if panel.len() < 200 {
+            return Ok(None);
+        }
+
+        let profile = ledger.get_profile().unwrap_or_default();
+        let constraints = HardRiskConstraints {
+            max_coin_pct: (profile.max_coin_alloc_pct.clamp(5.0, 50.0)) / 100.0,
+            user_reserve_floor: (profile.reserve_cash_pct.clamp(0.0, 80.0)) / 100.0,
+            daily_loss_stop_hit: false,
+            drawdown_pause_hit: false,
+            fee_bps_roundtrip: 20.0,
+        };
+
+        // 3. Diagnose loss causes across full-information counterfactual history.
+        let mut lce = LossCausationEngine {
+            falsified_ledger: falsified_snap,
+        };
+        let inc_eval = lce.evaluate_full_info_counterfactuals(
+            &symbols,
+            &panel,
+            0,
+            panel.len(),
+            &constraints,
+            &incumbent_algo,
+        );
+        let regime_slices: Vec<MarketRegime> = panel.iter().map(|s| s.regime).collect();
+        let latest_regime_label = panel
+            .last()
+            .map(|s| s.regime.label().to_string())
+            .unwrap_or_else(|| "mean_revert".to_string());
+        let weakness_map = lce.diagnose_loss_causes(&inc_eval.trades, &bar_paths, &regime_slices);
+
+        // Persist top significant diagnosed weaknesses into SQLite.
+        let sig_slices: Vec<_> = weakness_map
+            .slice_weaknesses
+            .iter()
+            .filter(|s| s.significant)
+            .take(4)
+            .collect();
+        for sw in &sig_slices {
+            let cause_plain = humanize_loss_cause(sw.dominant_cause);
+            let reg_part = sw.slice_key.split('|').next().unwrap_or(&latest_regime_label);
+            let summary = format!(
+                "Flagged {} across {} recent trades in {} conditions.",
+                cause_plain,
+                sw.n_trades,
+                humanize_aras_regime(reg_part)
+            );
+            let _ = ledger.record_aras_core_weakness(
+                reg_part,
+                &sw.slice_key,
+                sw.dominant_cause.label(),
+                sw.total_net_pnl_bps,
+                sw.p_holm,
+                "flagged",
+                &summary,
+            );
+        }
+        if sig_slices.is_empty() {
+            for attr in weakness_map
+                .cause_attributions
+                .iter()
+                .filter(|c| c.significant)
+                .take(3)
+            {
+                let summary = format!(
+                    "Flagged {} across {} affected trades.",
+                    humanize_loss_cause(attr.cause),
+                    attr.affected_trades
+                );
+                let _ = ledger.record_aras_core_weakness(
+                    &latest_regime_label,
+                    &format!("{}|portfolio|all|all", latest_regime_label),
+                    attr.cause.label(),
+                    -attr.attributed_loss_bps,
+                    attr.p_holm,
+                    "flagged",
+                    &summary,
+                );
+            }
+        }
+
+        // 4. Synthesize targeted counter-algorithms and verify strictly against all 4 null controls.
+        let candidates = lce.synthesize_counter_algorithms(
+            &weakness_map,
+            &incumbent_algo,
+            current_gen,
+            &lce.falsified_ledger,
+        );
+
+        if candidates.is_empty() {
+            let journal_entry = format!(
+                "Completed autonomous audit across {} liquid pairs in {} conditions. No statistically significant weakness required a rule change, so active settings remain unchanged.",
+                symbols.len(),
+                humanize_aras_regime(&latest_regime_label)
+            );
+            let _ = ledger.record_aras_core_evolution(
+                current_gen,
+                "incumbent_verified",
+                "none",
+                false,
+                false,
+                0.0,
+                0.0,
+                1.0,
+                &journal_entry,
+            );
+            if let Ok(mut guard) = self.aras_core.lock() {
+                guard.falsified_ledger = lce.falsified_ledger;
+                guard.record_evolution_outcome(weakness_map, journal_entry.clone());
+            }
+            return Ok(Some(journal_entry));
+        }
+
+        let wf_cfg = if panel.len() >= 800 {
+            PurgedWalkForwardConfig::default()
+        } else if panel.len() >= 380 {
+            PurgedWalkForwardConfig {
+                n_folds: 3,
+                embargo_bars: MIN_EMBARGO_BARS,
+                min_oos_bars_per_fold: 96,
+                alpha: 0.05,
+            }
+        } else {
+            PurgedWalkForwardConfig {
+                n_folds: 2,
+                embargo_bars: MIN_EMBARGO_BARS,
+                min_oos_bars_per_fold: 60,
+                alpha: 0.05,
+            }
+        };
+
+        let mut best_pass: Option<(crate::aras_core::AlgorithmCandidate, crate::aras_core::FalsificationReport)> = None;
+        let mut best_reject: Option<(crate::aras_core::AlgorithmCandidate, crate::aras_core::FalsificationReport)> = None;
+
+        for cand in candidates.into_iter().take(4) {
+            let rep = lce.falsify_candidate_strict(&symbols, &panel, &cand, &constraints, &wf_cfg);
+            if rep.passed {
+                let replace = best_pass
+                    .as_ref()
+                    .map(|(_, prev)| rep.mean_daily_edge_bps > prev.mean_daily_edge_bps)
+                    .unwrap_or(true);
+                if replace {
+                    best_pass = Some((cand, rep));
+                }
+            } else {
+                let replace = best_reject
+                    .as_ref()
+                    .map(|(_, prev)| rep.mean_daily_edge_bps > prev.mean_daily_edge_bps)
+                    .unwrap_or(true);
+                if replace {
+                    best_reject = Some((cand, rep));
+                }
+            }
+        }
+
+        // 5. Update engine state, ProbationTracker, atomic persistence, and Evolution Journal.
+        let (
+            log_gen,
+            cand_name,
+            loss_cause_lbl,
+            promoted,
+            probation_active,
+            oos_delta_bps_day,
+            max_dd_delta_pct,
+            p_holm_max,
+            journal_entry,
+        ) = if let Some((best_cand, rep)) = best_pass {
+            let p_max = rep
+                .p_holm_incumbent
+                .max(rep.p_holm_ablation)
+                .max(rep.p_holm_circular_shift)
+                .max(rep.p_holm_yoked_sizing);
+            let dd_delta_pct = (rep.oos_cand_max_dd - rep.oos_inc_max_dd) * 100.0;
+            let mut prob_now = false;
+            let mut next_gen = current_gen;
+            if let Ok(mut guard) = self.aras_core.lock() {
+                guard.falsified_ledger = lce.falsified_ledger;
+                if matches!(
+                    guard.probation.state,
+                    ProbationState::Idle
+                        | ProbationState::Promoted { .. }
+                        | ProbationState::RolledBack { .. }
+                ) && guard
+                    .probation
+                    .start_probation(best_cand.clone(), panel.len(), 72, 150.0, 0.12)
+                    .is_ok()
+                {
+                    prob_now = true;
+                } else {
+                    prob_now = matches!(guard.probation.state, ProbationState::ActiveProbation { .. });
+                }
+                next_gen = guard.weights.generation;
+                if guard.live_path.is_some() {
+                    let _ = guard.save_live();
+                }
+            }
+            let cause_plain = humanize_loss_cause(best_cand.target_cause);
+            let entry = format!(
+                "Tested a targeted safeguard for {} across {} sealed validation periods. It beat all four strict verification checks (+{:.2}% daily improvement, {:.2}% drawdown change) and entered supervised 25% probation.",
+                cause_plain,
+                rep.n_folds,
+                rep.mean_daily_edge_bps / 100.0,
+                dd_delta_pct
+            );
+            (
+                next_gen,
+                best_cand.id,
+                best_cand.target_cause.label().to_string(),
+                true,
+                prob_now,
+                rep.mean_daily_edge_bps,
+                dd_delta_pct,
+                p_max,
+                entry,
+            )
+        } else if let Some((rej_cand, rep)) = best_reject {
+            let p_max = rep
+                .p_holm_incumbent
+                .max(rep.p_holm_ablation)
+                .max(rep.p_holm_circular_shift)
+                .max(rep.p_holm_yoked_sizing);
+            let dd_delta_pct = (rep.oos_cand_max_dd - rep.oos_inc_max_dd) * 100.0;
+            let cause_plain = humanize_loss_cause(rej_cand.target_cause);
+            let entry = format!(
+                "Audited {} and tested a candidate adjustment across {} validation periods. The candidate did not clear all four strict verification controls, so it was rejected and current live rules stayed unchanged.",
+                cause_plain,
+                rep.n_folds.max(1)
+            );
+            let prob_now = if let Ok(mut guard) = self.aras_core.lock() {
+                guard.falsified_ledger = lce.falsified_ledger;
+                matches!(guard.probation.state, ProbationState::ActiveProbation { .. })
+            } else {
+                false
+            };
+            (
+                current_gen,
+                rej_cand.id,
+                rej_cand.target_cause.label().to_string(),
+                false,
+                prob_now,
+                rep.mean_daily_edge_bps,
+                dd_delta_pct,
+                p_max,
+                entry,
+            )
+        } else {
+            let entry = "Completed autonomous audit with no eligible adjustments; live rules remain unchanged.".to_string();
+            (
+                current_gen,
+                "none".to_string(),
+                "none".to_string(),
+                false,
+                false,
+                0.0,
+                0.0,
+                1.0,
+                entry,
+            )
+        };
+
+        let _ = ledger.record_aras_core_evolution(
+            log_gen,
+            &cand_name,
+            &loss_cause_lbl,
+            promoted,
+            probation_active,
+            oos_delta_bps_day,
+            max_dd_delta_pct,
+            p_holm_max,
+            &journal_entry,
+        );
+        if let Ok(mut guard) = self.aras_core.lock() {
+            guard.record_evolution_outcome(weakness_map, journal_entry.clone());
+        }
+        Ok(Some(journal_entry))
     }
 
     /// Rebuilds the 100% offline, in-RAM cross-module state shared across SpotEngine, JEPA, CMM,
@@ -503,6 +948,7 @@ impl BrainEngine {
 
         let cmm_st = self.cmm_status(ledger);
         let cmm_signals = self.latest_cmm_signals(ledger);
+        let aras_st = self.aras_core_status();
         let cycle_blocks = self.latest_cycle_block_reasons();
         let recent_decisions: Vec<String> = ledger
             .list_decisions(8)
@@ -609,8 +1055,16 @@ impl BrainEngine {
             jepa_latent_mse: j_mse,
             jepa_episodes_resolved: j_ep_res,
             jepa_episodes_total: j_ep_tot,
-            regime_label: reg.dominant_label,
-            regime_probs: reg.probabilities,
+            regime_label: if aras_st.trained {
+                humanize_aras_regime(&aras_st.regime_label).to_string()
+            } else {
+                reg.dominant_label
+            },
+            regime_probs: if aras_st.trained {
+                aras_st.regime_probs
+            } else {
+                reg.probabilities
+            },
             regime_transition_risk: reg.transition_risk,
             active_hypotheses,
             recent_post_mortems,
@@ -618,6 +1072,21 @@ impl BrainEngine {
             cmm_trained: cmm_st.trained,
             cmm_tracked_symbols: cmm_st.tracked_symbols,
             cmm_signals,
+            aras_core_generation: aras_st.generation,
+            aras_core_trained: aras_st.trained,
+            aras_core_exposure_governor_pct: aras_st.exposure_governor_pct,
+            aras_core_market_dd_hazard_ema: aras_st.market_dd_hazard_ema,
+            aras_core_regime_label: humanize_aras_regime(&aras_st.regime_label).to_string(),
+            aras_core_probation_active: aras_st.probation_active,
+            aras_core_last_weakness_top: aras_st.last_weakness_top,
+            aras_core_step_depth: aras_st.step_jepa_depth,
+            aras_core_surprise_z: aras_st.step_jepa_surprise_z,
+            aras_core_dominant_stance: aras_st.dominant_stance,
+            aras_core_step_trace_summary: aras_st
+                .latest_step_trace
+                .last()
+                .map(|s| s.summary.clone())
+                .unwrap_or_default(),
             cycle_blocks,
             recent_decisions,
             recent_news,
@@ -4161,7 +4630,7 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
         _ => "steady",
     };
     format!(
-        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|tred={}|dred={}|ipupd={}|alerts={}|asig={}|evt={}|mode={}|paused={}|key={}|env={}|cur={}",
+        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|acgen={}|acexp={}|acdd={}|tred={}|dred={}|ipupd={}|alerts={}|asig={}|evt={}|mode={}|paused={}|key={}|env={}|cur={}",
         eq_bucket,
         cash_bucket,
         snap.positions.len(),
@@ -4169,6 +4638,9 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
         spot_pnl_sign,
         snap.regime_label,
         snap.jepa_episodes_resolved,
+        snap.aras_core_generation,
+        (snap.aras_core_exposure_governor_pct / 5.0).round() as i64,
+        (snap.aras_core_market_dd_hazard_ema * 20.0).round() as i64,
         snap.tradable_held_red_count,
         snap.quarantined_or_dust_red_count,
         snap.ip_needs_binance_update,
@@ -4251,8 +4723,28 @@ fn build_ambient_compact_brief(
 
     // Compact natural-English state brief (~105 tokens) paired with static 6-slot prompt
     // so total prefill + 6-sentence executive decode finishes cleanly in <9.5s on CPU with zero truncation.
+    let weakness_brief = snap
+        .aras_core_last_weakness_top
+        .as_deref()
+        .map(|s| format!("top watch: {}", clean_ambient_prose(s)))
+        .unwrap_or_else(|| "no flagged weaknesses".to_string());
+    let step_note = if !snap.aras_core_step_trace_summary.is_empty() {
+        format!(
+            "StepJEPA {:.1} steps, stance {}, surprise {:+.1}z ({})",
+            snap.aras_core_step_depth,
+            snap.aras_core_dominant_stance,
+            snap.aras_core_surprise_z,
+            clean_ambient_prose(&snap.aras_core_step_trace_summary)
+        )
+    } else {
+        format!(
+            "StepJEPA {:.1} steps, stance {}",
+            snap.aras_core_step_depth,
+            if snap.aras_core_dominant_stance.is_empty() { "Balanced" } else { snap.aras_core_dominant_stance.as_str() }
+        )
+    };
     let compact_state = format!(
-        "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, 20bp fee hurdle, {} tradable RED.\nIntelligence: {} regime, JEPA Gen {} ({}/{} resolved episodes, {:.0}bp RMSE), CMM tracking {} coins. Last: {}.\nAlerts: {}.",
+        "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, {} tradable RED.\nAras Core: Gen {}, {} regime, target exposure {:.0}%, crash risk {:.0}% ({}; {}). Last: {}.\nAlerts: {}.",
         if snap.account_environment == "live" { "Live Spot" } else { "Testnet" },
         snap.ai_mode,
         if snap.bot_paused { "paused" } else { "active" },
@@ -4262,12 +4754,12 @@ fn build_ambient_compact_brief(
         snap.active_max_coin_pct,
         snap.active_reserve_floor_pct,
         snap.tradable_held_red_count,
+        snap.aras_core_generation,
         regime_clean,
-        snap.jepa_generation,
-        snap.jepa_episodes_resolved,
-        snap.jepa_episodes_total,
-        snap.jepa_live_rmse_bps,
-        snap.cmm_tracked_symbols,
+        snap.aras_core_exposure_governor_pct,
+        snap.aras_core_market_dd_hazard_ema * 100.0,
+        step_note,
+        weakness_brief,
         dec_snip,
         alerts_brief_full
     );
@@ -4419,15 +4911,32 @@ fn build_deterministic_ambient_pulse(
             .to_string()
     };
 
-    let performance_critique = format!(
-        "JEPA Gen {} resolved {}/{} episodes at {:.0} bps live RMSE with CMM tracking {} coins in {}.",
-        snap.jepa_generation,
-        snap.jepa_episodes_resolved,
-        snap.jepa_episodes_total,
-        snap.jepa_live_rmse_bps,
-        snap.cmm_tracked_symbols,
-        regime_clean
-    );
+    let performance_critique = if snap.aras_core_trained {
+        let prob_note = if snap.aras_core_probation_active {
+            " with a supervised 25% probation upgrade active"
+        } else {
+            ""
+        };
+        let weak_note = snap
+            .aras_core_last_weakness_top
+            .as_deref()
+            .map(|_| " and active weakness monitoring")
+            .unwrap_or(" with no significant weaknesses flagged");
+        format!(
+            "Aras Core Gen {} is guiding {:.0}% target exposure at {:.0}% market crash risk in {} conditions{}{}.",
+            snap.aras_core_generation,
+            snap.aras_core_exposure_governor_pct,
+            snap.aras_core_market_dd_hazard_ema * 100.0,
+            regime_clean,
+            prob_note,
+            weak_note
+        )
+    } else {
+        format!(
+            "Aras Core is calibrating live risk metrics across {} conditions.",
+            regime_clean
+        )
+    };
 
     let activity_insight = if let Some(first_dec) = snap.recent_decisions.first() {
         let clip: String = first_dec.trim().chars().take(68).collect();
@@ -4850,6 +5359,63 @@ fn build_coin_brief_inputs(
     };
 
     (compact_coin_state, coin_audit_context, fallback)
+}
+
+fn init_default_aras_core_engine() -> ArasCoreEngine {
+    let models_dir = QwenHarness::primary_models_dir();
+    let live_path = models_dir.join("aras-core-live.bin");
+
+    let mut seed_candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            seed_candidates.push(dir.join("models/aras-core-v1.bin"));
+            if let Some(parent) = dir.parent() {
+                seed_candidates.push(parent.join("Resources/models/aras-core-v1.bin"));
+                seed_candidates.push(parent.join("share/sbta/models/aras-core-v1.bin"));
+            }
+        }
+    }
+    seed_candidates.push(models_dir.join("aras-core-v1.bin"));
+    seed_candidates.push(std::path::PathBuf::from("assets/aras-core-v1.bin"));
+
+    let seed_path = seed_candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| models_dir.join("aras-core-v1.bin"));
+
+    let mut eng = ArasCoreEngine::load_or_init(&live_path, Some(&seed_path));
+    if !eng.is_trained() {
+        if let Ok(emb_weights) = load_embedded_aras_core() {
+            eng = ArasCoreEngine::from_weights(
+                emb_weights,
+                Some(live_path),
+                Some(seed_path),
+                false,
+            );
+        }
+    }
+    eng
+}
+
+fn humanize_loss_cause(cause: LossCause) -> &'static str {
+    match cause {
+        LossCause::AdverseEntrySpike => "chasing sharp short-term price spikes",
+        LossCause::RegimeBetaCrash => "elevated broad market downturn risk",
+        LossCause::PrematureWhipsawStop => "exiting too early during temporary pullbacks",
+        LossCause::FeeSpreadChurn => "excessive trading frequency relative to exchange costs",
+        LossCause::WeakRelativeStrength => "allocating to weaker lagging coins",
+        LossCause::LiquiditySlippage => "entering during wider spread conditions",
+    }
+}
+
+fn humanize_aras_regime(label: &str) -> &'static str {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "trend_up" | "trending up" => "Trending Up",
+        "mean_revert" | "balanced range" => "Balanced Range",
+        "high_vol_chop" | "volatile chop" => "Volatile Chop",
+        "drawdown_crash" | "defensive downtrend" => "Defensive Downtrend",
+        _ => "Balanced Range",
+    }
 }
 
 #[cfg(test)]

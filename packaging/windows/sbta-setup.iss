@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.2.7"
+  #define MyAppVersion "3.3.0"
 #endif
 
 [Setup]
@@ -40,6 +40,7 @@ Source: "..\..\target\release\sbta-live.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "..\..\target\release\sbta-infer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\aras-cmm-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "..\..\assets\aras-jepa-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "..\..\assets\aras-core-v1.bin"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{tmp}\Nanbeige4.3-3B-Q4_K_M.gguf"; DestDir: "{app}\models"; Flags: external ignoreversion skipifsourcedoesntexist
 Source: "..\..\assets\sbta-logo.png"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\sbta-logo.ico"; DestDir: "{app}"; Flags: ignoreversion

@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "sbta-app"
-version = "3.2.7"
+version = "3.3.0"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -3229,6 +3229,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "sbta-features",
  "serde",
  "serde_json",
  "sha2",
@@ -3238,6 +3239,10 @@ dependencies = [
  "winresource",
  "wry",
 ]
+
+[[package]]
+name = "sbta-features"
+version = "3.3.0"
 
 [[package]]
 name = "scopeguard"

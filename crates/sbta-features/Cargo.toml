@@ -1,0 +1,11 @@
+[package]
+name = "sbta-features"
+version = "3.3.0"
+edition = "2021"
+description = "Strictly causal online market feature extractor shared by SBTA Aras Core live inference and training"
+
+[lib]
+name = "sbta_features"
+path = "src/lib.rs"
+
+[dependencies]

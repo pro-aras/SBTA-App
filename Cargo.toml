@@ -1,6 +1,9 @@
+[workspace]
+members = [".", "crates/sbta-features"]
+
 [package]
 name = "sbta-app"
-version = "3.2.7"
+version = "3.3.0"
 edition = "2021"
 description = "SBTA standalone native desktop Halal Finance, Shariah Screening & Aras AI engine"
 
@@ -16,7 +19,12 @@ path = "src/main.rs"
 name = "sbta-train-jepa"
 path = "src/bin/train_jepa.rs"
 
+[[bin]]
+name = "verify-aras-core"
+path = "src/bin/verify_aras_core.rs"
+
 [dependencies]
+sbta-features = { path = "crates/sbta-features" }
 aes-gcm = "0.10"
 axum = { version = "0.7", features = ["ws", "json"] }
 base64 = "0.22"

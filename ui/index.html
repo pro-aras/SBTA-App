@@ -5176,6 +5176,58 @@ html[data-theme="light"] .mismatch-prompt-banner {
   overflow: hidden;
   background-clip: padding-box;
 }
+.aras-core-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+@container (max-width: 760px) {
+  .aras-core-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container (max-width: 360px) {
+  .aras-core-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.aras-core-kpi-cell {
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.aras-core-kpi-k {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-ink-2);
+}
+.aras-core-kpi-v {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--c-ink);
+  font-variant-numeric: tabular-nums;
+}
+.aras-core-kpi-sub {
+  font-size: 11px;
+  color: var(--c-ink-3);
+}
+.aras-core-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.aras-core-journal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .seg-group {
   display: inline-flex;
   align-items: stretch;
@@ -5665,11 +5717,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
           <div class="card" id="strategyDiscoveryCard">
             <div class="card-head">
               <div>
-                <h2 class="card-title">Strategy Discovery &amp; Live Execution</h2>
-                <span class="card-meta" id="strategyEngineMeta">Unified 1x Halal Spot engine on your connected Binance account</span>
+                <h2 class="card-title">Aras Core Intelligence &amp; Live Execution</h2>
+                <span class="card-meta" id="strategyEngineMeta">Unified 1x Halal Spot allocator on your connected Binance account</span>
               </div>
               <div class="head-actions">
-                <span class="pill pill-neutral" id="strategyAutoStatusPill">Automatic Cycle &amp; Evolution Active</span>
+                <span class="pill pill-neutral" id="strategyAutoStatusPill">Autonomous Aras Core Active</span>
               </div>
             </div>
             <div id="perfArasCritiqueSlot"></div>
@@ -5693,11 +5745,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
               </div>
               <div class="stat-tile">
                 <div class="tile-head">
-                  <span class="stat-label">Strategy Generation</span>
+                  <span class="stat-label">Aras Core Generation</span>
                   <span class="tile-ico pos"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 3a7 7 0 1 0 6.7 9h-2a5 5 0 1 1-1.4-5.4L11.2 8.7H17V3l-2.2 2.2A6.97 6.97 0 0 0 10 3z"/></svg></span>
                 </div>
                 <span class="stat-value" id="engGenVal">Gen 1</span>
-                <span class="stat-sub" id="engGenSub">0 promoted rules</span>
+                <span class="stat-sub" id="engGenSub">Verified active rules</span>
               </div>
               <div class="stat-tile">
                 <div class="tile-head">
@@ -10820,15 +10872,18 @@ html[data-theme="light"] .mismatch-prompt-banner {
           awaiting_api_key: 'Awaiting Key'
         };
         const stateLbl = stateLblMap[eng.execution_state] || humanizeLabel(eng.execution_state || 'standby');
-        const cmmBadge = (app.state.cmm?.trained || eng.cmm_trained) ? ' · Market Memory Active' : '';
-        $('#strategyEngineMeta').textContent = `${envLbl} · ${stateLbl}${cmmBadge} · ${eng.cycles_completed || 0} cycles`;
+        const acSt = app.state.aras_core?.status || null;
+        const acBadge = acSt?.trained ? ' · Aras Core Active' : '';
+        $('#strategyEngineMeta').textContent = `${envLbl} · ${stateLbl}${acBadge} · ${eng.cycles_completed || 0} cycles`;
         $('#engEquityVal').textContent = fmtMoney(usdToDisplayNum(Number(eng.account_equity_usd || 0), cur), cur);
         $('#engEquitySub').textContent = `${fmtMoney(usdToDisplayNum(Number(eng.free_cash_usd || 0), cur), cur)} free cash · ${Number(eng.active_positions_count || 0)} open`;
         $('#engStateVal').textContent = stateLbl;
         $('#engStateSub').textContent = `${eng.cycles_completed || 0} cycles · ${eng.orders_executed || 0} orders`;
-        const evoGen = Number(eng.evolution?.generation || 1);
-        $('#engGenVal').textContent = `Gen ${evoGen}`;
-        $('#engGenSub').textContent = `${Number(eng.evolution?.total_promotions || 0)} promoted · ${(eng.cooldown_symbols || []).length} on cooldown`;
+        const acGen = Number(acSt?.generation ?? eng.evolution?.generation ?? 1);
+        $('#engGenVal').textContent = `Gen ${acGen}`;
+        $('#engGenSub').textContent = acSt?.probation_active
+          ? `Probation ${Math.round(Number(acSt.probation_weight_pct || 25))}% · ${(eng.cooldown_symbols || []).length} on cooldown`
+          : `${acSt?.trained ? 'Verified active' : 'Calibrating'} · ${(eng.cooldown_symbols || []).length} on cooldown`;
         const heldRed = Number(eng.held_red_count || 0);
         const shEl = $('#engShariahVal');
         shEl.textContent = heldRed > 0 ? `${heldRed} Review` : '100% Halal';
@@ -10838,115 +10893,89 @@ html[data-theme="light"] .mismatch-prompt-banner {
           : `${Number(eng.red_unwound_count || 0)} unwound cleanly`;
         const lastLesson = (eng.recent_lessons && eng.recent_lessons[0]) ? eng.recent_lessons[0].lesson : '';
         $('#engineLessonNote').textContent = cleanText(
-          lastLesson || (paused ? `Connected to ${envLbl} (paused). Resume automation in Account when ready.` : `Operating autonomously on ${envLbl} across live Spot candles, relative strength, volume, News Radar, and Market Memory.`)
+          lastLesson || (paused ? `Connected to ${envLbl} (paused). Resume automation in Account when ready.` : `Aras Core manages target weights automatically on ${envLbl} while enforcing all Shariah and user risk limits.`)
         );
       }
 
       if (evoSlot) {
-        const evo = eng.evolution || null;
-        if (!evo) {
-          evoSlot.innerHTML = '';
-        } else {
-          const gen = Number(evo.generation || 1);
-          const regCov = Number(evo.regimes_covered || 0);
-          const regTot = Number(evo.total_regimes || 9);
-          const oosRet = Number(evo.oos_net_return_pct || 0);
-          const frzRet = Number(evo.frozen_twin_return_pct || 0);
-          const bhRet = Number(evo.buy_and_hold_return_pct || 0);
-          const maxDd = Math.abs(Number(evo.max_drawdown_pct || 0));
-          const winRate = Number(evo.win_rate_pct || 0);
-          const feesPct = Number(evo.fees_and_slippage_bps || 20) / 100;
-          const passedNull = Boolean(evo.null_control_passed);
-          const badgeCls = passedNull ? 'pill-pos' : 'pill-warn';
-          const badgeTxt = cleanText(evo.null_control_label || (passedNull ? 'Verified Above Random Noise' : 'Below Promotion Threshold'));
-          const champSym = evo.active_champion_symbol ? `${evo.active_champion_symbol.replace(/USDT$/, '')} (${evo.active_champion_horizon || '1h'})` : 'Multi-Coin Halal Spot';
-          const ruleSummary = cleanText(evo.champion_rule_summary || evo.status_note || 'Aras AI continuously evaluates and verifies Halal Spot rules automatically on live Binance candles.');
-          const regimeLabel = cleanText(evo.active_regime_label || humanizeLabel(evo.active_regime_key || 'Balanced Market'));
-          const updatedTxt = evo.last_evolution_iso ? `Last verified ${fmtLocalTime(evo.last_evolution_iso)}` : 'Ready for first verification pass';
-          const regimeChamps = Array.isArray(evo.regime_champions) ? evo.regime_champions : [];
-          const regimePillsHtml = regimeChamps.length
-            ? `<div class="chip-bar">${regimeChamps.slice(0, 6).map(rc => `<span class="pill ${rc.null_control_passed ? 'pill-pos' : 'pill-neutral'}">${esc(cleanText(rc.regime_label || humanizeLabel(rc.regime_key)))} · ${esc(fmtPct(rc.oos_net_return_pct || 0))}</span>`).join('')}</div>`
-            : '';
-          const formulaLine = evo.champion_formula
-            ? `<div class="card-meta sub-mt-4">${esc(cleanText(evo.champion_formula))}</div>`
-            : '';
-          evoSlot.innerHTML = `
-            <div class="evo-discovery-box" id="evoDiscoveryBox">
-              <div class="row-between">
-                <div>
-                  <strong class="card-title-inline">Strategy Discovery &amp; Out-of-Sample Verification</strong>
-                  <div class="card-meta">Generation ${gen} · ${regCov} of ${regTot} market conditions covered · Current condition: ${esc(regimeLabel)}</div>
-                </div>
-                <div class="chip-bar">
-                  <span class="pill pill-neutral">${esc(champSym)}</span>
-                  <span class="pill ${badgeCls}" id="evoNullControlBadge">${esc(badgeTxt)}</span>
-                </div>
-              </div>
-              <div class="evo-rule-callout">
-                <div class="stat-label sub-mt-2">Active Champion Rule</div>
-                <div class="aras-prose">${renderCleanProse(ruleSummary)}</div>
-                ${formulaLine}
-              </div>
-              ${regimePillsHtml}
-              <div class="evo-metrics-row">
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Walk-Forward Return</span>
-                  <span class="evo-metric-v ${oosRet > 0 ? 'pos' : oosRet < 0 ? 'neg' : ''}">${esc(fmtPct(oosRet))}</span>
-                  <span class="evo-metric-sub">${Number(evo.oos_folds_passed || 0)} of ${Number(evo.oos_folds_total || 3)} test periods · ${Number(evo.oos_trades || 0)} trades</span>
-                </div>
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Frozen Baseline Twin</span>
-                  <span class="evo-metric-v ${frzRet > 0 ? 'pos' : frzRet < 0 ? 'neg' : ''}">${esc(fmtPct(frzRet))}</span>
-                  <span class="evo-metric-sub">Unchanged control rule</span>
-                </div>
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Buy &amp; Hold</span>
-                  <span class="evo-metric-v ${bhRet > 0 ? 'pos' : bhRet < 0 ? 'neg' : ''}">${esc(fmtPct(bhRet))}</span>
-                  <span class="evo-metric-sub">Same test periods</span>
-                </div>
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Max Drawdown</span>
-                  <span class="evo-metric-v">${maxDd > 0.004 ? `-${maxDd.toFixed(2)}%` : '0.00%'}</span>
-                  <span class="evo-metric-sub">Peak-to-trough drop</span>
-                </div>
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Win Rate</span>
-                  <span class="evo-metric-v">${winRate.toFixed(1)}%</span>
-                  <span class="evo-metric-sub">Risk-adjusted score ${Number(evo.oos_sharpe || 0).toFixed(2)}</span>
-                </div>
-                <div class="evo-metric-cell">
-                  <span class="evo-metric-k">Fees Modeled</span>
-                  <span class="evo-metric-v">${feesPct.toFixed(2)}%</span>
-                  <span class="evo-metric-sub">${esc(cleanText(evo.fees_modeled_label || 'Binance Spot fee + spread'))}</span>
-                </div>
-              </div>
-              <div class="row-between">
-                <span class="card-meta">${Number(evo.total_candidates_evaluated || 0)} candidate rules tested · ${Number(evo.total_promotions || 0)} promoted · ${Number(evo.total_rejections || 0)} rejected by strict verification</span>
-                <span class="card-meta mono">${esc(updatedTxt)}</span>
-              </div>
-            </div>`;
-        }
+        evoSlot.innerHTML = '';
       }
 
       const jepaSlot = $('#jepaInsightsSlot');
       if (jepaSlot) {
-        const j = app.state.jepa || null;
-        if (!j) {
+        const ac = app.state.aras_core || null;
+        if (!ac || !ac.status) {
           jepaSlot.innerHTML = '';
         } else {
-          const reg = j.regime || {};
-          const regLabels = Array.isArray(reg.labels) && reg.labels.length === 4
-            ? reg.labels
-            : ['Trend Expansion', 'Range Mean-Reversion', 'High-Volatility Stress', 'Quiet Drift'];
-          const regProbs = Array.isArray(reg.probabilities) && reg.probabilities.length === 4
-            ? reg.probabilities
+          const st = ac.status;
+          const alloc = ac.latest_allocation || null;
+          const weaknesses = Array.isArray(ac.weaknesses) ? ac.weaknesses.slice(0, 6) : [];
+          const journal = Array.isArray(ac.evolution_journal) ? ac.evolution_journal.slice(0, 8) : [];
+
+          const formatArasRegime = (raw) => {
+            const k = String(raw || '').trim().toLowerCase();
+            if (k === 'trend_up' || k === 'trending up') return 'Trending Up';
+            if (k === 'mean_revert' || k === 'balanced range') return 'Balanced Range';
+            if (k === 'high_vol_chop' || k === 'volatile chop') return 'Volatile Chop';
+            if (k === 'drawdown_crash' || k === 'defensive downtrend') return 'Defensive Downtrend';
+            return 'Balanced Range';
+          };
+
+          const formatArasCause = (raw) => {
+            const k = String(raw || '').trim().toLowerCase();
+            if (k === 'adverse_entry_spike') return 'Chasing Price Spikes';
+            if (k === 'regime_beta_crash') return 'Market Downtrend Risk';
+            if (k === 'premature_whipsaw_stop') return 'Early Pullback Exit';
+            if (k === 'fee_spread_churn') return 'Frequent Trading Costs';
+            if (k === 'weak_relative_strength') return 'Lagging Coin Selection';
+            if (k === 'liquidity_slippage') return 'Wide Spread Entry';
+            if (k === 'none' || !k) return 'Routine Audit';
+            return humanizeLabel(raw);
+          };
+
+          const formatArasReason = (dec) => {
+            if (!dec) return 'Aligned with target portfolio';
+            const blk = String(dec.blocked_reason || '').trim().toLowerCase();
+            if (blk === 'rebalance_band' || blk === 'within_rebalance_band') return 'Within rebalance band; holding steady to avoid unnecessary trading fees.';
+            if (blk === 'edge_below_cost' || blk === 'fee_spread_gate' || blk === 'insufficient_edge') return 'Expected gain does not exceed trading costs yet.';
+            if (blk === 'shariah_red' || blk === 'shariah_blocked') return 'Blocked by Shariah compliance filter.';
+            if (blk === 'unmanaged' || blk === 'hands_off_unmanaged') return 'Protected pre-existing wallet holding.';
+            if (blk === 'warming_up_causal_features') return 'Collecting live market history before adjusting weight.';
+            if (blk === 'aras_core_untrained') return 'Calibrating risk model before adjusting weight.';
+            if (blk === 'hard_risk_stop' || blk === 'daily_loss_stop' || blk === 'drawdown_pause') return 'Paused by your active risk protection limit.';
+            if (blk === 'entry_spike_guard') return 'Waiting for a sharp short-term price spike to cool down.';
+            if (blk === 'min_hold_bars' || blk === 'min_hold') return 'Holding steady to prevent short-term whipsaw exits.';
+            if (blk === 'whipsaw_cooldown' || blk === 'cooldown') return 'Cooling down after a recent exit.';
+            if (blk === 'spread_cap') return 'Waiting for market spread to tighten.';
+            if (blk === 'rs_rank_cutoff') return 'Waiting for stronger relative momentum.';
+            if (blk === 'target_matched' || (!dec.should_trade && !blk)) return 'Current allocation matches target weight.';
+            const curPct = (Number(dec.current_weight || 0) * 100).toFixed(1);
+            const tgtPct = (Number(dec.executable_weight ?? dec.raw_target_weight ?? 0) * 100).toFixed(1);
+            const delta = Number(dec.trade_delta || 0);
+            if (dec.should_trade && delta > 0.0001) {
+              return `Increasing allocation from ${curPct}% to ${tgtPct}% based on positive outlook and favorable risk balance.`;
+            }
+            if (dec.should_trade && delta < -0.0001) {
+              return `Reducing allocation from ${curPct}% to ${tgtPct}% to match current risk posture and target balance.`;
+            }
+            return 'Holding current allocation steady under active risk guardrails.';
+          };
+
+          const expPct = Number(st.exposure_governor_pct || 0);
+          const crashRiskPct = Number(st.market_dd_hazard_ema || 0) * 100;
+          const regimeName = formatArasRegime(st.regime_label);
+          const genNum = Number(st.generation || 1);
+          const probActive = Boolean(st.probation_active);
+          const probPct = Math.round(Number(st.probation_weight_pct || 25));
+
+          const regLabels = ['Trending Up', 'Balanced Range', 'Volatile Chop', 'Defensive Downtrend'];
+          const regProbs = Array.isArray(st.regime_probs) && st.regime_probs.length === 4
+            ? st.regime_probs
             : [0.25, 0.25, 0.25, 0.25];
-          const domIdx = Number(reg.dominant_idx || 0);
-          const shiftRiskPct = Math.round(Number(reg.transition_risk || 0) * 100);
-          const dec = j.latest_decision || null;
-          const branches = dec && Array.isArray(dec.branches) ? dec.branches.slice(0, 5) : [];
-          const pms = Array.isArray(j.recent_post_mortems) ? j.recent_post_mortems.slice(0, 4) : [];
-          const hyps = Array.isArray(j.hypotheses) ? j.hypotheses.slice(0, 4) : [];
+          let domIdx = 0;
+          for (let i = 1; i < 4; i++) {
+            if (Number(regProbs[i] || 0) > Number(regProbs[domIdx] || 0)) domIdx = i;
+          }
 
           const regimeCardsHtml = regLabels.map((lbl, idx) => {
             const pct = Math.round(Number(regProbs[idx] || 0) * 100);
@@ -10955,127 +10984,152 @@ html[data-theme="light"] .mismatch-prompt-banner {
             return `
               <div class="jepa-regime-cell ${isDom ? 'dominant' : ''}">
                 <div class="row-between">
-                  <span class="evo-metric-k">${esc(cleanText(lbl))}</span>
+                  <span class="evo-metric-k">${esc(lbl)}</span>
                   <span class="mono jepa-pct-val">${pct}%</span>
                 </div>
                 <div class="jepa-regime-bar"><div class="jepa-regime-fill" style="transform-origin:left center;transform:scaleX(${scaleVal});"></div></div>
               </div>`;
           }).join('');
 
-          const formatHorizonSec = (sec, fallbackHours) => {
-            const s = Number(sec || 0) > 0 ? Math.round(Number(sec)) : Math.max(1, Number(fallbackHours || 4)) * 3600;
-            if (s < 60) return `${s}s`;
-            const fmtU = (v, u) => {
-              const r = Math.round(v * 10) / 10;
-              return Math.abs(r - Math.round(r)) < 0.05 ? `${Math.round(r)}${u}` : `${r.toFixed(1)}${u}`;
-            };
-            if (s < 3600) return fmtU(s / 60, 'm');
-            if (s < 86400) return fmtU(s / 3600, 'h');
-            if (s < 604800) return fmtU(s / 86400, 'd');
-            return fmtU(s / 604800, 'w');
-          };
+          const decisions = alloc && Array.isArray(alloc.decisions) ? alloc.decisions.slice() : [];
+          decisions.sort((a, b) => {
+            const ta = a.should_trade ? 1 : 0;
+            const tb = b.should_trade ? 1 : 0;
+            if (tb !== ta) return tb - ta;
+            return Number(b.raw_target_weight || 0) - Number(a.raw_target_weight || 0);
+          });
 
-          const branchRowsHtml = branches.length
+          const allocRowsHtml = decisions.length
             ? `<div class="table-wrap sub-mt-4">
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Action Branch</th>
-                      <th>Horizon</th>
-                      <th class="num">Expected Net</th>
-                      <th class="num">Risk Drop</th>
-                      <th class="num">Uncertainty</th>
-                      <th class="num">Score</th>
-                      <th class="num">Target Size</th>
+                      <th>Coin</th>
+                      <th class="num">Current Weight</th>
+                      <th class="num">Target Weight</th>
+                      <th>Action</th>
+                      <th>Plain-English Reason</th>
                     </tr>
                   </thead>
                   <tbody>
-                    ${branches.map((b, i) => `
-                      <tr>
-                        <td data-label="Action Branch"><strong>${esc(cleanText(b.action_label || humanizeLabel(b.action)))}</strong>${i === 0 ? ' <span class="pill pill-pos pill-inline-ml">Top</span>' : ''}</td>
-                        <td data-label="Horizon" class="mono">${esc(b.horizon_label || formatHorizonSec(b.horizon_sec, b.horizon_hours))}</td>
-                        <td data-label="Expected Net" class="num mono ${Number(b.pred_net_bps || 0) > 0 ? 'pos' : Number(b.pred_net_bps || 0) < 0 ? 'neg' : ''}">${(Number(b.pred_net_bps || 0) / 100).toFixed(2)}%</td>
-                        <td data-label="Risk Drop" class="num mono">-${(Math.abs(Number(b.pred_dd_bps || 0)) / 100).toFixed(2)}%</td>
-                        <td data-label="Uncertainty" class="num mono">${(Math.abs(Number(b.pred_sigma_bps || 0)) / 100).toFixed(2)}%</td>
-                        <td data-label="Score" class="num mono">${(Number(b.bellman_score_bps || 0) / 100).toFixed(2)}%</td>
-                        <td data-label="Target Size" class="num mono">${Number(b.kelly_weight_pct || 0).toFixed(1)}%</td>
-                      </tr>`).join('')}
+                    ${decisions.slice(0, 10).map(d => {
+                      const sym = String(d.symbol || '').replace(/USDT$/, '');
+                      const curW = (Number(d.current_weight || 0) * 100).toFixed(1);
+                      const tgtW = (Number(d.raw_target_weight || 0) * 100).toFixed(1);
+                      const delta = Number(d.trade_delta || 0);
+                      let actionLbl = 'Hold';
+                      let actionCls = 'pill-neutral';
+                      if (d.should_trade && delta > 0.0001) {
+                        actionLbl = 'Increase';
+                        actionCls = 'pill-pos';
+                      } else if (d.should_trade && delta < -0.0001) {
+                        actionLbl = 'Reduce';
+                        actionCls = 'pill-warn';
+                      } else if (String(d.blocked_reason || '').toLowerCase().includes('shariah')) {
+                        actionLbl = 'Blocked';
+                        actionCls = 'pill-neg';
+                      }
+                      return `
+                        <tr>
+                          <td data-label="Coin"><strong>${esc(sym || 'Spot')}</strong></td>
+                          <td data-label="Current Weight" class="num mono">${curW}%</td>
+                          <td data-label="Target Weight" class="num mono">${tgtW}%</td>
+                          <td data-label="Action"><span class="pill ${actionCls}">${esc(actionLbl)}</span></td>
+                          <td data-label="Plain-English Reason">${esc(cleanText(formatArasReason(d)))}</td>
+                        </tr>`;
+                    }).join('')}
                   </tbody>
                 </table>
               </div>`
-            : '<div class="card-meta">Run an AI cycle to populate live multi-horizon action comparisons.</div>';
+            : '<div class="card-meta">Target coin weights populate automatically after your connected Binance account completes its first live market scan.</div>';
 
-          const formatJepaActionLabel = (raw) => {
-            const k = String(raw || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-            if (k === 'waitcash') return 'Stay in Cash';
-            if (k === 'buysmall') return 'Starter Spot Buy';
-            if (k === 'buyfull' || k === 'buyspot') return 'Full Spot Buy';
-            if (k === 'hold') return 'Hold Spot Position';
-            if (k === 'trim35') return 'Trim 35% Position';
-            if (k === 'trim50' || k === 'trim') return 'Trim 50% Position';
-            if (k === 'trailtight') return 'Tighten Trailing Stop';
-            if (k === 'exitspot' || k === 'sell') return 'Exit to USDT';
-            return humanizeLabel(raw || 'Standby');
-          };
-
-          const pmHtml = pms.length
-            ? pms.map(ep => {
-                const bps = Number(ep.realized_net_bps || 0);
-                const pmCls = bps > 0.5 ? 'pos' : bps < -0.5 ? 'neg' : '';
-                return `
-                <div class="jepa-note-item">
-                  <div class="row-between">
-                    <strong class="jepa-note-title">${esc(ep.symbol.replace(/USDT$/, ''))} · ${esc(formatJepaActionLabel(ep.chosen_action))} · ${esc(formatHorizonSec(ep.horizon_sec, ep.horizon_hours))}</strong>
-                    <span class="mono jepa-note-val ${pmCls}">${bps > 0 ? '+' : ''}${(bps / 100).toFixed(2)}%</span>
-                  </div>
-                  <div class="card-meta aras-prose">${renderCleanProse(ep.plain_lesson || 'Outcome recorded for causal review.')}</div>
-                </div>`;
-              }).join('')
-            : `<div class="card-meta">${Number(j.episodes_total || 0)} active predictions awaiting outcome resolution (${Number(j.episodes_resolved || 0)} resolved).</div>`;
-
-          const hypHtml = hyps.length
-            ? hyps.map(h => {
-                const stCls = h.status === 'active' ? 'pill-pos' : h.status === 'candidate' ? 'pill-warn' : 'pill-neutral';
+          const weaknessHtml = weaknesses.length
+            ? `<div class="aras-core-list">${weaknesses.map(w => {
+                const stLow = String(w.status || 'flagged').toLowerCase();
+                const stCls = stLow === 'resolved' ? 'pill-pos' : stLow === 'flagged' ? 'pill-warn' : 'pill-neutral';
+                const stLbl = stLow === 'resolved' ? 'Resolved' : stLow === 'flagged' ? 'Monitoring' : humanizeLabel(w.status || 'Monitoring');
+                const regLbl = formatArasRegime(w.regime_label);
                 return `
                   <div class="jepa-note-item">
-                    <div class="row-between">
-                      <strong class="jepa-note-title">${esc(humanizeLabel(h.factor))}</strong>
-                      <span class="pill ${stCls}">${esc(humanizeLabel(h.status))}</span>
+                    <div class="aras-core-journal-meta">
+                      <strong class="jepa-note-title">${esc(formatArasCause(w.primary_cause))} · ${esc(regLbl)}</strong>
+                      <span class="pill ${stCls}">${esc(stLbl)}</span>
                     </div>
-                    <div class="card-meta aras-prose">${renderCleanProse(h.description || 'Adaptive guardrail tested on sealed holdout data.')}</div>
+                    <div class="card-meta aras-prose">${renderCleanProse(cleanText(w.summary || 'Tracked for automatic safeguard verification.'))}</div>
+                    ${w.ts_iso ? `<div class="aras-core-kpi-sub mono">${esc(fmtLocalTime(w.ts_iso))}</div>` : ''}
                   </div>`;
-              }).join('')
-            : '<div class="card-meta">New corrective rules appear here after live outcomes complete and pass out-of-sample checks.</div>';
+              }).join('')}</div>`
+            : '<div class="card-meta">No significant weaknesses flagged.</div>';
+
+          const journalHtml = journal.length
+            ? `<div class="aras-core-list">${journal.map(ev => {
+                const isPromoted = Boolean(ev.promoted);
+                const isProb = Boolean(ev.probation_active);
+                const badgeCls = isPromoted ? (isProb ? 'pill-warn' : 'pill-pos') : 'pill-neutral';
+                const badgeLbl = isPromoted ? (isProb ? 'Probation 25%' : 'Promoted') : 'Rejected';
+                const titleCause = formatArasCause(ev.loss_cause);
+                return `
+                  <div class="jepa-note-item">
+                    <div class="aras-core-journal-meta">
+                      <strong class="jepa-note-title">Gen ${Number(ev.generation || 1)} · ${esc(titleCause)}</strong>
+                      <span class="pill ${badgeCls}">${esc(badgeLbl)}</span>
+                    </div>
+                    <div class="card-meta aras-prose">${renderCleanProse(cleanText(ev.journal_entry || 'Autonomous audit completed.'))}</div>
+                    ${ev.ts_iso ? `<div class="aras-core-kpi-sub mono">${esc(fmtLocalTime(ev.ts_iso))}</div>` : ''}
+                  </div>`;
+              }).join('')}</div>`
+            : '<div class="card-meta">Aras Core audits live performance automatically every 12 hours and logs every verified adjustment or honest rejection here.</div>';
 
           jepaSlot.innerHTML = `
-            <div class="jepa-box" id="jepaInsightsBox">
+            <div class="jepa-box" id="arasCoreIntelligenceBox">
               <div class="row-between">
                 <div>
-                  <strong class="card-title-inline">Aras AI Predictive Core &amp; Market Regime Odds</strong>
-                  <div class="card-meta">Generation ${Number(j.generation || 0)} · ${Number(j.param_count || 0).toLocaleString()} adaptive weights · ${Number(j.episodes_total || 0)} tracked decisions (${Number(j.episodes_resolved || 0)} audited)</div>
+                  <strong class="card-title-inline">Aras Core Intelligence &amp; Evolution Journal</strong>
+                  <div class="card-meta">Generation ${genNum} · Unified target allocation and automatic self-diagnosis</div>
                 </div>
                 <div class="chip-bar">
-                  <span class="pill ${j.trained ? 'pill-pos' : 'pill-warn'}">${j.trained ? 'Verified Active' : 'Calibrating'}</span>
-                  <span class="pill pill-neutral">Regime Shift Risk ${shiftRiskPct}%</span>
+                  <span class="pill ${st.trained ? 'pill-pos' : 'pill-warn'}">${st.trained ? 'Active' : 'Calibrating'}</span>
+                  <span class="pill ${probActive ? 'pill-warn' : 'pill-neutral'}">${probActive ? `Probation ${probPct}%` : `Gen ${genNum} Verified`}</span>
+                </div>
+              </div>
+              <div class="aras-core-kpi-grid">
+                <div class="aras-core-kpi-cell">
+                  <span class="aras-core-kpi-k">Exposure Governor</span>
+                  <span class="aras-core-kpi-v">${expPct.toFixed(1)}%</span>
+                  <span class="aras-core-kpi-sub">Target invested ceiling</span>
+                </div>
+                <div class="aras-core-kpi-cell">
+                  <span class="aras-core-kpi-k">Market Crash Risk</span>
+                  <span class="aras-core-kpi-v ${crashRiskPct >= 50 ? 'neg' : crashRiskPct <= 25 ? 'pos' : ''}">${crashRiskPct.toFixed(1)}%</span>
+                  <span class="aras-core-kpi-sub">Smoothed downside risk</span>
+                </div>
+                <div class="aras-core-kpi-cell">
+                  <span class="aras-core-kpi-k">Active Market Regime</span>
+                  <span class="aras-core-kpi-v">${esc(regimeName)}</span>
+                  <span class="aras-core-kpi-sub">Live market posture</span>
+                </div>
+                <div class="aras-core-kpi-cell">
+                  <span class="aras-core-kpi-k">Active Generation</span>
+                  <span class="aras-core-kpi-v">Gen ${genNum}</span>
+                  <span class="aras-core-kpi-sub">${probActive ? `Testing upgrade at ${probPct}% weight` : 'Verified live rules'}</span>
                 </div>
               </div>
               <div class="jepa-regime-grid">${regimeCardsHtml}</div>
               <div class="jepa-subcard">
                 <div class="row-between">
-                  <span class="stat-label">Latest Counterfactual Action Comparison${dec ? ` (${esc(dec.symbol.replace(/USDT$/, ''))})` : ''}</span>
-                  ${dec ? `<span class="pill ${dec.blocked_by_no_trade_zone ? 'pill-neutral' : 'pill-pos'}">${esc(cleanText(formatJepaActionLabel(dec.chosen_action)))}</span>` : ''}
+                  <span class="stat-label">Target Allocation Plan</span>
+                  ${alloc ? `<span class="pill pill-neutral">Cash Reserve ${(Number(alloc.cash_weight || 0) * 100).toFixed(1)}%</span>` : ''}
                 </div>
-                ${dec && dec.rationale ? `<div class="card-meta aras-prose">${renderCleanProse(dec.rationale)}</div>` : ''}
-                ${branchRowsHtml}
+                ${allocRowsHtml}
               </div>
               <div class="jepa-two-col">
                 <div class="jepa-subcard">
-                  <span class="stat-label">Causal Post-Mortems</span>
-                  ${pmHtml}
+                  <span class="stat-label">Weakness Map</span>
+                  ${weaknessHtml}
                 </div>
                 <div class="jepa-subcard">
-                  <span class="stat-label">Verified Adaptive Rules</span>
-                  ${hypHtml}
+                  <span class="stat-label">Autonomous Evolution Journal</span>
+                  ${journalHtml}
                 </div>
               </div>
             </div>`;
@@ -11819,13 +11873,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function renderAiSetupAndMemory() {
     if (!app.state) return;
     const ms = app.state.model_setup || null;
+    const acSt = app.state.aras_core?.status || {};
     const cmm = app.state.cmm || {};
     const jepa = app.state.jepa || {};
     const cmmPill = $('#accCmmStatusPill');
     if (cmmPill) {
-      const active = Boolean(jepa.trained || cmm.trained);
+      const active = Boolean(acSt.trained || jepa.trained || cmm.trained);
       cmmPill.className = `pill ${active ? 'pill-pos' : 'pill-neutral'}`;
-      cmmPill.textContent = active ? 'Aras AI + Aras JEPA Ready' : 'Aras JEPA Standby';
+      cmmPill.textContent = active ? 'Aras AI + Aras Core Ready' : 'Aras Core Standby';
     }
     renderMinimalAiStatusSlot($('#accAiSetupSlot'), ms, 'acc');
     if (ms && ms.downloading) ensureModelDownloadPolling();

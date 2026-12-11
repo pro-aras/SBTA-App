@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 13;
+pub const TARGET_SCHEMA_VERSION: i32 = 14;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -743,6 +743,34 @@ pub struct ExperienceLesson {
     pub skill_alpha_bps: i64,
     pub verdict: String,
     pub lesson: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArasCoreWeaknessRow {
+    pub id: i64,
+    pub ts_iso: String,
+    pub regime_label: String,
+    pub slice_key: String,
+    pub primary_cause: String,
+    pub ev_gap_bps: f64,
+    pub p_holm: f64,
+    pub status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArasCoreEvolutionRow {
+    pub id: i64,
+    pub ts_iso: String,
+    pub generation: u32,
+    pub candidate_name: String,
+    pub loss_cause: String,
+    pub promoted: bool,
+    pub probation_active: bool,
+    pub oos_delta_bps_day: f64,
+    pub max_dd_delta_pct: f64,
+    pub p_holm_max: f64,
+    pub journal_entry: String,
 }
 
 pub struct LedgerDb {
@@ -7072,6 +7100,150 @@ impl LedgerDb {
         Ok(rows.flatten().collect())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_aras_core_weakness(
+        &self,
+        regime_label: &str,
+        slice_key: &str,
+        primary_cause: &str,
+        ev_gap_bps: f64,
+        p_holm: f64,
+        status: &str,
+        summary: &str,
+    ) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO aras_core_weakness_map(
+                    ts_iso, regime_label, slice_key, primary_cause,
+                    ev_gap_bps, p_holm, status, summary
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    now,
+                    regime_label,
+                    slice_key,
+                    primary_cause,
+                    if ev_gap_bps.is_finite() { ev_gap_bps } else { 0.0 },
+                    if p_holm.is_finite() { p_holm.clamp(0.0, 1.0) } else { 1.0 },
+                    status,
+                    summary,
+                ],
+            )
+            .map_err(|e| format!("insert aras_core_weakness_map failed: {e}"))?;
+        Ok(guard.last_insert_rowid())
+    }
+
+    pub fn list_aras_core_weaknesses(&self, limit: usize) -> Result<Vec<ArasCoreWeaknessRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, regime_label, slice_key, primary_cause,
+                        ev_gap_bps, p_holm, status, summary
+                 FROM aras_core_weakness_map
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare aras_core_weakness_map failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok(ArasCoreWeaknessRow {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    regime_label: r.get(2)?,
+                    slice_key: r.get(3)?,
+                    primary_cause: r.get(4)?,
+                    ev_gap_bps: r.get(5)?,
+                    p_holm: r.get(6)?,
+                    status: r.get(7)?,
+                    summary: r.get(8)?,
+                })
+            })
+            .map_err(|e| format!("query aras_core_weakness_map failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_aras_core_evolution(
+        &self,
+        generation: u32,
+        candidate_name: &str,
+        loss_cause: &str,
+        promoted: bool,
+        probation_active: bool,
+        oos_delta_bps_day: f64,
+        max_dd_delta_pct: f64,
+        p_holm_max: f64,
+        journal_entry: &str,
+    ) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO aras_core_evolution_log(
+                    ts_iso, generation, candidate_name, loss_cause,
+                    promoted, probation_active, oos_delta_bps_day,
+                    max_dd_delta_pct, p_holm_max, journal_entry
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    now,
+                    generation as i64,
+                    candidate_name,
+                    loss_cause,
+                    if promoted { 1_i64 } else { 0_i64 },
+                    if probation_active { 1_i64 } else { 0_i64 },
+                    if oos_delta_bps_day.is_finite() { oos_delta_bps_day } else { 0.0 },
+                    if max_dd_delta_pct.is_finite() { max_dd_delta_pct } else { 0.0 },
+                    if p_holm_max.is_finite() { p_holm_max.clamp(0.0, 1.0) } else { 1.0 },
+                    journal_entry,
+                ],
+            )
+            .map_err(|e| format!("insert aras_core_evolution_log failed: {e}"))?;
+        Ok(guard.last_insert_rowid())
+    }
+
+    pub fn list_aras_core_evolution(&self, limit: usize) -> Result<Vec<ArasCoreEvolutionRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, generation, candidate_name, loss_cause,
+                        promoted, probation_active, oos_delta_bps_day,
+                        max_dd_delta_pct, p_holm_max, journal_entry
+                 FROM aras_core_evolution_log
+                 ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare aras_core_evolution_log failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                Ok(ArasCoreEvolutionRow {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    generation: r.get::<_, i64>(2)?.max(0) as u32,
+                    candidate_name: r.get(3)?,
+                    loss_cause: r.get(4)?,
+                    promoted: r.get::<_, i64>(5)? != 0,
+                    probation_active: r.get::<_, i64>(6)? != 0,
+                    oos_delta_bps_day: r.get(7)?,
+                    max_dd_delta_pct: r.get(8)?,
+                    p_holm_max: r.get(9)?,
+                    journal_entry: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("query aras_core_evolution_log failed: {e}"))?;
+        Ok(rows.flatten().collect())
+    }
+
     pub fn get_chat_provider_config(&self, has_api_key: bool) -> ChatProviderConfig {
         let mode = match self.get_meta("chat_provider_mode", "builtin").as_str() {
             "custom" => "custom".to_string(),
@@ -7641,6 +7813,40 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
              PRAGMA user_version = 13;",
         )
         .map_err(|e| format!("migration v12->v13 finalize failed: {e}"))?;
+    }
+    if current_ver < 14 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS aras_core_weakness_map (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                regime_label TEXT NOT NULL,
+                slice_key TEXT NOT NULL,
+                primary_cause TEXT NOT NULL,
+                ev_gap_bps REAL NOT NULL,
+                p_holm REAL NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_aras_core_weakness_ts
+                ON aras_core_weakness_map(ts_iso DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS aras_core_evolution_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                candidate_name TEXT NOT NULL,
+                loss_cause TEXT NOT NULL,
+                promoted INTEGER NOT NULL,
+                probation_active INTEGER NOT NULL,
+                oos_delta_bps_day REAL NOT NULL,
+                max_dd_delta_pct REAL NOT NULL,
+                p_holm_max REAL NOT NULL,
+                journal_entry TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_aras_core_evo_ts
+                ON aras_core_evolution_log(ts_iso DESC, id DESC);
+            PRAGMA user_version = 14;",
+        )
+        .map_err(|e| format!("migration v13->v14 failed: {e}"))?;
     }
     Ok(())
 }
@@ -9008,6 +9214,96 @@ mod tests {
         db.start_new_hawl_cycle()?;
         assert_eq!(db.list_notifications(50)?.len(), 0);
         assert_eq!(db.get_config()?.hawl_day, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v12_to_v14_lossless_migration_and_aras_core_crud() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_v12_v13_mig_{}", rand::random::<u64>()));
+        // 1. Create a v12 database with real existing portfolio rows & trades.
+        {
+            let db = LedgerDb::open(&dir)?;
+            db.apply_takeover(&TakeoverRequest {
+                base_currency: "AED".to_string(),
+                cash_balance_aed: Some("25000.0000".to_string()),
+                cash_balance_subfils: None,
+                nisab_standard: "silver_595g".to_string(),
+                hawl_day: 12,
+                positions: vec![],
+            })?;
+            db.record_executed_spot_buy(
+                "ETHUSDT",
+                2.0,
+                5000.0,
+                5.0,
+                2500.0,
+                3.6725,
+                250,
+                500,
+                "Pre-migration Spot buy. (Order #9901)",
+            )?;
+            // Simulate a v12 DB before v13 migration ran.
+            let guard = db.conn.lock().map_err(|_| "lock poisoned".to_string())?;
+            guard
+                .execute_batch(
+                    "DROP TABLE IF EXISTS aras_core_weakness_map;
+                     DROP TABLE IF EXISTS aras_core_evolution_log;
+                     PRAGMA user_version = 12;",
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 2. Re-open: triggers lossless v12 -> v13 -> v14 migration with .bak safety copy.
+        let migrated = LedgerDb::open(&dir)?;
+        assert_eq!(migrated.schema_version()?, 14);
+        assert!(dir.join("ledger.sqlite3.bak").exists());
+
+        // 3. Verify all pre-existing data survived identically.
+        let stmt = migrated.compute_statement()?;
+        assert_eq!(stmt.reconciliation.discrepancy_subfils, 0);
+        let trades = migrated.list_executed_spot_trades(10)?;
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].symbol, "ETHUSDT");
+        let positions = migrated.list_positions()?;
+        assert!(positions.iter().any(|p| p.symbol == "ETHUSDT" && p.qty_sats > 0));
+
+        // 4. Verify full CRUD on aras_core_weakness_map & aras_core_evolution_log.
+        let w_id = migrated.record_aras_core_weakness(
+            "drawdown_crash",
+            "drawdown_crash|major|high_vol|short",
+            "regime_beta_crash",
+            -145.5,
+            0.012,
+            "flagged",
+            "Elevated market drawdown stress reduced short-term returns.",
+        )?;
+        assert!(w_id > 0);
+        let weaknesses = migrated.list_aras_core_weaknesses(10)?;
+        assert_eq!(weaknesses.len(), 1);
+        assert_eq!(weaknesses[0].id, w_id);
+        assert_eq!(weaknesses[0].primary_cause, "regime_beta_crash");
+        assert!((weaknesses[0].ev_gap_bps - (-145.5)).abs() < 1e-6);
+
+        let e_id = migrated.record_aras_core_evolution(
+            2,
+            "gen2_regime_beta_crash_0",
+            "regime_beta_crash",
+            true,
+            true,
+            18.4,
+            -2.1,
+            0.018,
+            "Tightened defensive risk reduction during market downturns and entered 25% supervised probation.",
+        )?;
+        assert!(e_id > 0);
+        let evo_rows = migrated.list_aras_core_evolution(10)?;
+        assert_eq!(evo_rows.len(), 1);
+        assert_eq!(evo_rows[0].id, e_id);
+        assert_eq!(evo_rows[0].generation, 2);
+        assert!(evo_rows[0].promoted);
+        assert!(evo_rows[0].probation_active);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

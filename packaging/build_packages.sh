@@ -31,6 +31,7 @@ else
 fi
 CMM_SRC="${APP_DIR}/assets/aras-cmm-v1.bin"
 JEPA_SRC="${APP_DIR}/assets/aras-jepa-v1.bin"
+ARAS_CORE_SRC="${APP_DIR}/assets/aras-core-v1.bin"
 ICON_512_SRC="${APP_DIR}/assets/sbta-logo.png"
 ICON_192_SRC="${APP_DIR}/assets/sbta-logo-192.png"
 
@@ -72,6 +73,9 @@ if [[ -f "${CMM_SRC}" ]]; then
 fi
 if [[ -f "${JEPA_SRC}" ]]; then
   install -m 0644 "${JEPA_SRC}" "${DEB_ROOT}/usr/share/sbta/models/aras-jepa-v1.bin"
+fi
+if [[ -f "${ARAS_CORE_SRC}" ]]; then
+  install -m 0644 "${ARAS_CORE_SRC}" "${DEB_ROOT}/usr/share/sbta/models/aras-core-v1.bin"
 fi
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${ICON_512_SRC}" "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -132,6 +136,9 @@ fi
 if [[ -f "${JEPA_SRC}" ]]; then
   install -m 0644 "${JEPA_SRC}" "${TAR_STAGE}/models/aras-jepa-v1.bin"
 fi
+if [[ -f "${ARAS_CORE_SRC}" ]]; then
+  install -m 0644 "${ARAS_CORE_SRC}" "${TAR_STAGE}/models/aras-core-v1.bin"
+fi
 install -m 0644 "${ICON_512_SRC}" "${TAR_STAGE}/sbta-logo.png"
 install -m 0644 "${APP_DIR}/API_CONTRACT.md" "${TAR_STAGE}/API_CONTRACT.md"
 
@@ -150,6 +157,9 @@ if [[ -f "${HERE}/models/aras-cmm-v1.bin" ]]; then
 fi
 if [[ -f "${HERE}/models/aras-jepa-v1.bin" ]]; then
   install -m 0644 "${HERE}/models/aras-jepa-v1.bin" "${HOME}/.local/share/sbta/models/aras-jepa-v1.bin"
+fi
+if [[ -f "${HERE}/models/aras-core-v1.bin" ]]; then
+  install -m 0644 "${HERE}/models/aras-core-v1.bin" "${HOME}/.local/share/sbta/models/aras-core-v1.bin"
 fi
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live.png"
 install -m 0644 "${HERE}/sbta-logo.png" "${HOME}/.local/share/icons/hicolor/512x512/apps/sbta-live-squircle.png"
@@ -251,6 +261,9 @@ fi
 if [[ -f "${JEPA_SRC}" ]]; then
   cp -f "${JEPA_SRC}" "${DOWNLOADS_DIR}/aras-jepa-v1.bin"
 fi
+if [[ -f "${ARAS_CORE_SRC}" ]]; then
+  cp -f "${ARAS_CORE_SRC}" "${DOWNLOADS_DIR}/aras-core-v1.bin"
+fi
 
 EXTRA_ARTIFACTS=""
 append_extra_artifact() {
@@ -292,6 +305,7 @@ fi
 append_extra_artifact "Nanbeige4.3-3B-Q4_K_M.gguf" "all" "universal" "gguf"
 append_extra_artifact "aras-cmm-v1.bin" "all" "universal" "cmm"
 append_extra_artifact "aras-jepa-v1.bin" "all" "universal" "jepa"
+append_extra_artifact "aras-core-v1.bin" "all" "universal" "aras-core"
 
 RAW_MANIFEST="${WORK_DIR}/manifest_payload.json"
 cat > "${RAW_MANIFEST}" <<EOF
@@ -300,11 +314,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Strengthened local app security with per-launch session authentication, browser origin protection, and explicit confirmation prompts for sensitive actions",
-    "Added Hands-Off Pre-Existing Holdings protection so coins already held in your Binance wallet stay untouched unless you opt in",
-    "Enforced hard user risk ceilings across Autonomous and Manual modes with flow-adjusted daily loss tracking",
-    "Upgraded Zakat and Lunar Hawl reporting with live advancing Hawl days, customizable Gold and Silver rates, and clear Testnet practice labeling",
-    "Streamlined private on-device Aras AI to a single fast local intelligence engine with truthful live Shariah screening coverage"
+    "Introduced unified Aras Core portfolio intelligence with automatic market crash risk protection and exposure scaling",
+    "Added autonomous self-diagnosis and Evolution Journal tracking every verified improvement and honest rejection",
+    "Replaced fragmented entry and exit rules with a single balanced target allocation engine respecting all Shariah and user risk limits",
+    "Preserved Hands-Off Pre-Existing Holdings protection so coins already held in your Binance wallet stay untouched unless you opt in",
+    "Refined Performance intelligence views across Dark and Light themes on desktop and mobile widths"
   ],
   "artifacts": [
     {
@@ -355,6 +369,10 @@ if [[ -n "${SBTA_WEBSITE_DOWNLOADS_DIR}" ]]; then
   if [[ -f "${JEPA_SRC}" ]]; then
     cp -f "${JEPA_SRC}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin"
     sha256sum "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin" | awk '{print $1"  aras-jepa-v1.bin"}' > "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-jepa-v1.bin.sha256"
+  fi
+  if [[ -f "${ARAS_CORE_SRC}" ]]; then
+    cp -f "${ARAS_CORE_SRC}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-core-v1.bin"
+    sha256sum "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-core-v1.bin" | awk '{print $1"  aras-core-v1.bin"}' > "${SBTA_WEBSITE_DOWNLOADS_DIR}/aras-core-v1.bin.sha256"
   fi
   if [[ "$(realpath -m "${SBTA_WEBSITE_DOWNLOADS_DIR}")" != "$(realpath -m "${DOWNLOADS_DIR}")" ]]; then
     cp -f "${DEB_OUT}" "${SBTA_WEBSITE_DOWNLOADS_DIR}/${DEB_NAME}"

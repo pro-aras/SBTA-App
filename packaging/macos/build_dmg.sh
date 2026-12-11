@@ -35,6 +35,9 @@ fi
 if [[ -f "${APP_DIR}/assets/aras-jepa-v1.bin" ]]; then
   cp "${APP_DIR}/assets/aras-jepa-v1.bin" "${APP_BUNDLE}/Contents/Resources/models/aras-jepa-v1.bin"
 fi
+if [[ -f "${APP_DIR}/assets/aras-core-v1.bin" ]]; then
+  cp "${APP_DIR}/assets/aras-core-v1.bin" "${APP_BUNDLE}/Contents/Resources/models/aras-core-v1.bin"
+fi
 
 # Build genuine macOS .icns icon bundle from original PNG logo
 if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
