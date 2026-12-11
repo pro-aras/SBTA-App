@@ -249,6 +249,16 @@ impl AppState {
         let ai_models = self.brain.list_local_models();
         let cmm_status = self.brain.cmm_status(&self.ledger);
         let jepa_status = SpotEngine::jepa_status(&self.ledger, &self.brain);
+        let aras_core_status = self.brain.aras_core_status();
+        let aras_core_latest_allocation = self.brain.latest_aras_core_allocation();
+        let aras_core_weaknesses = self
+            .ledger
+            .list_aras_core_weaknesses(12)
+            .unwrap_or_default();
+        let aras_core_evolution_journal = self
+            .ledger
+            .list_aras_core_evolution(16)
+            .unwrap_or_default();
         let chat_provider = self
             .ledger
             .get_chat_provider_config(self.vault.has_custom_chat_api_key());
@@ -412,6 +422,12 @@ impl AppState {
             "ai_models": ai_models,
             "cmm": cmm_status,
             "jepa": jepa_status,
+            "aras_core": {
+                "status": aras_core_status,
+                "latest_allocation": aras_core_latest_allocation,
+                "weaknesses": aras_core_weaknesses,
+                "evolution_journal": aras_core_evolution_journal,
+            },
             "chat_provider": chat_provider,
             "user_memories": user_memories,
             "last_exchange_sync_iso": last_sync,
@@ -751,6 +767,47 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                             st_engine.broadcast_event(json!({
                                 "type": "state_changed",
                                 "reason": "jepa_evolution",
+                                "ts_iso": Utc::now().to_rfc3339()
+                            }));
+                        }
+                    }
+                }
+
+                // Autonomous Aras Core self-diagnosis & strict 4-control evolution check (throttled every 12h).
+                let last_ac_iso = st_engine.ledger.get_meta("aras_core_last_evolve_iso", "");
+                let ac_stale = if last_ac_iso.trim().is_empty() {
+                    tick_count >= 10
+                } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_ac_iso) {
+                    Utc::now()
+                        .signed_duration_since(dt.with_timezone(&Utc))
+                        .num_seconds()
+                        >= 12 * 3600
+                } else {
+                    true
+                };
+                if ac_stale {
+                    if let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() {
+                        let (green_coins, _, _, _, _) =
+                            SpotEngine::resolve_candidate_universe(&st_engine.ledger, &profile.ai_mode);
+                        let mut core_bars: std::collections::HashMap<String, Vec<sbta_features::Bar>> =
+                            std::collections::HashMap::new();
+                        for sym in green_coins.iter().take(8) {
+                            let c1h = crate::binance::fetch_spot_klines_1h(sym, 540, false).await;
+                            let bars = crate::spot_engine::candles_to_aras_bars(&c1h);
+                            if bars.len() >= 120 {
+                                core_bars.insert(sym.clone(), bars);
+                            }
+                        }
+                        if let Ok(Some(_)) = crate::spot_engine::maybe_run_aras_core_evolution(
+                            &st_engine.ledger,
+                            &st_engine.brain,
+                            &core_bars,
+                        ) {
+                            st_engine.brain.invalidate_briefing_cache();
+                            st_engine.refresh_ecosystem("aras_core_evolution");
+                            st_engine.broadcast_event(json!({
+                                "type": "state_changed",
+                                "reason": "aras_core_evolution",
                                 "ts_iso": Utc::now().to_rfc3339()
                             }));
                         }
@@ -5242,6 +5299,10 @@ mod tests {
         assert!(st["aras_ambient"]["activity_insight"].is_string());
         assert!(st["aras_ambient"]["statement_insight"].is_string());
         assert!(st["aras_ambient"]["account_insight"].is_string());
+        assert_eq!(st["aras_core"]["status"]["trained"], true);
+        assert_eq!(st["aras_core"]["status"]["params_count"], 9713);
+        assert!(st["aras_core"]["weaknesses"].is_array());
+        assert!(st["aras_core"]["evolution_journal"].is_array());
 
         // 3. /api/updates/status has all new download/install fields; download/install fail closed when unstaged
         let upd: Value = client

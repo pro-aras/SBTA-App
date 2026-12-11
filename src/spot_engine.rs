@@ -12,11 +12,11 @@
 //! - Multi-regime `720`-bar (`30d`) purged walk-forward strategy evolution persisted in `ledger.sqlite3`.
 
 use crate::algo_evo::{
-    build_cmm_obs_seq, classify_market_regime, compute_atr_bps, compute_causal_features,
-    compute_return_bps, compute_rsi_14, evolve_archive_on_bundles, frozen_baseline_genome,
-    CoinMarketBundle, DeterministicRng, EvolutionArchiveSummary, EvolutionConfig,
-    EvolutionRunReport, StrategyGenome, MIN_REAL_BARS_FOR_WF,
+    build_cmm_obs_seq, compute_atr_bps, compute_return_bps, compute_rsi_14,
+    evolve_archive_on_bundles, CoinMarketBundle, DeterministicRng, EvolutionArchiveSummary,
+    EvolutionConfig, EvolutionRunReport, MIN_REAL_BARS_FOR_WF,
 };
+use crate::aras_core::HardRiskConstraints;
 use crate::autonomous::{calibrate_from_cycle_data, read_synced_account_snapshot};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_1h,
@@ -26,25 +26,24 @@ use crate::binance::{
 use crate::brain::BrainEngine;
 use crate::cmm::CmmStepSignal;
 use crate::fact_math_guard::{
-    aggregate_news_for_symbol, compute_risk_capped_spot_size, compute_skill_alpha_bps,
-    compute_spot_ev, NewsSignal, SPOT_ROUNDTRIP_FEE_BPS,
+    aggregate_news_for_symbol, compute_skill_alpha_bps, compute_spot_ev, NewsSignal,
+    SPOT_ROUNDTRIP_FEE_BPS,
 };
 use crate::jepa_core::{
-    build_market_regime_obs, compute_realized_action_net_bps, default_live_jepa_path,
-    run_single_factor_post_mortem, save_jepa_atomic, verify_shadow_and_promote_multiscale,
-    ActionPrimitive, CausalHypothesis, CounterfactualDecision, JepaEvolutionReport,
-    JepaTrainingSample, MarkovRegimeView, MultiScaleBars, MultiScaleTrainSeries,
-    PositionObsContext, JEPA_NUM_REGIMES, JEPA_OBS_DIM,
+    compute_realized_action_net_bps, default_live_jepa_path, run_single_factor_post_mortem,
+    save_jepa_atomic, verify_shadow_and_promote_multiscale, ActionPrimitive, CausalHypothesis,
+    CounterfactualDecision, JepaEvolutionReport, JepaTrainingSample, MarkovRegimeView,
+    MultiScaleTrainSeries, JEPA_NUM_REGIMES, JEPA_OBS_DIM,
 };
 use crate::ledger::{
-    ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb,
-    NewJepaEfferenceEpisode, PositionMetaRow, SyncOrigin,
+    ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb, PositionMetaRow,
+    SyncOrigin,
 };
 use crate::shariah::{
     evaluate_pre_trade_veto, normalize_symbol, PreTradeVetoRequest, UnwindEvent,
 };
 use crate::vault::VaultManager;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -338,6 +337,70 @@ pub fn should_trigger_news_exit(symbol: &str, news: &NewsSignal) -> bool {
     headline_mentions_symbol(symbol, &news.headline)
         && news.direction == "bearish"
         && news.intensity >= 9
+}
+
+/// Converts Binance Spot `CandlePoint` history into unified causal `sbta_features::Bar` slices.
+pub fn candles_to_aras_bars(candles: &[CandlePoint]) -> Vec<sbta_features::Bar> {
+    candles
+        .iter()
+        .filter(|c| c.open > 0.0 && c.high > 0.0 && c.low > 0.0 && c.close > 0.0)
+        .map(|c| sbta_features::Bar {
+            open_time_ms: c.ts_ms,
+            open: c.open,
+            high: c.high,
+            low: c.low,
+            close: c.close,
+            volume: c.volume.max(0.0),
+        })
+        .collect()
+}
+
+/// Maps 3B LLM News Radar severity strictly to an optional exposure caution cap `news_caution_cap`.
+/// Only lowers target exposure `E` during severe bearish news — never raises risk and never
+/// triggers automatic market sells.
+pub fn compute_news_caution_cap(news_lookup: &HashMap<String, NewsSignal>) -> Option<f64> {
+    let mut max_bearish_intensity: u8 = 0;
+    for sig in news_lookup.values() {
+        if sig.shariah_alert {
+            continue;
+        }
+        if sig.direction.eq_ignore_ascii_case("bearish") {
+            max_bearish_intensity = max_bearish_intensity.max(sig.intensity);
+        }
+    }
+    if max_bearish_intensity >= 9 {
+        Some(0.35)
+    } else if max_bearish_intensity >= 7 {
+        Some(0.60)
+    } else {
+        None
+    }
+}
+
+/// Throttled autonomous Aras Core self-diagnosis & strict 4-control evolution scheduler
+/// (runs at most once every 12 hours via `app_meta`, zero manual buttons).
+pub fn maybe_run_aras_core_evolution(
+    ledger: &LedgerDb,
+    brain: &BrainEngine,
+    bars_by_sym: &HashMap<String, Vec<sbta_features::Bar>>,
+) -> Result<Option<String>, String> {
+    const ARAS_CORE_EVOLVE_INTERVAL_SECS: i64 = 12 * 3600;
+    let last_iso = ledger.get_meta("aras_core_last_evolve_iso", "");
+    if !last_iso.trim().is_empty() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_iso) {
+            let elapsed = Utc::now()
+                .signed_duration_since(dt.with_timezone(&Utc))
+                .num_seconds();
+            if elapsed < ARAS_CORE_EVOLVE_INTERVAL_SECS {
+                return Ok(None);
+            }
+        }
+    }
+    let res = brain.run_aras_core_evolution_pass(ledger, bars_by_sym)?;
+    if res.is_some() {
+        let _ = ledger.set_meta("aras_core_last_evolve_iso", &Utc::now().to_rfc3339());
+    }
+    Ok(res)
 }
 
 /// P0-5: Computes flow-free daily trading loss % purely from Spot Trading P&L delta,
@@ -1292,28 +1355,23 @@ impl SpotEngine {
             let fetch_micro = idx_s < 10 || sym == "BTCUSDT";
             kline_jobs.spawn(async move {
                 if fetch_micro {
-                    let (bars_1h, bars_1s, bars_1m) = tokio::join!(
+                    let (bars_1h, bars_1m) = tokio::join!(
                         fetch_spot_klines_1h(&s_owned, 540, is_testnet),
-                        fetch_spot_klines_interval_before(&s_owned, "1s", 30, None, is_testnet),
                         fetch_spot_klines_interval_before(&s_owned, "1m", 16, None, is_testnet),
                     );
-                    (s_owned, bars_1h, bars_1s, bars_1m)
+                    (s_owned, bars_1h, bars_1m)
                 } else {
                     let bars_1h = fetch_spot_klines_1h(&s_owned, 540, is_testnet).await;
-                    (s_owned, bars_1h, Vec::new(), Vec::new())
+                    (s_owned, bars_1h, Vec::new())
                 }
             });
         }
         // Fetch live sanitized News Radar concurrently while kline HTTP requests are in flight
         let news = brain.get_live_news_feed(ledger, false).await;
         let mut fetched_kline_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
-        let mut candles_1s_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
         let mut candles_1m_map: HashMap<String, Vec<CandlePoint>> = HashMap::new();
         while let Some(res) = kline_jobs.join_next().await {
-            if let Ok((s_owned, bars_1h, bars_1s, bars_1m)) = res {
-                if !bars_1s.is_empty() {
-                    candles_1s_map.insert(s_owned.clone(), bars_1s);
-                }
+            if let Ok((s_owned, bars_1h, bars_1m)) = res {
                 if !bars_1m.is_empty() {
                     candles_1m_map.insert(s_owned.clone(), bars_1m);
                 }
@@ -1419,40 +1477,8 @@ impl SpotEngine {
             .map(|(q, n)| (q.symbol.clone(), n.clone()))
             .collect();
 
-        // Step Aras JEPA-Core Online Learned 4-State Markov Regime Filter + Active Hypotheses
-        let active_jepa_hyps: Vec<CausalHypothesis> = ledger
-            .list_jepa_hypotheses(32)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|h| h.status == "active")
-            .collect();
-        if btc_candles_1h.len() >= 24 {
-            let panel_refs: Vec<(&str, &[CandlePoint])> = candles_1h_map
-                .iter()
-                .map(|(s, b)| (s.as_str(), b.as_slice()))
-                .collect();
-            let last_btc_idx = btc_candles_1h.len() - 1;
-            let m_obs = build_market_regime_obs(&btc_candles_1h, &panel_refs, last_btc_idx);
-            let _ = brain.step_jepa_market_regime(&m_obs, btc_candles_1h[last_btc_idx].ts_ms);
-        }
-
-        // Compute trained Market Memory (CMM) signals (bar-timestamp deduplicated: 1 step per closed 1h bar)
-        let mut cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
-        if cmm_trained {
-            for (snap, _) in &quants {
-                if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
-                    let obs_seq = build_cmm_obs_seq(c1h, &btc_candles_1h);
-                    let latest_ts = c1h.last().map(|b| b.ts_ms).unwrap_or(0);
-                    if let Some(sig) =
-                        brain.step_cmm_symbol_bars_dedup(ledger, &snap.symbol, &obs_seq, latest_ts)
-                    {
-                        cmm_lookup.insert(snap.symbol.clone(), sig);
-                    }
-                }
-            }
-        }
-
-        // Dynamic autonomous risk calibration
+        // Dynamic autonomous risk calibration (CMM runtime vetoing retired in v3.3.0; Aras Core unifies allocation)
+        let empty_cmm_lookup: HashMap<String, CmmStepSignal> = HashMap::new();
         let autonomous_cal = calibrate_from_cycle_data(
             ledger,
             vault,
@@ -1460,7 +1486,7 @@ impl SpotEngine {
             total_shariah_green_count.max(green_coins.len()),
             &candles_1h_map,
             &news.items,
-            &cmm_lookup,
+            &empty_cmm_lookup,
             usd_to_aed,
         );
         brain.sync_aras_operational_memory(ledger, vault, &autonomous_cal);
@@ -1504,61 +1530,193 @@ impl SpotEngine {
             user_drawdown_pause_pct
         };
 
-        // Load evolved MAP-Elites StrategyGenome archive from ledger.sqlite3
-        let archive = ledger.load_evolution_archive().unwrap_or_default();
-        let btc_feats = if !btc_candles_1h.is_empty() {
-            compute_causal_features(&CoinMarketBundle {
-                symbol: "BTCUSDT".to_string(),
-                horizon: "1h".to_string(),
-                bars_1h: btc_candles_1h.clone(),
-                bars_15m: Vec::new(),
-                bars_4h: Vec::new(),
-                btc_bars_1h: btc_candles_1h.clone(),
-                news_sentiment_score: 0.0,
-                cmm_signal: cmm_lookup.get("BTCUSDT").cloned(),
-            })
-        } else {
-            Vec::new()
-        };
-        let live_regime = classify_market_regime(&btc_feats);
-        let promoted_champ = archive
-            .niches
-            .get(&live_regime)
-            .or_else(|| archive.active_champion());
-        let has_promoted_evo_champion = promoted_champ.is_some();
-        let active_genome: StrategyGenome = promoted_champ
-            .map(|c| c.genome.clone())
-            .unwrap_or_else(|| frozen_baseline_genome("BTCUSDT", "1h"));
+        // Read synced portfolio balances and compute P0-5 flow-free daily loss & active drawdown stops.
+        let (acct_snap_now, held_usd_map) =
+            read_synced_account_snapshot(ledger, true, usd_to_aed);
+        let total_eq_usd = acct_snap_now.total_usd.max(1.0);
+        let mut free_cash_usd = acct_snap_now.free_cash_usd.max(0.0);
+        let free_cash_frac = (free_cash_usd / total_eq_usd).clamp(0.0, 1.0);
 
-        // Never let unpromoted `frozen_baseline_genome` initiate live buys — it is strictly a
-        // benchmark null control until an AlgoEvo champion passes out-of-sample promotion gates.
-        let mut evo_signal_map: HashMap<String, (bool, bool, f64)> = HashMap::new();
-        for (snap, news_sig) in &quants {
-            if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
-                let b = CoinMarketBundle {
-                    symbol: snap.symbol.clone(),
-                    horizon: "1h".to_string(),
-                    bars_1h: c1h.clone(),
-                    bars_15m: Vec::new(),
-                    bars_4h: Vec::new(),
-                    btc_bars_1h: btc_candles_1h.clone(),
-                    news_sentiment_score: news_signal_to_score(news_sig),
-                    cmm_signal: cmm_lookup.get(&snap.symbol).cloned(),
-                };
-                let feats = compute_causal_features(&b);
-                if let Some(last_feat) = feats.last() {
-                    let (raw_en, raw_ex, sz) = active_genome.evaluate_bar(last_feat);
-                    evo_signal_map.insert(
-                        snap.symbol.clone(),
-                        (has_promoted_evo_champion && raw_en, raw_ex, sz),
+        let current_trading_pnl_usd = ledger
+            .compute_statement()
+            .map(|st| (st.reconciliation.trading_pnl_subfils as f64) / (usd_to_aed * 10_000.0))
+            .unwrap_or(0.0);
+        let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+        let stored_day = ledger.get_meta("engine_day_utc", "");
+        let (day_start_usd, day_start_trading_pnl_usd) = if stored_day != today_utc {
+            let _ = ledger.set_meta("engine_day_utc", &today_utc);
+            let _ = ledger.set_meta("engine_day_start_usd", &format!("{total_eq_usd:.4}"));
+            let _ = ledger.set_meta(
+                "engine_day_start_trading_pnl_usd",
+                &format!("{current_trading_pnl_usd:.4}"),
+            );
+            (total_eq_usd, current_trading_pnl_usd)
+        } else {
+            let start_eq = ledger
+                .get_meta("engine_day_start_usd", "")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(total_eq_usd);
+            let start_pnl = ledger
+                .get_meta("engine_day_start_trading_pnl_usd", "")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or_else(|| {
+                    let _ = ledger.set_meta(
+                        "engine_day_start_trading_pnl_usd",
+                        &format!("{current_trading_pnl_usd:.4}"),
                     );
-                }
+                    current_trading_pnl_usd
+                });
+            (start_eq, start_pnl)
+        };
+        let day_loss_pct = compute_flow_free_daily_loss_pct(
+            day_start_trading_pnl_usd,
+            current_trading_pnl_usd,
+            day_start_usd,
+        );
+        let daily_stop_hit = day_loss_pct >= active_daily_loss_stop_pct;
+        let perf_now = ledger.compute_performance().ok();
+        let dd_pause_hit = perf_now
+            .as_ref()
+            .map(|p| p.active_drawdown_pct >= active_drawdown_pause_pct)
+            .unwrap_or(false);
+        let _ = ledger.set_meta("engine_daily_stop_hit", if daily_stop_hit { "1" } else { "0" });
+        let _ = ledger.set_meta("engine_dd_pause_hit", if dd_pause_hit { "1" } else { "0" });
+
+        // P1-4: Surface any LLM Shariah headline review alert (never triggers automatic market sells).
+        for (sym, n) in &news_lookup {
+            if headline_mentions_symbol(sym, &n.headline) && n.shariah_alert {
+                let alert_msg = format!(
+                    "News headline on {sym} flagged for Shariah review: \"{}\". {} No automatic market sell was placed; please review in Shariah & News.",
+                    n.headline.trim(),
+                    n.reasoning.trim()
+                );
+                let _ = ledger.insert_dedup_notification(
+                    "news_shariah_review",
+                    "warn",
+                    "Important: Shariah news headline requires review",
+                    &alert_msg,
+                    12 * 3600,
+                );
             }
         }
 
-        let mut cycle_blocks: HashMap<String, String> = HashMap::new();
+        // Build unified Aras Core inputs (bar panel, managed weights, P0 hard filter maps).
+        let aras_bars: HashMap<String, Vec<sbta_features::Bar>> = candles_1h_map
+            .iter()
+            .map(|(sym, c1h)| (sym.clone(), candles_to_aras_bars(c1h)))
+            .collect();
 
-        // Strict fail-closed execution gate: advisory, paused, or read-only/unverified keys NEVER place orders
+        let all_live_positions = ledger.list_positions().unwrap_or_default();
+        let pos_lookup: HashMap<String, _> = all_live_positions
+            .iter()
+            .map(|p| (p.symbol.to_ascii_uppercase(), p.clone()))
+            .collect();
+        let green_set: HashSet<String> = green_coins.iter().cloned().collect();
+        let pinned_set: HashSet<String> = pinned_list.iter().cloned().collect();
+
+        let mut universe_syms: HashSet<String> = aras_bars.keys().cloned().collect();
+        for sym in pos_lookup.keys() {
+            universe_syms.insert(sym.clone());
+        }
+
+        let mut current_weights: HashMap<String, f64> = HashMap::new();
+        let mut shariah_green_map: HashMap<String, bool> = HashMap::new();
+        let mut managed_allowed_map: HashMap<String, bool> = HashMap::new();
+
+        for sym in &universe_syms {
+            let pos_opt = pos_lookup.get(sym);
+            let is_red = red_set.contains(sym)
+                || pos_opt
+                    .map(|p| p.halal_status.eq_ignore_ascii_case("RED"))
+                    .unwrap_or(false);
+            let is_green = !is_red && !excluded_set.contains(sym) && green_set.contains(sym);
+            shariah_green_map.insert(sym.clone(), is_green);
+
+            if let Some(pos) = pos_opt.filter(|p| p.qty_sats > 0) {
+                let qty = (pos.qty_sats as f64) / 100_000_000.0;
+                let cur_px = ticker_map
+                    .get(sym)
+                    .map(|x| x.0)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or_else(|| {
+                        (pos.market_price_subfils.max(0) as f64) / (usd_to_aed * 10_000.0)
+                    });
+                let val_usd = qty * cur_px;
+                let meta_opt = ledger.get_position_meta(sym).ok().flatten();
+                let managed_ok = !is_red
+                    && val_usd >= 15.0
+                    && should_manage_holding(profile.manage_existing_holdings, meta_opt.as_ref());
+                let sellable_qty = if managed_ok {
+                    capped_sellable_qty(qty, profile.manage_existing_holdings, meta_opt.as_ref())
+                } else {
+                    0.0
+                };
+                // Unmanaged pre-existing holdings and RED positions keep weight 0.0 in the allocator
+                // so Aras Core never schedules an automatic liquidation on them.
+                let managed_w = if managed_ok && sellable_qty > 1e-10 {
+                    ((sellable_qty * cur_px) / total_eq_usd).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                current_weights.insert(sym.clone(), managed_w);
+                managed_allowed_map.insert(sym.clone(), managed_ok || (val_usd < 15.0 && is_green));
+            } else {
+                current_weights.insert(sym.clone(), 0.0);
+                managed_allowed_map.insert(sym.clone(), is_green);
+            }
+        }
+
+        let aras_constraints = HardRiskConstraints {
+            max_coin_pct: (active_max_coin_pct / 100.0).clamp(0.02, 0.50),
+            user_reserve_floor: (active_reserve_floor_pct / 100.0).clamp(0.0, 0.90),
+            daily_loss_stop_hit: daily_stop_hit,
+            drawdown_pause_hit: dd_pause_hit,
+            fee_bps_roundtrip: SPOT_ROUNDTRIP_FEE_BPS as f64,
+        };
+        // Severe bearish news from 3B News Radar lowers target exposure E only; never raises risk or auto-sells.
+        let news_caution_cap = compute_news_caution_cap(&news_lookup);
+
+        // Single unified Aras Core portfolio allocation (replaces legacy 4-veto entry / OR-of-5 exit stack).
+        let aras_decision = brain.step_aras_core_allocation(
+            &aras_bars,
+            &current_weights,
+            free_cash_frac,
+            &aras_constraints,
+            news_caution_cap,
+            Some(&shariah_green_map),
+            Some(&managed_allowed_map),
+        );
+
+        let mut cycle_blocks: HashMap<String, String> = HashMap::new();
+        for dec in &aras_decision.decisions {
+            if !dec.should_trade {
+                if let Some(ref reason) = dec.blocked_reason {
+                    cycle_blocks.insert(dec.symbol.clone(), reason.clone());
+                }
+            }
+        }
+        if daily_stop_hit {
+            cycle_blocks.insert(
+                "_GLOBAL".to_string(),
+                format!(
+                    "Daily loss stop active ({day_loss_pct:.2}% >= {active_daily_loss_stop_pct:.1}%)"
+                ),
+            );
+        } else if dd_pause_hit {
+            let active_dd = perf_now.as_ref().map(|p| p.active_drawdown_pct).unwrap_or(0.0);
+            cycle_blocks.insert(
+                "_GLOBAL".to_string(),
+                format!(
+                    "Active drawdown pause triggered ({active_dd:.2}% >= {active_drawdown_pause_pct:.1}%)"
+                ),
+            );
+        }
+
+        // Strict fail-closed execution gate: advisory, paused, or read-only/unverified keys NEVER place orders.
         let has_trade_capable_key = vault
             .get_trade_capable_binance_credentials_for_mode(is_testnet)
             .ok()
@@ -1571,10 +1729,8 @@ impl SpotEngine {
         if execution_armed {
             let mut exited_this_cycle: HashSet<String> = HashSet::new();
 
-            // Phase A (P0-2): NEVER auto-market-sell pre-existing RED coins autonomously!
-            // Block all new buys into RED coins (enforced in Phase C + veto) and emit a non-duplicate
-            // high-priority review notification leaving liquidation strictly to explicit user confirmation.
-            let all_live_positions = ledger.list_positions().unwrap_or_default();
+            // Phase A (P0-2): NEVER auto-market-sell pre-existing RED coins autonomously.
+            // Block all new buys into RED coins and emit a deduped review notification only.
             for pos in &all_live_positions {
                 let sym_u = pos.symbol.to_ascii_uppercase();
                 let is_red = red_set.contains(&sym_u) || pos.halal_status.eq_ignore_ascii_case("RED");
@@ -1594,764 +1750,282 @@ impl SpotEngine {
                 }
             }
 
-            // Phase B (P0-2): Protect & manage ONLY SBTA-managed or user-opted-in non-RED Spot positions.
-            // Pre-existing wallet holdings remain 100% untouched unless `profile.manage_existing_holdings`
-            // or `meta.user_opted_in` is enabled!
-            let live_positions = all_live_positions;
-            let total_eq_subfils_once = ledger
-                .compute_statement()
-                .map(|st| st.reconciliation.actual_total_equity_subfils.max(1))
-                .unwrap_or(1);
-            let mut best_phase_b_decision: Option<CounterfactualDecision> = None;
-            let mut best_phase_b_is_eligible = false;
-            let mut phase_b_episodes_logged = 0usize;
-            let mut managed_candidates: Vec<_> = live_positions
-                .into_iter()
-                .filter(|p| {
-                    let sym_u = p.symbol.to_ascii_uppercase();
-                    let val_usd = (p.value_subfils.max(0) as f64) / (usd_to_aed * 10_000.0);
-                    let is_green = p.halal_status.eq_ignore_ascii_case("GREEN");
-                    let existing_meta = ledger.get_position_meta(&sym_u).ok().flatten();
-                    let allowed_to_manage =
-                        should_manage_holding(profile.manage_existing_holdings, existing_meta.as_ref());
-                    let sbta_opened = existing_meta
-                        .as_ref()
-                        .map(|m| m.sbta_managed_qty > 1e-10 || m.algo_family != "adopted_holding")
-                        .unwrap_or(false);
-                    p.qty_sats > 0
-                        && val_usd >= 15.0
-                        && !red_set.contains(&sym_u)
-                        && !p.halal_status.eq_ignore_ascii_case("RED")
-                        && allowed_to_manage
-                        && (is_green || sbta_opened)
-                })
+            // Phase B: Execute unified Aras Core risk-reducing trims/exits on managed positions first.
+            let mut sell_trades: Vec<_> = aras_decision
+                .executable_trades
+                .iter()
+                .filter(|d| d.trade_delta < -1e-6)
+                .cloned()
                 .collect();
-            managed_candidates.sort_by(|a, b| {
-                let ga = a.halal_status.eq_ignore_ascii_case("GREEN");
-                let gb = b.halal_status.eq_ignore_ascii_case("GREEN");
-                gb.cmp(&ga).then_with(|| b.value_subfils.cmp(&a.value_subfils))
+            sell_trades.sort_by(|a, b| {
+                a.trade_delta
+                    .partial_cmp(&b.trade_delta)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            for pos in managed_candidates {
-                let sym = pos.symbol.to_ascii_uppercase();
+            for dec in sell_trades {
+                let sym = dec.symbol.to_ascii_uppercase();
+                if red_set.contains(&sym) {
+                    continue;
+                }
+                let Some(pos) = pos_lookup.get(&sym) else {
+                    continue;
+                };
+                if pos.qty_sats <= 0 || pos.halal_status.eq_ignore_ascii_case("RED") {
+                    continue;
+                }
+                let free_qty = (pos.qty_sats as f64) / 100_000_000.0;
                 let cur_px = ticker_map
                     .get(&sym)
                     .map(|x| x.0)
                     .filter(|p| *p > 0.0)
-                    .unwrap_or_else(|| (pos.market_price_subfils.max(0) as f64) / (usd_to_aed * 10_000.0));
-                if cur_px <= 0.0 {
-                    continue;
-                }
-                let qty = (pos.qty_sats as f64) / 100_000_000.0;
-                if qty <= 0.0 {
+                    .unwrap_or_else(|| {
+                        (pos.market_price_subfils.max(0) as f64) / (usd_to_aed * 10_000.0)
+                    });
+                if free_qty <= 0.0 || cur_px <= 0.0 {
                     continue;
                 }
 
-                let snap_opt = snap_lookup.get(&sym);
-                let atr_bps = snap_opt.map(|s| s.atr_14_bps).unwrap_or(180);
-                let default_sl = ((atr_bps as f64) * active_genome.risk.stop_loss_atr_mult)
-                    .clamp(140.0, 500.0)
-                    .round() as i64;
-                let default_tp = ((atr_bps as f64) * active_genome.risk.trailing_tp_atr_mult)
-                    .max((default_sl as f64) * 1.4)
-                    .clamp(260.0, 1400.0)
-                    .round() as i64;
-
-                let mut meta = match ledger.get_position_meta(&sym).ok().flatten() {
-                    Some(m) => m,
-                    None => {
-                        if !profile.manage_existing_holdings {
-                            // P0-2 safety double-check: never adopt unmanaged pre-existing holdings.
-                            continue;
-                        }
-                        // Only adopt pre-existing API holdings when user explicitly enabled `manage_existing_holdings`.
-                        let adopted = PositionMetaRow {
-                            symbol: sym.clone(),
-                            anchor_px_usd: cur_px,
-                            peak_px_usd: cur_px,
-                            stop_loss_bps: default_sl,
-                            take_profit_bps: default_tp,
-                            scaled_half: false,
-                            entry_btc_px: btc_px,
-                            algo_family: "adopted_holding".to_string(),
-                            news_regime: news_lookup
-                                .get(&sym)
-                                .map(|n| n.news_type.clone())
-                                .unwrap_or_else(|| "neutral_range".to_string()),
-                            next_move_if_up: "Trail stop above breakeven at halfway profit target."
-                                .to_string(),
-                            next_move_if_down: "Protect capital at volatility stop-loss.".to_string(),
-                            opened_iso: now_iso.clone(),
-                            updated_iso: now_iso.clone(),
-                            sbta_managed_qty: 0.0,
-                            user_opted_in: false,
-                        };
-                        let _ = ledger.upsert_position_meta(&adopted);
-                        adopted
-                    }
-                };
+                // P0-2 hands-off invariant: strictly enforce managed eligibility and capped_sellable_qty.
+                let meta_opt = ledger.get_position_meta(&sym).ok().flatten();
+                if !should_manage_holding(profile.manage_existing_holdings, meta_opt.as_ref()) {
+                    continue;
+                }
                 let sellable_qty =
-                    capped_sellable_qty(qty, profile.manage_existing_holdings, Some(&meta));
+                    capped_sellable_qty(free_qty, profile.manage_existing_holdings, meta_opt.as_ref());
                 if sellable_qty <= 1e-10 {
                     continue;
                 }
 
-                if cur_px > meta.peak_px_usd {
-                    meta.peak_px_usd = cur_px;
-                }
-                meta.updated_iso = now_iso.clone();
-
-                let gross_bps = if meta.anchor_px_usd > 0.0 {
-                    (((cur_px - meta.anchor_px_usd) / meta.anchor_px_usd) * 10_000.0).round() as i64
+                let desired_sell_qty = if dec.executable_weight <= 1e-6 {
+                    sellable_qty
                 } else {
-                    0
+                    ((-dec.trade_delta) * total_eq_usd / cur_px).min(sellable_qty)
                 };
-                let net_bps = gross_bps - SPOT_ROUNDTRIP_FEE_BPS;
-                let btc_beta_bps = if meta.entry_btc_px > 0.0 && btc_px > 0.0 {
-                    (((btc_px - meta.entry_btc_px) / meta.entry_btc_px) * 10_000.0).round() as i64
+                if desired_sell_qty * cur_px < MIN_TRADE_USD {
+                    continue;
+                }
+
+                let is_full_exit = (sellable_qty - desired_sell_qty) * cur_px < MIN_TRADE_USD
+                    || dec.executable_weight <= 1e-6;
+                let exec_sell_qty = if is_full_exit {
+                    sellable_qty
                 } else {
-                    0
+                    desired_sell_qty
                 };
 
-                // Profit trailing arm: move stop to +25 bps lock ONLY when deeply in profit
-                if gross_bps >= (meta.take_profit_bps * 55) / 100 && meta.stop_loss_bps > -25 {
-                    meta.stop_loss_bps = -25;
-                }
-
-                let news_sig_opt = news_lookup.get(&sym);
-                // P1-4: Never allow LLM-only RSS `shariah_alert` classification to trigger automatic
-                // market sells (`news_exit`); record an Important notification for user review instead.
-                if let Some(n) = news_sig_opt {
-                    if headline_mentions_symbol(&sym, &n.headline) && n.shariah_alert {
-                        let alert_msg = format!(
-                            "News headline on {sym} flagged for Shariah review: \"{}\". {} No automatic market sell was placed; please review in Shariah & News.",
-                            n.headline.trim(),
-                            n.reasoning.trim()
-                        );
-                        let _ = ledger.insert_dedup_notification(
-                            "news_shariah_review",
-                            "warn",
-                            "Important: Shariah news headline requires review",
-                            &alert_msg,
-                            12 * 3600,
-                        );
-                    }
-                }
-                let news_exit = news_sig_opt
-                    .map(|n| should_trigger_news_exit(&sym, n))
-                    .unwrap_or(false);
-                let evo_early_exit = evo_signal_map
-                    .get(&sym)
-                    .map(|&(_, exit_fires, _)| exit_fires)
-                    .unwrap_or(false)
-                    && gross_bps >= 40;
-
-                let mut ai_force_exit_reason: Option<String> = None;
-                let mut trim_plan: Option<(f64, i64, String)> = None;
-
-                if !news_exit {
-                    if let (Some(s), Some(c1h)) = (snap_opt, candles_1h_map.get(&sym)) {
-                        let cur_alloc_bps = if pos.value_subfils > 0 {
-                            ((pos.value_subfils as f64 / total_eq_subfils_once as f64) * 10_000.0)
-                                .round() as i64
+                let cid = generate_client_order_id();
+                match place_spot_order(
+                    &ak,
+                    &sk,
+                    &sym,
+                    "SELL",
+                    None,
+                    Some(exec_sell_qty),
+                    &cid,
+                    is_testnet,
+                )
+                .await
+                {
+                    Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
+                        any_order_placed = true;
+                        Self::bump_orders_executed(ledger);
+                        free_cash_usd += rec.net_quote_qty;
+                        let fill_px = if rec.avg_fill_price > 0.0 {
+                            rec.avg_fill_price
                         } else {
-                            0
+                            cur_px
                         };
-                        let real_bars_held = chrono::DateTime::parse_from_rfc3339(&meta.opened_iso)
-                            .map(|dt| {
-                                ((Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0) as f32)
-                                    / 3600.0
-                            })
-                            .unwrap_or(4.0)
-                            .clamp(0.0, 720.0);
-                        let pos_ctx = PositionObsContext {
-                            held_alloc_frac: (cur_alloc_bps as f32 / (active_max_coin_pct as f32 * 100.0).max(100.0)).clamp(0.0, 1.0),
-                            unrealized_bps: gross_bps as f32,
-                            bars_held: real_bars_held,
-                            cooldown_active: false,
-                        };
-                        let ms_pos = MultiScaleBars {
-                            bars_1s: candles_1s_map.get(&sym).map(Vec::as_slice).unwrap_or(&[]),
-                            bars_1m: candles_1m_map.get(&sym).map(Vec::as_slice).unwrap_or(&[]),
-                            bars_1d: &[],
-                        };
-                        if let Some((obs_pos, z_pos)) = brain.step_jepa_symbol_multiscale(
-                            ledger,
+                        let _ = ledger.record_executed_spot_sell(
                             &sym,
-                            c1h,
-                            &btc_candles_1h,
-                            Some(&ms_pos),
-                            news_sig_opt,
-                            Some(&pos_ctx),
-                        ) {
-                            if let Some(jdec) = brain.plan_jepa_counterfactual(
-                                &sym,
-                                &obs_pos,
-                                &z_pos,
-                                true,
-                                cur_alloc_bps,
-                                (active_max_coin_pct * 100.0) as i64,
-                                s.atr_14_bps,
-                                &active_jepa_hyps,
-                            ) {
-                                let recent_bar_moved = c1h
-                                    .iter()
-                                    .rev()
-                                    .take(4)
-                                    .any(|b| b.close > 0.0 && (b.high - b.low) > b.close * 0.0003);
-                                let eligible_for_efference = s.atr_14_bps >= 15 && recent_bar_moved;
-                                let replace_phase_b = if best_phase_b_decision.is_none() {
-                                    true
-                                } else if eligible_for_efference && !best_phase_b_is_eligible {
-                                    true
-                                } else if eligible_for_efference == best_phase_b_is_eligible {
-                                    jdec.bellman_edge_bps
-                                        > best_phase_b_decision
-                                            .as_ref()
-                                            .map(|d| d.bellman_edge_bps)
-                                            .unwrap_or(i64::MIN)
-                                } else {
-                                    false
-                                };
-                                if replace_phase_b {
-                                    best_phase_b_decision = Some(jdec.clone());
-                                    best_phase_b_is_eligible = eligible_for_efference;
-                                }
-                                let mut executed_planned_action = true;
-                                match jdec.chosen_action {
-                                    ActionPrimitive::ExitSpot => {
-                                        if jepa_allows_protective_exit(
-                                            &jdec,
-                                            gross_bps,
-                                            meta.stop_loss_bps,
-                                        ) {
-                                            ai_force_exit_reason = Some(format!(
-                                                "Aras AI protective exit: {}",
-                                                jdec.rationale
-                                            ));
-                                        } else {
-                                            executed_planned_action = false;
-                                        }
-                                    }
-                                    ActionPrimitive::Trim35 | ActionPrimitive::Trim50 => {
-                                        let req_pct = if jdec.chosen_action == ActionPrimitive::Trim50 { 50 } else { 35 };
-                                        match evaluate_trim_guardrail(
-                                            gross_bps,
-                                            meta.stop_loss_bps,
-                                            s.trend_4h_bps,
-                                            meta.scaled_half,
-                                            req_pct,
-                                        ) {
-                                            TrimGuardDecision::AllowProfitLock {
-                                                trim_pct,
-                                                new_stop_loss_bps,
-                                            } => {
-                                                trim_plan = Some((
-                                                    (trim_pct as f64) / 100.0,
-                                                    new_stop_loss_bps,
-                                                    format!(
-                                                        "Aras AI Profit Trim {}%: {}",
-                                                        trim_pct, jdec.rationale
-                                                    ),
-                                                ));
-                                            }
-                                            TrimGuardDecision::AllowDefensiveCut {
-                                                trim_pct,
-                                                preserved_stop_loss_bps,
-                                            } => {
-                                                trim_plan = Some((
-                                                    (trim_pct as f64) / 100.0,
-                                                    preserved_stop_loss_bps,
-                                                    format!(
-                                                        "Aras AI Defensive Trim {}%: {}",
-                                                        trim_pct, jdec.rationale
-                                                    ),
-                                                ));
-                                            }
-                                            TrimGuardDecision::BlockNoiseTrim => {
-                                                executed_planned_action = false;
-                                            }
-                                        }
-                                    }
-                                    ActionPrimitive::TrailTight => {
-                                        meta.stop_loss_bps = clamp_trail_stop_bps(
-                                            gross_bps,
-                                            meta.stop_loss_bps,
-                                            jdec.stop_loss_bps,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                                let (eff_action_code, h_sec, eff_pred_ret, eff_pred_dd, eff_pred_sig) =
-                                    if executed_planned_action {
-                                        (
-                                            jdec.chosen_action.code(),
-                                            jdec.chosen_horizon_sec.max(1) as i64,
-                                            jdec.pred_net_bps,
-                                            jdec.pred_dd_bps,
-                                            jdec.pred_sigma_bps,
-                                        )
-                                    } else if let Some(hb) = jdec
-                                        .branches
-                                        .iter()
-                                        .find(|b| b.action == ActionPrimitive::Hold.code())
-                                    {
-                                        (
-                                            ActionPrimitive::Hold.code(),
-                                            hb.horizon_sec.max(1) as i64,
-                                            hb.pred_net_bps,
-                                            hb.pred_dd_bps,
-                                            hb.pred_sigma_bps,
-                                        )
-                                    } else {
-                                        (
-                                            ActionPrimitive::Hold.code(),
-                                            jdec.chosen_horizon_sec.clamp(60, 86_400) as i64,
-                                            0,
-                                            0,
-                                            0,
-                                        )
-                                    };
-                                let dedup_sec = h_sec.clamp(30, 3600);
-                                if eligible_for_efference
-                                    && phase_b_episodes_logged < 3
-                                    && !ledger.has_recent_jepa_episode(
-                                        &sym,
-                                        eff_action_code,
-                                        dedup_sec,
-                                    )
-                                {
-                                    let h_hrs = ((h_sec + 1800) / 3600).max(0);
-                                    let due_iso =
-                                        (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
-                                    let _ = ledger.insert_jepa_efference_episode(
-                                        &NewJepaEfferenceEpisode {
-                                            committed_iso: now_iso.clone(),
-                                            due_iso,
-                                            symbol: sym.clone(),
-                                            horizon_sec: h_sec,
-                                            horizon_hours: h_hrs,
-                                            chosen_action: eff_action_code.to_string(),
-                                            entry_px_usd: cur_px,
-                                            btc_entry_px_usd: btc_px,
-                                            obs_json: serde_json::to_string(&obs_pos.to_vec())
-                                                .unwrap_or_else(|_| "[]".to_string()),
-                                            regime_idx: jdec.regime.dominant_idx as i64,
-                                            regime_label: jdec.regime.dominant_label.clone(),
-                                            pred_ret_bps: eff_pred_ret,
-                                            pred_dd_bps: eff_pred_dd,
-                                            pred_sigma_bps: eff_pred_sig,
-                                            branches_json: serde_json::to_string(&jdec.branches)
-                                                .unwrap_or_else(|_| "[]".to_string()),
-                                        },
-                                    );
-                                    phase_b_episodes_logged += 1;
-                                }
-                            }
-                        }
-                    }
-                }
+                            rec.executed_qty,
+                            rec.net_quote_qty,
+                            rec.fee_quote_usd,
+                            fill_px,
+                            usd_to_aed,
+                            &format!("{} (Order #{})", dec.rationale, rec.order_id),
+                        );
 
-                let true_avg_basis_usd = if pos.avg_basis_subfils > 0 {
-                    (pos.avg_basis_subfils as f64) / (usd_to_aed * 10_000.0)
-                } else {
-                    0.0
-                };
-                let true_basis_profitable =
-                    true_avg_basis_usd <= 0.0 || cur_px >= true_avg_basis_usd * 1.003;
-
-                // Deterministic profit scale-out at halfway target (ONLY when genuinely above true cost basis + fees!)
-                if trim_plan.is_none()
-                    && !meta.scaled_half
-                    && true_basis_profitable
-                    && gross_bps >= (meta.take_profit_bps * 55) / 100
-                    && gross_bps >= 80
-                {
-                    trim_plan = Some((
-                        0.5,
-                        -25,
-                        "Scaled out 50% at halfway target and locked breakeven stop (+25 bps)."
-                            .to_string(),
-                    ));
-                }
-
-                if let Some((trim_frac, next_sl_bps, trim_reason)) = trim_plan {
-                    let sell_qty = (sellable_qty * trim_frac.clamp(0.2, 0.75)).min(sellable_qty);
-                    if sell_qty * cur_px >= MIN_TRADE_USD {
-                        let cid = generate_client_order_id();
-                        match place_spot_order(
-                            &ak,
-                            &sk,
-                            &sym,
-                            "SELL",
-                            None,
-                            Some(sell_qty),
-                            &cid,
-                            is_testnet,
-                        )
-                        .await
-                        {
-                            Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
-                                any_order_placed = true;
-                                Self::bump_orders_executed(ledger);
-                                let fill_px = if rec.avg_fill_price > 0.0 {
-                                    rec.avg_fill_price
-                                } else {
-                                    cur_px
-                                };
-                                let _ = ledger.record_executed_spot_sell(
-                                    &sym,
-                                    rec.executed_qty,
-                                    rec.net_quote_qty,
-                                    rec.fee_quote_usd,
-                                    fill_px,
-                                    usd_to_aed,
-                                    &format!("{} (Order #{})", trim_reason, rec.order_id),
-                                );
-                                meta.sbta_managed_qty =
-                                    (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
-                                meta.scaled_half = true;
-                                meta.stop_loss_bps = next_sl_bps;
-                                let _ = ledger.upsert_position_meta(&meta);
-                                let _ = ledger.set_symbol_cooldown(&sym, 2 * 3600, "Partial Spot trim");
-                                let _ = ledger.record_decision(
-                                    &sym,
-                                    "SPOT_TRIM",
-                                    &profile.account_environment,
-                                    &format!("Spot Trim {} ({:.0}%)", sym, trim_frac * 100.0),
-                                    &trim_reason,
-                                    &format!(
-                                        "Filled {:.6} {} at ${:.4} (net {:+} bps vs anchor).",
-                                        rec.executed_qty, sym, fill_px, net_bps
-                                    ),
-                                    &format!(
-                                        "Updated protective stop floor to {} bps; 2h re-entry cooldown active.",
-                                        next_sl_bps
-                                    ),
-                                    "1x Spot only; zero leverage.",
-                                    "HALAL_PASS",
-                                    40,
-                                );
-                                continue;
-                            }
-                            Ok(_) => {
-                                let _ = ledger.record_decision(
-                                    &sym,
-                                    "VETOED",
-                                    &profile.account_environment,
-                                    &format!("Spot Trim {} Returned Zero Fill", sym),
-                                    &trim_reason,
-                                    &format!("Exchange returned zero executed quantity for order {cid}."),
-                                    "Position unchanged; balances will reconcile on next sync.",
-                                    "No duplicate retry submitted.",
-                                    "ORDER_ZERO_FILL",
-                                    30,
-                                );
-                            }
-                            Err(err) => {
-                                if err.contains("unconfirmed") || err.contains("not re-sent") {
-                                    any_order_placed = true;
-                                }
-                                let _ = ledger.record_decision(
-                                    &sym,
-                                    "VETOED",
-                                    &profile.account_environment,
-                                    &format!("Spot Trim {} Order Error", sym),
-                                    &format!("Order {cid} failed or requires reconciliation: {err}"),
-                                    "Did not blindly re-submit to prevent duplicate fills.",
-                                    "Exchange balance sync will reconcile any confirmed fill.",
-                                    "1x Spot only; zero leverage.",
-                                    "ORDER_ERROR",
-                                    30,
-                                );
-                            }
-                        }
-                    }
-                }
-
-                let _ = ledger.upsert_position_meta(&meta);
-
-                let hit_stop = gross_bps <= -meta.stop_loss_bps;
-                let hit_tp = true_basis_profitable && gross_bps >= meta.take_profit_bps;
-                let safe_evo_early_exit = true_basis_profitable && evo_early_exit;
-                if (hit_stop
-                    || hit_tp
-                    || news_exit
-                    || safe_evo_early_exit
-                    || ai_force_exit_reason.is_some())
-                    && sellable_qty * cur_px >= MIN_TRADE_USD
-                {
-                    let exit_reason = if news_exit {
-                        "Protective exit triggered by high-impact negative news shock."
-                            .to_string()
-                    } else if let Some(rsn) = ai_force_exit_reason {
-                        rsn
-                    } else if safe_evo_early_exit {
-                        "Evolved exit rule locked in gains as momentum cooled.".to_string()
-                    } else if hit_tp {
-                        "Full take-profit target reached net of Binance Spot fees.".to_string()
-                    } else {
-                        "Hard Spot stop-loss respected to protect capital.".to_string()
-                    };
-
-                    let cid = generate_client_order_id();
-                    match place_spot_order(
-                        &ak,
-                        &sk,
-                        &sym,
-                        "SELL",
-                        None,
-                        Some(sellable_qty),
-                        &cid,
-                        is_testnet,
-                    )
-                    .await
-                    {
-                        Ok(rec) if rec.ok && rec.executed_qty > 0.0 => {
-                            any_order_placed = true;
-                            Self::bump_orders_executed(ledger);
-                            exited_this_cycle.insert(sym.clone());
-                            let fill_px = if rec.avg_fill_price > 0.0 {
-                                rec.avg_fill_price
-                            } else {
-                                cur_px
-                            };
-                            let realized_gross_bps = if meta.anchor_px_usd > 0.0 {
+                        if let Some(mut meta) = meta_opt {
+                            let gross_bps = if meta.anchor_px_usd > 0.0 {
                                 (((fill_px - meta.anchor_px_usd) / meta.anchor_px_usd) * 10_000.0)
                                     .round() as i64
                             } else {
-                                gross_bps
+                                0
                             };
-                            let realized_net_bps = realized_gross_bps - SPOT_ROUNDTRIP_FEE_BPS;
-                            let _ = ledger.record_executed_spot_sell(
-                                &sym,
-                                rec.executed_qty,
-                                rec.net_quote_qty,
-                                rec.fee_quote_usd,
-                                fill_px,
-                                usd_to_aed,
-                                &format!("{} (Order #{})", exit_reason, rec.order_id),
-                            );
+                            let realized_net_bps = gross_bps - SPOT_ROUNDTRIP_FEE_BPS;
+                            let btc_beta_bps = if meta.entry_btc_px > 0.0 && btc_px > 0.0 {
+                                (((btc_px - meta.entry_btc_px) / meta.entry_btc_px) * 10_000.0)
+                                    .round() as i64
+                            } else {
+                                0
+                            };
                             let remaining_managed =
                                 (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
                             if remaining_managed <= 1e-10 {
                                 let _ = ledger.delete_position_meta(&sym);
                             } else {
                                 meta.sbta_managed_qty = remaining_managed;
+                                meta.updated_iso = now_iso.clone();
                                 let _ = ledger.upsert_position_meta(&meta);
                             }
-                            let cooldown_secs = if news_exit {
-                                6 * 3600
-                            } else {
-                                (active_genome.risk.cooldown_bars.max(3) as i64) * 3600
-                            };
-                            let _ = ledger.set_symbol_cooldown(&sym, cooldown_secs, &exit_reason);
-
-                            let (alpha_bps, verdict) =
-                                compute_skill_alpha_bps(realized_net_bps, btc_beta_bps);
-                            let lesson = match verdict {
-                                "GENUINE_EDGE" => format!(
-                                    "{} beat BTC by {:+}bps under {}; preserve entry confirmation.",
-                                    sym, alpha_bps, meta.news_regime
-                                ),
-                                "STRATEGY_FLAW" => format!(
-                                    "{} lagged BTC by {}bps under {}; tighten volatility and news gate.",
-                                    sym, alpha_bps, meta.news_regime
-                                ),
-                                _ => format!(
-                                    "{} move ({:+}bps) tracked BTC ({:+}bps); avoid overfitting to broad market beta.",
-                                    sym, realized_net_bps, btc_beta_bps
-                                ),
-                            };
-                            let _ = ledger.insert_trade_experience(
-                                &sym,
-                                &meta.news_regime,
-                                &meta.algo_family,
-                                realized_net_bps,
-                                btc_beta_bps,
-                                alpha_bps,
-                                verdict,
-                                &lesson,
-                            );
-                            let _ = ledger.record_decision(
-                                &sym,
-                                "SPOT_SELL",
-                                &profile.account_environment,
-                                &format!("Spot Sell {}", sym),
-                                &exit_reason,
-                                &format!(
-                                    "Filled {:.6} {} at ${:.4} (net {:+} bps, alpha {:+} bps vs BTC).",
-                                    rec.executed_qty, sym, fill_px, realized_net_bps, alpha_bps
-                                ),
-                                &format!(
-                                    "Enforced {}h symbol cooldown so Aras AI never wash-rebuys immediately.",
-                                    cooldown_secs / 3600
-                                ),
-                                &format!("Post-trade verdict: {}.", verdict.replace('_', " ")),
-                                "HALAL_PASS",
-                                45,
-                            );
-                        }
-                        Ok(_) => {
-                            let _ = ledger.record_decision(
-                                &sym,
-                                "VETOED",
-                                &profile.account_environment,
-                                &format!("Spot Exit {} Returned Zero Fill", sym),
-                                &exit_reason,
-                                &format!("Exchange returned zero executed quantity for order {cid}."),
-                                "Position retained; balances will reconcile on next sync.",
-                                "No duplicate retry submitted.",
-                                "ORDER_ZERO_FILL",
-                                30,
-                            );
-                        }
-                        Err(err) => {
-                            if err.contains("unconfirmed") || err.contains("not re-sent") {
-                                any_order_placed = true;
+                            if is_full_exit {
+                                let (alpha_bps, verdict) =
+                                    compute_skill_alpha_bps(realized_net_bps, btc_beta_bps);
+                                let lesson = format!(
+                                    "Aras Core Gen {} exited {} ({:+} bps net vs {:+} bps BTC).",
+                                    aras_decision.generation, sym, realized_net_bps, btc_beta_bps
+                                );
+                                let _ = ledger.insert_trade_experience(
+                                    &sym,
+                                    aras_decision.predicted_regime.label(),
+                                    &format!("aras_core_gen_{}", aras_decision.generation),
+                                    realized_net_bps,
+                                    btc_beta_bps,
+                                    alpha_bps,
+                                    verdict,
+                                    &lesson,
+                                );
                             }
-                            let _ = ledger.record_decision(
+                        }
+
+                        if is_full_exit {
+                            exited_this_cycle.insert(sym.clone());
+                            let _ = ledger.set_symbol_cooldown(
                                 &sym,
-                                "VETOED",
-                                &profile.account_environment,
-                                &format!("Spot Exit {} Order Error", sym),
-                                &format!("Order {cid} failed or requires reconciliation: {err}"),
-                                "Did not blindly re-submit to prevent duplicate fills.",
-                                "Exchange balance sync will reconcile any confirmed fill.",
-                                "1x Spot only; zero leverage.",
-                                "ORDER_ERROR",
-                                30,
+                                3 * 3600,
+                                "Aras Core target reduction exit",
+                            );
+                        } else {
+                            let _ = ledger.set_symbol_cooldown(
+                                &sym,
+                                2 * 3600,
+                                "Aras Core target weight trim",
                             );
                         }
+                        let action_code = if is_full_exit { "SPOT_SELL" } else { "SPOT_TRIM" };
+                        let headline = if is_full_exit {
+                            format!("Spot Sell {}", sym)
+                        } else {
+                            format!("Spot Trim {}", sym)
+                        };
+                        let _ = ledger.record_decision(
+                            &sym,
+                            action_code,
+                            &profile.account_environment,
+                            &headline,
+                            &dec.rationale,
+                            &format!(
+                                "Filled {:.6} {} at ${:.4} via Aras Core Gen {} target allocation.",
+                                rec.executed_qty, sym, fill_px, aras_decision.generation
+                            ),
+                            &format!(
+                                "Portfolio target exposure set to {:.1}% (crash risk {:.0}%).",
+                                aras_decision.exposure_governor * 100.0,
+                                aras_decision.market_dd_hazard_ema * 100.0
+                            ),
+                            "1x Spot only; zero leverage; hands-off pre-existing holdings respected.",
+                            "HALAL_PASS",
+                            45,
+                        );
+                    }
+                    Ok(_) => {
+                        let _ = ledger.record_decision(
+                            &sym,
+                            "VETOED",
+                            &profile.account_environment,
+                            &format!("Spot Sell {} Returned Zero Fill", sym),
+                            &dec.rationale,
+                            &format!("Exchange returned zero executed quantity for order {cid}."),
+                            "Position retained; balances will reconcile on next sync.",
+                            "No duplicate retry submitted.",
+                            "ORDER_ZERO_FILL",
+                            30,
+                        );
+                    }
+                    Err(err) => {
+                        if err.contains("unconfirmed") || err.contains("not re-sent") {
+                            any_order_placed = true;
+                        }
+                        let _ = ledger.record_decision(
+                            &sym,
+                            "VETOED",
+                            &profile.account_environment,
+                            &format!("Spot Sell {} Order Error", sym),
+                            &format!("Order {cid} failed or requires reconciliation: {err}"),
+                            "Did not blindly re-submit to prevent duplicate fills.",
+                            "Exchange balance sync will reconcile any confirmed fill.",
+                            "1x Spot only; zero leverage.",
+                            "ORDER_ERROR",
+                            30,
+                        );
                     }
                 }
             }
 
-            // Phase C: Evaluate fresh 1x Halal GREEN Spot entries directly from connected API cash
-            let (acct_snap_now, held_usd_map) =
-                read_synced_account_snapshot(ledger, true, usd_to_aed);
-            let total_eq_usd = acct_snap_now.total_usd.max(1.0);
-            let mut free_cash_usd = acct_snap_now.free_cash_usd.max(0.0);
-
-            // P0-5: Measure daily loss strictly from Pure Spot Trading P&L delta
-            // (excluding external deposits, withdrawals, and card spend).
-            let current_trading_pnl_usd = ledger
-                .compute_statement()
-                .map(|st| (st.reconciliation.trading_pnl_subfils as f64) / (usd_to_aed * 10_000.0))
-                .unwrap_or(0.0);
-            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
-            let stored_day = ledger.get_meta("engine_day_utc", "");
-            let (day_start_usd, day_start_trading_pnl_usd) = if stored_day != today_utc {
-                let _ = ledger.set_meta("engine_day_utc", &today_utc);
-                let _ = ledger.set_meta("engine_day_start_usd", &format!("{total_eq_usd:.4}"));
-                let _ = ledger.set_meta(
-                    "engine_day_start_trading_pnl_usd",
-                    &format!("{current_trading_pnl_usd:.4}"),
-                );
-                (total_eq_usd, current_trading_pnl_usd)
-            } else {
-                let start_eq = ledger
-                    .get_meta("engine_day_start_usd", "")
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(total_eq_usd);
-                let start_pnl = ledger
-                    .get_meta("engine_day_start_trading_pnl_usd", "")
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .unwrap_or_else(|| {
-                        let _ = ledger.set_meta(
-                            "engine_day_start_trading_pnl_usd",
-                            &format!("{current_trading_pnl_usd:.4}"),
-                        );
-                        current_trading_pnl_usd
-                    });
-                (start_eq, start_pnl)
-            };
-            let day_loss_pct = compute_flow_free_daily_loss_pct(
-                day_start_trading_pnl_usd,
-                current_trading_pnl_usd,
-                day_start_usd,
-            );
-            let daily_stop_hit = day_loss_pct >= active_daily_loss_stop_pct;
-            let perf_now = ledger.compute_performance().ok();
-            let dd_pause_hit = perf_now
-                .as_ref()
-                .map(|p| p.active_drawdown_pct >= active_drawdown_pause_pct)
-                .unwrap_or(false);
-            let _ = ledger.set_meta("engine_daily_stop_hit", if daily_stop_hit { "1" } else { "0" });
-            let _ = ledger.set_meta("engine_dd_pause_hit", if dd_pause_hit { "1" } else { "0" });
-
-            if daily_stop_hit {
-                cycle_blocks.insert(
-                    "_GLOBAL".to_string(),
-                    format!(
-                        "Daily loss stop active ({day_loss_pct:.2}% >= {active_daily_loss_stop_pct:.1}%)"
-                    ),
-                );
-            } else if dd_pause_hit {
-                let active_dd = perf_now.as_ref().map(|p| p.active_drawdown_pct).unwrap_or(0.0);
-                cycle_blocks.insert(
-                    "_GLOBAL".to_string(),
-                    format!(
-                        "Active drawdown pause triggered ({active_dd:.2}% >= {active_drawdown_pause_pct:.1}%)"
-                    ),
-                );
-            }
-
-            if let Some(ref bdec) = best_phase_b_decision {
-                if let Ok(js) = serde_json::to_string(bdec) {
-                    let _ = ledger.set_meta("jepa_latest_decision_json", &js);
-                }
-            }
-
+            // Phase C: Execute unified Aras Core target-increasing buys respecting all P0 hard filters.
             if !daily_stop_hit && !dd_pause_hit {
-                let pinned_set: HashSet<String> = pinned_list.iter().cloned().collect();
-                let green_set: HashSet<String> = green_coins.iter().cloned().collect();
-                quants.sort_by(|a, b| {
-                    let pa = pinned_set.contains(&a.0.symbol);
-                    let pb = pinned_set.contains(&b.0.symbol);
-                    pb.cmp(&pa)
-                        .then_with(|| b.0.net_edge_bps.cmp(&a.0.net_edge_bps))
+                let mut buy_trades: Vec<_> = aras_decision
+                    .executable_trades
+                    .iter()
+                    .filter(|d| d.trade_delta > 1e-6)
+                    .cloned()
+                    .collect();
+                buy_trades.sort_by(|a, b| {
+                    let pa = pinned_set.contains(&a.symbol);
+                    let pb = pinned_set.contains(&b.symbol);
+                    pb.cmp(&pa).then_with(|| {
+                        b.trade_delta
+                            .partial_cmp(&a.trade_delta)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
                 });
 
                 let mut new_entries_placed = 0usize;
-                let mut wait_episodes_logged = 0usize;
-                let mut best_cycle_jepa_decision: Option<CounterfactualDecision> =
-                    best_phase_b_decision;
-
-                for (snap, news_sig) in &quants {
+                for dec in buy_trades {
                     if new_entries_placed >= MAX_NEW_ENTRIES_PER_CYCLE {
                         break;
                     }
-                    let sym = &snap.symbol;
-                    if red_set.contains(sym) {
-                        cycle_blocks.insert(sym.clone(), "Shariah RED veto (non-compliant)".to_string());
+                    let sym = dec.symbol.to_ascii_uppercase();
+                    if red_set.contains(&sym) {
+                        cycle_blocks
+                            .insert(sym.clone(), "Shariah RED veto (non-compliant)".to_string());
                         continue;
                     }
-                    if excluded_set.contains(sym) {
+                    if excluded_set.contains(&sym) {
                         cycle_blocks.insert(sym.clone(), "User-excluded coin".to_string());
                         continue;
                     }
-                    if !green_set.contains(sym) {
-                        cycle_blocks.insert(sym.clone(), "Not in verified GREEN Shariah universe".to_string());
+                    if !green_set.contains(&sym) {
+                        cycle_blocks.insert(
+                            sym.clone(),
+                            "Not in verified GREEN Shariah universe".to_string(),
+                        );
                         continue;
                     }
-                    if exited_this_cycle.contains(sym) {
-                        cycle_blocks.insert(sym.clone(), "Exited earlier in this cycle".to_string());
+                    if exited_this_cycle.contains(&sym) {
+                        cycle_blocks
+                            .insert(sym.clone(), "Exited earlier in this cycle".to_string());
                         continue;
                     }
-                    if ledger.is_symbol_on_cooldown(sym, Utc::now()) {
-                        cycle_blocks.insert(sym.clone(), "Active post-exit cooldown".to_string());
+                    if ledger.is_symbol_on_cooldown(&sym, Utc::now()) {
+                        cycle_blocks
+                            .insert(sym.clone(), "Active post-exit cooldown".to_string());
                         continue;
                     }
-                    // Skip symbols already held in the API account
-                    if held_usd_map.get(sym).copied().unwrap_or(0.0) >= 15.0 {
-                        cycle_blocks.insert(sym.clone(), "Already held in Spot portfolio".to_string());
+
+                    let snap_opt = snap_lookup.get(&sym);
+                    let cur_px = ticker_map
+                        .get(&sym)
+                        .map(|x| x.0)
+                        .filter(|p| *p > 0.0)
+                        .or_else(|| snap_opt.map(|s| s.price))
+                        .unwrap_or(0.0);
+                    if cur_px <= 0.0 {
                         continue;
                     }
+                    let chg24 = snap_opt.map(|s| s.change_24h_pct).unwrap_or(0.0);
+
                     // Layer 1 immutable Shariah Pre-Trade Veto
                     let veto = evaluate_pre_trade_veto(
                         &PreTradeVetoRequest {
@@ -2360,330 +2034,45 @@ impl SpotEngine {
                             leverage: 1.0,
                             is_short: false,
                             uses_riba: false,
-                            price_drop_24h_pct: snap.change_24h_pct,
+                            price_drop_24h_pct: chg24,
                         },
                         &red_set,
                     );
                     if !veto.allowed {
-                        cycle_blocks.insert(sym.clone(), format!("Pre-trade veto: {}", veto.reason));
+                        cycle_blocks
+                            .insert(sym.clone(), format!("Pre-trade veto: {}", veto.reason));
                         continue;
                     }
 
-                    let cmm_sig = cmm_lookup.get(sym);
-                    let news_blocked = entry_blocked_by_news(news_sig);
-                    let cmm_risk_blocked = cmm_sig
-                        .map(|cs| cs.trained && cs.risk_off_score >= 0.52 && cs.conviction <= -0.12)
-                        .unwrap_or(false);
-                    let entry_blocked_external = news_blocked || cmm_risk_blocked;
-
-                    // Pure-Rust Aras JEPA-Core 2-step counterfactual branching & Fractional Kelly (0 LLM calls!)
-                    // Always step perception & counterfactual planning on moving GREEN pairs even when
-                    // news/CMM blocks buying so STM/LTM and WAIT_CASH calibration never go blind.
-                    let jepa_eval = candles_1h_map.get(sym).and_then(|c1h| {
-                        let ms_c = MultiScaleBars {
-                            bars_1s: candles_1s_map.get(sym).map(Vec::as_slice).unwrap_or(&[]),
-                            bars_1m: candles_1m_map.get(sym).map(Vec::as_slice).unwrap_or(&[]),
-                            bars_1d: &[],
-                        };
-                        let (obs_e, z_e) = brain.step_jepa_symbol_multiscale(
-                            ledger,
-                            sym,
-                            c1h,
-                            &btc_candles_1h,
-                            Some(&ms_c),
-                            Some(news_sig),
-                            None,
-                        )?;
-                        let dec = brain.plan_jepa_counterfactual(
-                            sym,
-                            &obs_e,
-                            &z_e,
-                            false,
-                            0,
-                            (active_max_coin_pct * 100.0) as i64,
-                            snap.atr_14_bps,
-                            &active_jepa_hyps,
-                        )?;
-                        Some((obs_e, dec))
-                    });
-
-                    if let Some((ref obs_e, ref jdec)) = jepa_eval {
-                        brain.record_jepa_symbol_decision(jdec);
-                        let should_replace = best_cycle_jepa_decision
-                            .as_ref()
-                            .map(|prev| {
-                                !best_phase_b_is_eligible
-                                    || jdec.bellman_edge_bps > prev.bellman_edge_bps
-                            })
-                            .unwrap_or(true);
-                        if should_replace && snap.atr_14_bps >= 15 {
-                            best_cycle_jepa_decision = Some(jdec.clone());
-                            best_phase_b_is_eligible = true;
-                        }
-                        // Record rate-limited counterfactual WAIT_CASH episodes so skipped opportunities are audited too
-                        let log_as_wait = jdec.chosen_action == ActionPrimitive::WaitCash
-                            || entry_blocked_external;
-                        let h_sec = if jdec.chosen_action == ActionPrimitive::WaitCash {
-                            jdec.chosen_horizon_sec.max(1) as i64
-                        } else {
-                            3_600
-                        };
-                        let (w_pred_ret, w_pred_dd, w_pred_sig) =
-                            if jdec.chosen_action == ActionPrimitive::WaitCash {
-                                (jdec.pred_net_bps, jdec.pred_dd_bps, jdec.pred_sigma_bps)
-                            } else {
-                                (0, 0, 0)
-                            };
-                        let dedup_sec = h_sec.clamp(30, 3600);
-                        if log_as_wait
-                            && snap.atr_14_bps >= 15
-                            && wait_episodes_logged < 3
-                            && !ledger.has_recent_jepa_episode(sym, "WAIT_CASH", dedup_sec)
-                        {
-                            let h_hrs = ((h_sec + 1800) / 3600).max(0);
-                            let due_iso = (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
-                            let _ = ledger.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
-                                committed_iso: now_iso.clone(),
-                                due_iso,
-                                symbol: sym.clone(),
-                                horizon_sec: h_sec,
-                                horizon_hours: h_hrs,
-                                chosen_action: "WAIT_CASH".to_string(),
-                                entry_px_usd: snap.price,
-                                btc_entry_px_usd: btc_px,
-                                obs_json: serde_json::to_string(&obs_e.to_vec()).unwrap_or_else(|_| "[]".to_string()),
-                                regime_idx: jdec.regime.dominant_idx as i64,
-                                regime_label: jdec.regime.dominant_label.clone(),
-                                pred_ret_bps: w_pred_ret,
-                                pred_dd_bps: w_pred_dd,
-                                pred_sigma_bps: w_pred_sig,
-                                branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
-                            });
-                            wait_episodes_logged += 1;
-                        }
-                    }
-
-                    if entry_blocked_external {
-                        let reason = if news_blocked {
-                            format!(
-                                "Bearish news shock gate (intensity {}/10)",
-                                news_sig.intensity
-                            )
-                        } else {
-                            let ro = cmm_sig.map(|c| c.risk_off_score * 100.0).unwrap_or(0.0);
-                            format!("Market Memory defensive risk-off ({ro:.0}%)")
-                        };
-                        cycle_blocks.insert(sym.clone(), reason);
-                        continue;
-                    }
-
-                    let (evo_entry_fires, _, evo_size_frac) = evo_signal_map
-                        .get(sym)
-                        .copied()
-                        .unwrap_or((false, false, 0.5));
-                    let cmm_bull_confirm = cmm_sig
-                        .map(|cs| {
-                            cs.trained
-                                && cs.bull_edge_prob >= 0.50
-                                && cs.conviction >= 0.12
-                                && cs.risk_off_score < 0.28
-                                && snap.net_edge_bps >= 24
-                        })
-                        .unwrap_or(false);
-                    let jepa_buy_fires = jepa_eval
-                        .as_ref()
-                        .map(|(_, d)| {
-                            matches!(
-                                d.chosen_action,
-                                ActionPrimitive::BuySmall | ActionPrimitive::BuyFull
-                            ) && d.target_alloc_bps >= 200
-                        })
-                        .unwrap_or(false);
-                    let jepa_blocked = jepa_eval
-                        .as_ref()
-                        .map(|(_, d)| jepa_vetoes_fallback_entry(d, snap.trend_4h_bps))
-                        .unwrap_or(false);
-
-                    if !jepa_buy_fires && ((!evo_entry_fires && !cmm_bull_confirm) || jepa_blocked) {
-                        let reason = if let Some((_, ref jd)) = jepa_eval {
-                            if jd.blocked_by_no_trade_zone {
-                                format!(
-                                    "JEPA Bellman fee hurdle (edge {:+} bps over {}, staying WAIT_CASH)",
-                                    jd.bellman_edge_bps, jd.chosen_horizon_label
-                                )
-                            } else {
-                                format!(
-                                    "JEPA chose {} ({}, pred {:+} bps, {} regime)",
-                                    jd.chosen_action.label(),
-                                    jd.chosen_horizon_label,
-                                    jd.pred_net_bps,
-                                    jd.regime.dominant_label
-                                )
-                            }
-                        } else {
-                            "No validated entry signal fired".to_string()
-                        };
-                        cycle_blocks.insert(sym.clone(), reason);
-                        continue;
-                    }
-
-                    let evo_sl_bps =
-                        ((snap.atr_14_bps as f64) * active_genome.risk.stop_loss_atr_mult)
-                            .clamp(120.0, 550.0)
-                            .round() as i64;
-                    let evo_tp_bps =
-                        ((snap.atr_14_bps as f64) * active_genome.risk.trailing_tp_atr_mult)
-                            .max((evo_sl_bps as f64) * 1.4)
-                            .clamp(240.0, 1600.0)
-                            .round() as i64;
-                    let evo_alloc_bps = ((active_genome.risk.max_alloc_bps as f64) * evo_size_frac)
-                        .round() as i64;
-
-                    let jepa_gen_now = brain.jepa_weights_meta(ledger).0;
-                    let has_evo_promotions = archive.total_promotions > 0;
-                    let evo_rule_label = if has_evo_promotions {
-                        format!("Verified Gen {} {} rule", active_genome.generation, sym)
-                    } else {
-                        format!("Baseline Spot Rule (Unpromoted) on {}", sym)
-                    };
-                    let evo_fam_label = if has_evo_promotions {
-                        format!("evolved_gen_{}", active_genome.generation)
-                    } else {
-                        "baseline_spot_rule_unpromoted".to_string()
-                    };
-                    let (
-                        should_buy,
-                        alloc_bps,
-                        reserve_floor_pct,
-                        sl_bps,
-                        tp_bps,
-                        up_plan,
-                        down_plan,
-                        rationale,
-                        entry_algo_family,
-                    ) = if let Some((_, ref jdec)) = jepa_eval {
-                        if jepa_buy_fires {
-                            let sl_cap = if jdec.chosen_horizon_sec <= 14_400 {
-                                600
-                            } else if jdec.chosen_horizon_sec <= 86_400 {
-                                780
-                            } else {
-                                950
-                            };
-                            let sl = jdec.stop_loss_bps.clamp(120, sl_cap);
-                            let tp = jdec.take_profit_bps.max(sl + 120).clamp(240, 2400);
-                            let alloc = jdec
-                                .target_alloc_bps
-                                .clamp(250, (active_max_coin_pct * 100.0) as i64);
-                            (
-                                true,
-                                alloc,
-                                active_reserve_floor_pct,
-                                sl,
-                                tp,
-                                "Scale out 50% at halfway target and trail stop above breakeven."
-                                    .to_string(),
-                                "Exit cleanly at adaptive volatility stop-loss.".to_string(),
-                                jdec.rationale.clone(),
-                                format!("aras_jepa_gen_{jepa_gen_now}"),
-                            )
-                        } else {
-                            let fam = if evo_entry_fires {
-                                evo_fam_label.clone()
-                            } else {
-                                "aras_cmm_v1".to_string()
-                            };
-                            (
-                                evo_entry_fires || cmm_bull_confirm,
-                                evo_alloc_bps.clamp(350, (active_max_coin_pct * 100.0) as i64),
-                                active_reserve_floor_pct,
-                                evo_sl_bps,
-                                evo_tp_bps,
-                                "Scale out 50% at halfway target and trail stop above breakeven."
-                                    .to_string(),
-                                "Exit cleanly at adaptive volatility stop-loss.".to_string(),
-                                if evo_entry_fires {
-                                    format!(
-                                        "{} triggered under {} regime.",
-                                        evo_rule_label, jdec.regime.dominant_label
-                                    )
-                                } else {
-                                    format!(
-                                        "Market Memory bullish edge confirmation on {} under {} regime.",
-                                        sym, jdec.regime.dominant_label
-                                    )
-                                },
-                                fam,
-                            )
-                        }
-                    } else {
-                        let fam = if evo_entry_fires {
-                            evo_fam_label
-                        } else {
-                            "aras_cmm_v1".to_string()
-                        };
-                        (
-                            evo_entry_fires || cmm_bull_confirm,
-                            evo_alloc_bps.clamp(350, (active_max_coin_pct * 100.0) as i64),
-                            active_reserve_floor_pct,
-                            evo_sl_bps,
-                            evo_tp_bps,
-                            "Scale out 50% at halfway target and trail stop above breakeven."
-                                .to_string(),
-                            "Exit cleanly at adaptive volatility stop-loss.".to_string(),
-                            if evo_entry_fires {
-                                format!(
-                                    "{} triggered on live Spot candles ({} regime).",
-                                    evo_rule_label,
-                                    live_regime.display_label()
-                                )
-                            } else {
-                                format!(
-                                    "Market Memory bullish edge confirmation on {} ({} regime).",
-                                    sym,
-                                    live_regime.display_label()
-                                )
-                            },
-                            fam,
-                        )
-                    };
-
-                    if !should_buy {
-                        continue;
-                    }
-
-                    // Size directly against real API free cash & total equity respecting cash reserve
-                    let reserve_min_usd = total_eq_usd * (reserve_floor_pct.clamp(0.0, 90.0) / 100.0);
+                    // Enforce total per-coin ceiling (including pre-existing holdings) and reserve cash floor.
+                    let already_held_usd = held_usd_map.get(&sym).copied().unwrap_or(0.0);
+                    let max_coin_usd = total_eq_usd * (active_max_coin_pct / 100.0);
+                    let room_usd = (max_coin_usd - already_held_usd).max(0.0);
+                    let desired_usd = (dec.trade_delta * total_eq_usd).min(room_usd);
+                    let reserve_min_usd =
+                        total_eq_usd * (active_reserve_floor_pct.clamp(0.0, 90.0) / 100.0);
                     let spendable = (free_cash_usd - reserve_min_usd).max(0.0);
-                    let cap_pct = ((alloc_bps as f64) / 100.0)
-                        .clamp(3.0, active_max_coin_pct.clamp(3.0, 50.0));
-                    let desired = if is_autonomous {
-                        ((total_eq_usd * (cap_pct / 100.0)) * 100.0).round() / 100.0
-                    } else {
-                        compute_risk_capped_spot_size(
-                            total_eq_usd,
-                            1.0,
-                            (sl_bps as f64) / 100.0,
-                            cap_pct,
-                        )
-                        .final_spot_size
-                    };
-                    let notional = desired.min(spendable);
+                    let notional = ((desired_usd.min(spendable)) * 100.0).round() / 100.0;
+
                     if notional < MIN_TRADE_USD {
                         cycle_blocks.insert(
                             sym.clone(),
                             format!(
-                                "Cash reserve floor protection ({reserve_floor_pct:.1}% floor leaves ${spendable:.2} spendable < ${MIN_TRADE_USD:.0})"
+                                "Cash reserve or coin cap leaves ${notional:.2} available (< ${MIN_TRADE_USD:.0} minimum)"
                             ),
                         );
                         continue;
                     }
 
+                    let atr_bps = snap_opt.map(|s| s.atr_14_bps).unwrap_or(180);
+                    let sl_bps = (atr_bps * 2).clamp(150, 600);
+                    let tp_bps = (sl_bps * 2).clamp(300, 1400);
+
                     let cid = generate_client_order_id();
                     match place_spot_order(
                         &ak,
                         &sk,
-                        sym,
+                        &sym,
                         "BUY",
                         Some(notional),
                         None,
@@ -2700,9 +2089,9 @@ impl SpotEngine {
                             let fill_px = if rec.avg_fill_price > 0.0 {
                                 rec.avg_fill_price
                             } else {
-                                snap.price
+                                cur_px
                             };
-                            let prev_meta = ledger.get_position_meta(sym).ok().flatten();
+                            let prev_meta = ledger.get_position_meta(&sym).ok().flatten();
                             let prev_managed = prev_meta
                                 .as_ref()
                                 .map(|m| m.sbta_managed_qty.max(0.0))
@@ -2712,7 +2101,7 @@ impl SpotEngine {
                                 .map(|m| m.user_opted_in)
                                 .unwrap_or(false);
                             let _ = ledger.record_executed_spot_buy(
-                                sym,
+                                &sym,
                                 rec.net_base_qty,
                                 rec.net_quote_qty,
                                 rec.fee_quote_usd,
@@ -2720,7 +2109,7 @@ impl SpotEngine {
                                 usd_to_aed,
                                 sl_bps,
                                 tp_bps,
-                                &format!("{} (Order #{})", rationale, rec.order_id),
+                                &format!("{} (Order #{})", dec.rationale, rec.order_id),
                             );
                             let _ = ledger.upsert_position_meta(&PositionMetaRow {
                                 symbol: sym.clone(),
@@ -2730,68 +2119,53 @@ impl SpotEngine {
                                 take_profit_bps: tp_bps,
                                 scaled_half: false,
                                 entry_btc_px: btc_px,
-                                algo_family: entry_algo_family,
-                                news_regime: news_sig.news_type.clone(),
-                                next_move_if_up: up_plan,
-                                next_move_if_down: down_plan,
+                                algo_family: format!("aras_core_gen_{}", aras_decision.generation),
+                                news_regime: news_lookup
+                                    .get(&sym)
+                                    .map(|n| n.news_type.clone())
+                                    .unwrap_or_else(|| "neutral_range".to_string()),
+                                next_move_if_up: "Rebalance smoothly along Aras Core target weights."
+                                    .to_string(),
+                                next_move_if_down:
+                                    "Reduce exposure automatically if market crash risk rises."
+                                        .to_string(),
                                 opened_iso: now_iso.clone(),
                                 updated_iso: now_iso.clone(),
                                 sbta_managed_qty: prev_managed + rec.net_base_qty,
                                 user_opted_in: prev_opted_in,
                             });
                             let _ = ledger.record_decision(
-                                sym,
+                                &sym,
                                 "SPOT_BUY",
                                 &profile.account_environment,
                                 &format!("Spot Buy {}", sym),
-                                &rationale,
+                                &dec.rationale,
                                 &format!(
-                                    "Filled {:.6} {} at ${:.4} (${:.2} notional, RSI {:.1}, 4h trend {:+} bps).",
+                                    "Filled {:.6} {} at ${:.4} (${:.2} notional) under Aras Core Gen {}.",
                                     rec.net_base_qty,
                                     sym,
                                     fill_px,
                                     rec.net_quote_qty,
-                                    snap.rsi_14,
-                                    snap.trend_4h_bps
+                                    aras_decision.generation
                                 ),
                                 &format!(
-                                    "Adaptive stop {} bps, target {} bps, reserve floor {:.1}%.",
-                                    sl_bps, tp_bps, reserve_floor_pct
+                                    "Target weight {:.1}%, exposure governor {:.1}%, cash floor {:.1}%.",
+                                    dec.executable_weight * 100.0,
+                                    aras_decision.exposure_governor * 100.0,
+                                    active_reserve_floor_pct
                                 ),
-                                "1x Halal Spot verified via live Shariah screening (SC Malaysia SAC & SharifBot + curated baseline).",
+                                "1x Halal Spot verified via live Shariah screening.",
                                 "HALAL_PASS",
                                 45,
                             );
-                            if let Some((ref obs_e, ref jdec)) = jepa_eval {
-                                let h_sec = jdec.chosen_horizon_sec.max(1) as i64;
-                                let h_hrs = ((h_sec + 1800) / 3600).max(0);
-                                let due_iso = (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
-                                let _ = ledger.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
-                                    committed_iso: now_iso.clone(),
-                                    due_iso,
-                                    symbol: sym.clone(),
-                                    horizon_sec: h_sec,
-                                    horizon_hours: h_hrs,
-                                    chosen_action: jdec.chosen_action.code().to_string(),
-                                    entry_px_usd: fill_px,
-                                    btc_entry_px_usd: btc_px,
-                                    obs_json: serde_json::to_string(&obs_e.to_vec()).unwrap_or_else(|_| "[]".to_string()),
-                                    regime_idx: jdec.regime.dominant_idx as i64,
-                                    regime_label: jdec.regime.dominant_label.clone(),
-                                    pred_ret_bps: jdec.pred_net_bps,
-                                    pred_dd_bps: jdec.pred_dd_bps,
-                                    pred_sigma_bps: jdec.pred_sigma_bps,
-                                    branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
-                                });
-                            }
                         }
                         Ok(_) => {
                             let _ = ledger.record_decision(
-                                sym,
+                                &sym,
                                 "VETOED",
                                 &profile.account_environment,
                                 &format!("Spot Buy {} Returned Zero Fill", sym),
-                                &rationale,
+                                &dec.rationale,
                                 &format!("Exchange returned zero base quantity for order {cid}."),
                                 "No duplicate buy submitted; balances will reconcile on next sync.",
                                 "1x Spot only; zero leverage.",
@@ -2804,7 +2178,7 @@ impl SpotEngine {
                                 any_order_placed = true;
                             }
                             let _ = ledger.record_decision(
-                                sym,
+                                &sym,
                                 "VETOED",
                                 &profile.account_environment,
                                 &format!("Spot Buy {} Order Error", sym),
@@ -2818,14 +2192,9 @@ impl SpotEngine {
                         }
                     }
                 }
-                if let Some(ref bdec) = best_cycle_jepa_decision {
-                    if let Ok(js) = serde_json::to_string(bdec) {
-                        let _ = ledger.set_meta("jepa_latest_decision_json", &js);
-                    }
-                }
             }
 
-            // Phase D: Re-sync live API balances right after order execution to guarantee 0.0000 match
+            // Phase D: Re-sync live API balances right after order execution to guarantee 0.0000 match.
             if any_order_placed {
                 let _ = Self::sync_account_now_with_origin(
                     ledger,
@@ -2850,85 +2219,11 @@ impl SpotEngine {
                     "Awaiting trade-capable Spot API key".to_string()
                 },
             );
-            // Even when paused or advisory, still evaluate top Halal pairs with JEPA for live telemetry
-            // and rate-limited counterfactual episode tracking (zero exchange orders placed!)
-            let mut logged_paused_ep = false;
-            for (snap, news_sig) in quants.iter().take(6) {
-                if let Some(c1h) = candles_1h_map.get(&snap.symbol) {
-                    let ms_p = MultiScaleBars {
-                        bars_1s: candles_1s_map.get(&snap.symbol).map(Vec::as_slice).unwrap_or(&[]),
-                        bars_1m: candles_1m_map.get(&snap.symbol).map(Vec::as_slice).unwrap_or(&[]),
-                        bars_1d: &[],
-                    };
-                    if let Some((obs_e, z_e)) = brain.step_jepa_symbol_multiscale(
-                        ledger,
-                        &snap.symbol,
-                        c1h,
-                        &btc_candles_1h,
-                        Some(&ms_p),
-                        Some(news_sig),
-                        None,
-                    ) {
-                        if let Some(jdec) = brain.plan_jepa_counterfactual(
-                            &snap.symbol,
-                            &obs_e,
-                            &z_e,
-                            false,
-                            0,
-                            (active_max_coin_pct * 100.0) as i64,
-                            snap.atr_14_bps,
-                            &active_jepa_hyps,
-                        ) {
-                            brain.record_jepa_symbol_decision(&jdec);
-                            if jdec.blocked_by_no_trade_zone {
-                                cycle_blocks.insert(
-                                    snap.symbol.clone(),
-                                    format!(
-                                        "JEPA Bellman fee hurdle (edge {:+} bps over {})",
-                                        jdec.bellman_edge_bps, jdec.chosen_horizon_label
-                                    ),
-                                );
-                            }
-                            if !logged_paused_ep {
-                                if let Ok(js) = serde_json::to_string(&jdec) {
-                                    let _ = ledger.set_meta("jepa_latest_decision_json", &js);
-                                }
-                                let h_sec = jdec.chosen_horizon_sec.max(1) as i64;
-                                let dedup_sec = h_sec.clamp(30, 3600);
-                                if !ledger.has_recent_jepa_episode(&snap.symbol, jdec.chosen_action.code(), dedup_sec) {
-                                    let h_hrs = ((h_sec + 1800) / 3600).max(0);
-                                    let due_iso = (Utc::now() + ChronoDuration::seconds(h_sec)).to_rfc3339();
-                                    let _ = ledger.insert_jepa_efference_episode(&NewJepaEfferenceEpisode {
-                                        committed_iso: now_iso.clone(),
-                                        due_iso,
-                                        symbol: snap.symbol.clone(),
-                                        horizon_sec: h_sec,
-                                        horizon_hours: h_hrs,
-                                        chosen_action: jdec.chosen_action.code().to_string(),
-                                        entry_px_usd: snap.price,
-                                        btc_entry_px_usd: btc_px,
-                                        obs_json: serde_json::to_string(&obs_e.to_vec()).unwrap_or_else(|_| "[]".to_string()),
-                                        regime_idx: jdec.regime.dominant_idx as i64,
-                                        regime_label: jdec.regime.dominant_label.clone(),
-                                        pred_ret_bps: jdec.pred_net_bps,
-                                        pred_dd_bps: jdec.pred_dd_bps,
-                                        pred_sigma_bps: jdec.pred_sigma_bps,
-                                        branches_json: serde_json::to_string(&jdec.branches).unwrap_or_else(|_| "[]".to_string()),
-                                    });
-                                }
-                                logged_paused_ep = true;
-                            }
-                        }
-                    }
-                }
-            }
         }
         brain.replace_cycle_block_reasons(cycle_blocks);
 
-        // Periodic 720-bar strategy evolution (first run when empty, or every 12 cycles)
-        if (cycles == 1 && archive.niches.is_empty()) || cycles % 12 == 0 {
-            let _ = Self::run_evolution_pass(ledger, vault, brain).await;
-        }
+        // Throttled autonomous Aras Core self-diagnosis & evolution journal pass (at most every 12h).
+        let _ = maybe_run_aras_core_evolution(ledger, brain, &aras_bars);
 
         brain.refresh_live_context(ledger, vault, "spot_engine_cycle");
         Self::status(ledger, vault, usd_to_aed)
@@ -3127,6 +2422,7 @@ impl SpotEngine {
     }
 }
 
+        #[allow(dead_code)]
 fn jepa_vetoes_fallback_entry(dec: &CounterfactualDecision, trend_4h_bps: i64) -> bool {
     if matches!(
         dec.chosen_action,
@@ -3143,6 +2439,7 @@ fn jepa_vetoes_fallback_entry(dec: &CounterfactualDecision, trend_4h_bps: i64) -
     dec.bellman_edge_bps < 12 || dec.regime.probabilities[2] >= 0.40 || trend_4h_bps < -50
 }
 
+#[allow(dead_code)]
 fn jepa_allows_protective_exit(
     dec: &CounterfactualDecision,
     gross_bps: i64,
@@ -3751,5 +3048,148 @@ mod tests {
         assert!(c1.starts_with("sbta_"));
         assert!(c1.len() <= 30, "cid length {} > 30", c1.len());
         assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn aras_core_allocator_respects_p0_hands_off_shariah_red_user_caps_and_news_cap() {
+        use crate::aras_core::{ArasCoreEngine, HardRiskConstraints, load_embedded_aras_core};
+
+        // 1. Build 96 chronological hourly bars for 3 symbols: BTCUSDT (GREEN), ETHUSDT (GREEN),
+        //    and AAVEUSDT (Shariah RED).
+        let mut bars_by_sym: HashMap<String, Vec<sbta_features::Bar>> = HashMap::new();
+        let t0 = 1_700_000_000_000i64;
+        for (idx, sym) in ["BTCUSDT", "ETHUSDT", "AAVEUSDT"].iter().enumerate() {
+            let mut v = Vec::with_capacity(96);
+            let mut px = 100.0 * (idx as f64 + 1.0);
+            for t in 0..96 {
+                let open = px;
+                let close = px * (1.0 + 0.0012 * ((t + idx) as f64 * 0.15).sin() + 0.0006);
+                let high = open.max(close) * 1.003;
+                let low = open.min(close) * 0.997;
+                v.push(sbta_features::Bar {
+                    open_time_ms: t0 + (t as i64) * 3_600_000,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: 1500.0 + (t as f64) * 5.0,
+                });
+                px = close;
+            }
+            bars_by_sym.insert((*sym).to_string(), v);
+        }
+
+        // Load real embedded trained weights (9,713 params) and ensure positive q50 for deterministic cap check.
+        let mut weights = load_embedded_aras_core().expect("embedded aras-core-v1.bin must decode");
+        assert!(weights.is_trained);
+        assert_eq!(weights.param_count(), 9713);
+        weights.quantile_b[4] = 0.04;
+        weights.dd_hazard_b[1] = -2.2;
+
+        let mut eng = ArasCoreEngine::from_weights(weights.clone(), None, None, false);
+
+        // 2. Hard filters: AAVEUSDT is Shariah RED (`shariah_green = false`);
+        //    BTCUSDT has pre-existing unmanaged holding (`manage_existing_holdings = false`, `meta = None`)
+        //    -> `capped_sellable_qty` is 0.0 and `managed_allowed = false`.
+        let mut current_weights = HashMap::new();
+        current_weights.insert("BTCUSDT".to_string(), 0.0);
+        current_weights.insert("ETHUSDT".to_string(), 0.0);
+        current_weights.insert("AAVEUSDT".to_string(), 0.0);
+
+        let mut shariah_green = HashMap::new();
+        shariah_green.insert("BTCUSDT".to_string(), true);
+        shariah_green.insert("ETHUSDT".to_string(), true);
+        shariah_green.insert("AAVEUSDT".to_string(), false); // Shariah RED hard-block
+
+        let mut managed_allowed = HashMap::new();
+        managed_allowed.insert("BTCUSDT".to_string(), false); // Hands-off unmanaged holding
+        managed_allowed.insert("ETHUSDT".to_string(), true);
+        managed_allowed.insert("AAVEUSDT".to_string(), false);
+
+        // Verify hands-off pre-existing BTC cannot be sold.
+        assert!(!should_manage_holding(false, None));
+        assert_eq!(capped_sellable_qty(1.5, false, None), 0.0);
+
+        let user_caps = HardRiskConstraints {
+            max_coin_pct: 0.20,
+            user_reserve_floor: 0.30,
+            daily_loss_stop_hit: false,
+            drawdown_pause_hit: false,
+            fee_bps_roundtrip: SPOT_ROUNDTRIP_FEE_BPS as f64,
+        };
+
+        let base_dec = eng.step_and_allocate_with_eligibility(
+            &bars_by_sym,
+            &current_weights,
+            1.0,
+            &user_caps,
+            None,
+            Some(&shariah_green),
+            Some(&managed_allowed),
+        );
+
+        // Shariah RED must have strictly 0.0 target & executable weight.
+        let aave_dec = base_dec
+            .decisions
+            .iter()
+            .find(|d| d.symbol == "AAVEUSDT")
+            .expect("AAVEUSDT decision");
+        assert_eq!(aave_dec.raw_target_weight, 0.0);
+        assert_eq!(aave_dec.executable_weight, 0.0);
+
+        // Hands-off unmanaged BTC must stay untouched (0.0 target & executable weight).
+        let btc_dec = base_dec
+            .decisions
+            .iter()
+            .find(|d| d.symbol == "BTCUSDT")
+            .expect("BTCUSDT decision");
+        assert_eq!(btc_dec.raw_target_weight, 0.0);
+        assert_eq!(btc_dec.executable_weight, 0.0);
+
+        // Hard user caps obeyed: ETH <= 20% and cash >= 30%.
+        let eth_dec = base_dec
+            .decisions
+            .iter()
+            .find(|d| d.symbol == "ETHUSDT")
+            .expect("ETHUSDT decision");
+        assert!(eth_dec.executable_weight <= 0.20 + 1e-9);
+        assert!(base_dec.cash_weight >= 0.30 - 1e-9);
+
+        // 3. Severe bearish news maps strictly to a lower exposure cap (never raises risk, never auto-sells).
+        let mut news_map = HashMap::new();
+        news_map.insert(
+            "ETHUSDT".to_string(),
+            NewsSignal {
+                symbol: "ETHUSDT".to_string(),
+                news_type: "macro_shock".to_string(),
+                intensity: 9,
+                decay_hours: 24,
+                direction: "bearish".to_string(),
+                action_bias: "stay_in_cash".to_string(),
+                shariah_alert: false,
+                headline: "Severe macro liquidity shock hits crypto markets".to_string(),
+                reasoning: "High-severity bearish macro headline".to_string(),
+            },
+        );
+        let news_cap = compute_news_caution_cap(&news_map);
+        assert_eq!(news_cap, Some(0.35));
+
+        let mut eng_news = ArasCoreEngine::from_weights(weights, None, None, false);
+        let news_dec = eng_news.step_and_allocate_with_eligibility(
+            &bars_by_sym,
+            &current_weights,
+            1.0,
+            &user_caps,
+            news_cap,
+            Some(&shariah_green),
+            Some(&managed_allowed),
+        );
+        assert!(
+            news_dec.exposure_governor <= 0.35 + 1e-9,
+            "news_caution_cap must cap exposure_governor to <= 0.35, got {}",
+            news_dec.exposure_governor
+        );
+        assert!(news_dec.exposure_governor <= base_dec.exposure_governor + 1e-9);
+        assert!(news_dec.cash_weight >= 0.65 - 1e-9);
     }
 }
