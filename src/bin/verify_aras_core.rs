@@ -46,7 +46,7 @@ fn main() {
         }
     };
     println!(
-        "OK ARASCOR1 v{} verified: bytes={} params={} d_in={} d_latent={} gen={} trained={} samples={} vicreg={:.4} brier24={:.4} val_sharpe={:.3} lambda_dd={:.2} top_k={} trend_floor={:.2} cadence={}h band={:.3} fallback={} sample_p_dd24={:.4} sample_p_dd7d={:.4} sample_p_cont={:.4} sample_q50_7d={:.5}",
+        "OK ARASCOR1 v{} verified: bytes={} params={} d_in={} d_latent={} gen={} trained={} samples={} vicreg={:.4} brier24={:.4} val_sharpe={:.3} lambda_dd={:.2} top_k={} trend_floor={:.2} cadence={}h band={:.3} fallback={} steps_used={} trace_len={} sample_p_dd24={:.4} sample_p_dd7d={:.4} sample_p_cont={:.4} sample_q50_7d={:.5}",
         w.model_version,
         raw.len(),
         w.param_count(),
@@ -64,6 +64,8 @@ fn main() {
         w.algorithm.rebalance_cadence_h,
         w.algorithm.rebalance_band,
         used_fallback,
+        pred.reasoning_steps_used,
+        pred.step_trace.len(),
         pred.drawdown_hazard.p_dd_24h,
         pred.drawdown_hazard.p_dd_7d,
         pred.trend_continuation_prob,

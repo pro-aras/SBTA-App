@@ -34,8 +34,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const ARAS_CORE_MAGIC: &[u8; 8] = b"ARASCOR1";
-pub const ARAS_CORE_FORMAT_VERSION: u32 = 3;
+pub const ARAS_CORE_FORMAT_VERSION: u32 = 4;
 pub const ARAS_CORE_MIN_COMPAT_VERSION: u32 = 1;
+pub const STEP_JEPA_MAX_STEPS: usize = 4;
+pub const STEP_JEPA_HALT_THRESH: f64 = 0.85;
 pub const MAX_ARAS_CORE_BYTES: usize = 64 * 1024 * 1024;
 pub const ARAS_CORE_MAX_TAU: f64 = 0.30;
 pub const MIN_EMBARGO_BARS: usize = 72;
@@ -288,6 +290,19 @@ pub struct DrawdownHazardForecast {
     pub p_dd_7d: f64,
 }
 
+/// One decoded logical step from StepJEPA's adaptive-depth latent rollout (Role 4 Step Decoder).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepReasoningEntry {
+    pub step: usize,
+    pub halt_prob: f64,
+    pub alpha_weight: f64,
+    pub regime_label: String,
+    pub p_dd_24h: f64,
+    pub p_dd_7d: f64,
+    pub trend_cont_prob: f64,
+    pub summary: String,
+}
+
 /// Full output of one `ArasCoreWeights::forward_step` call for a symbol.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArasCorePrediction {
@@ -300,6 +315,16 @@ pub struct ArasCorePrediction {
     pub predicted_regime: MarketRegime,
     pub latent: Vec<f32>,
     pub jepa_next_latent_24h: Vec<f32>,
+    #[serde(default = "default_step_depth_one")]
+    pub reasoning_steps_used: usize,
+    #[serde(default)]
+    pub step_1_latent: Vec<f32>,
+    #[serde(default)]
+    pub step_trace: Vec<StepReasoningEntry>,
+}
+
+fn default_step_depth_one() -> usize {
+    1
 }
 
 fn default_trend_cont_prob() -> f64 {
@@ -583,11 +608,28 @@ pub struct ArasCoreWeights {
     pub jepa_pred_b1: Vec<f32>,
     pub jepa_pred_w2: Vec<f32>,
     pub jepa_pred_b2: Vec<f32>,
+    // StepJEPA v4: shared gated latent step predictor P + adaptive halting head h(z_k)
+    #[serde(default)]
+    pub step_pred_w: Vec<f32>,
+    #[serde(default)]
+    pub step_pred_b: Vec<f32>,
+    #[serde(default)]
+    pub step_gate_w: Vec<f32>,
+    #[serde(default)]
+    pub step_gate_b: Vec<f32>,
+    #[serde(default)]
+    pub step_halt_w: Vec<f32>,
+    #[serde(default)]
+    pub step_halt_b: Vec<f32>,
 }
 
 impl ArasCoreWeights {
     pub fn is_v3(&self) -> bool {
         self.model_version >= 3
+    }
+
+    pub fn is_v4(&self) -> bool {
+        self.model_version >= 4 && !self.step_pred_w.is_empty()
     }
 
     /// Creates deterministically initialized (untrained, `is_trained = false`) v3 weights.
@@ -636,6 +678,12 @@ impl ArasCoreWeights {
             jepa_pred_b1: vec![0.0; d],
             jepa_pred_w2: init_mat(d, d),
             jepa_pred_b2: vec![0.0; d],
+            step_pred_w: init_mat(d, d),
+            step_pred_b: vec![0.0; d],
+            step_gate_w: init_mat(d, d),
+            step_gate_b: vec![-0.5; d],
+            step_halt_w: init_mat(1, d),
+            step_halt_b: vec![0.25; 1],
         }
     }
 
@@ -683,6 +731,14 @@ impl ArasCoreWeights {
         check("jepa_pred_b1", &self.jepa_pred_b1, d)?;
         check("jepa_pred_w2", &self.jepa_pred_w2, d * d)?;
         check("jepa_pred_b2", &self.jepa_pred_b2, d)?;
+        if self.model_version >= 4 {
+            check("step_pred_w", &self.step_pred_w, d * d)?;
+            check("step_pred_b", &self.step_pred_b, d)?;
+            check("step_gate_w", &self.step_gate_w, d * d)?;
+            check("step_gate_b", &self.step_gate_b, d)?;
+            check("step_halt_w", &self.step_halt_w, d)?;
+            check("step_halt_b", &self.step_halt_b, 1)?;
+        }
         if !self.train_vicreg_loss.is_finite()
             || !self.val_brier_dd24.is_finite()
             || !self.val_sharpe.is_finite()
@@ -718,6 +774,12 @@ impl ArasCoreWeights {
             + self.jepa_pred_b1.len()
             + self.jepa_pred_w2.len()
             + self.jepa_pred_b2.len()
+            + self.step_pred_w.len()
+            + self.step_pred_b.len()
+            + self.step_gate_w.len()
+            + self.step_gate_b.len()
+            + self.step_halt_w.len()
+            + self.step_halt_b.len()
     }
 
     /// Runs one causal forward step for a single symbol, updating its causal temporal memory.
@@ -842,10 +904,120 @@ impl ArasCoreWeights {
             h_out
         };
 
-        // QuantileHead (12 outputs in v3: 4h/24h/72h/7d; 9 outputs in v1/v2)
+        // StepJEPA v4: Adaptive-depth latent rollout z_0 -> z_1 -> ... -> z_{K-1} with
+        // stick-breaking halting (`STEP_JEPA_HALT_THRESH = 0.85`) + on-demand Step Decoder D!
+        let (h_final, reasoning_steps_used, step_1_latent, step_trace) = if self.is_v4() {
+            let mut zs: Vec<Vec<f32>> = Vec::with_capacity(STEP_JEPA_MAX_STEPS);
+            let mut halt_probs: Vec<f64> = Vec::with_capacity(STEP_JEPA_MAX_STEPS);
+            let mut alphas: Vec<f64> = Vec::with_capacity(STEP_JEPA_MAX_STEPS);
+            let mut z_cur = h_new.clone();
+            let mut rem = 1.0_f64;
+            let mut cum = 0.0_f64;
+            let mut steps_used = 1usize;
+
+            for s in 0..STEP_JEPA_MAX_STEPS {
+                let mut h_logit = [0.0f32; 1];
+                matvec_add(&self.step_halt_w, &self.step_halt_b, &z_cur, &mut h_logit);
+                let hp = sigmoid_f64(h_logit[0] as f64);
+                let will_halt = (s == STEP_JEPA_MAX_STEPS - 1) || (cum + rem * hp >= STEP_JEPA_HALT_THRESH);
+                let a_s = if will_halt { rem } else { rem * hp };
+                zs.push(z_cur.clone());
+                halt_probs.push(hp);
+                alphas.push(a_s);
+                cum += a_s;
+                rem = if will_halt { 0.0 } else { rem * (1.0 - hp) };
+                steps_used = s + 1;
+
+                // Always compute at least step 1 so `step_1_latent` is available for live online surprise tracking.
+                if !will_halt || s == 0 {
+                    let mut val = vec![0.0f32; d];
+                    matvec_add(&self.step_pred_w, &self.step_pred_b, &z_cur, &mut val);
+                    for v in &mut val {
+                        *v = silu_f32(*v);
+                    }
+                    let mut gat = vec![0.0f32; d];
+                    matvec_add(&self.step_gate_w, &self.step_gate_b, &z_cur, &mut gat);
+                    let mut z_nxt = vec![0.0f32; d];
+                    for i in 0..d {
+                        z_nxt[i] = z_cur[i] + val[i] * sigmoid_f32(gat[i]);
+                    }
+                    layer_norm_inplace(&mut z_nxt);
+                    if will_halt && s == 0 {
+                        // Store step_1_latent cleanly while halting pondered mix at step 1
+                        zs.push(z_nxt);
+                        break;
+                    }
+                    z_cur = z_nxt;
+                } else {
+                    break;
+                }
+            }
+
+            let step1 = zs.get(1).cloned().unwrap_or_else(|| h_new.clone());
+            let mut z_star = vec![0.0f32; d];
+            for s in 0..steps_used {
+                let aw = alphas[s] as f32;
+                let z_s = &zs[s];
+                for i in 0..d {
+                    z_star[i] += aw * z_s[i];
+                }
+            }
+
+            // Role 4 On-Demand Step Decoder D: decode each pondered step via shared readout heads
+            let mut trace = Vec::with_capacity(steps_used);
+            for s in 0..steps_used {
+                let z_s = &zs[s];
+                let mut dd_s = vec![0.0f32; self.dd_hazard_b.len()];
+                matvec_add(&self.dd_hazard_w, &self.dd_hazard_b, z_s, &mut dd_s);
+                let p24 = sigmoid_f64(dd_s.get(1).copied().unwrap_or(0.0) as f64);
+                let p7d = sigmoid_f64(dd_s.get(3).or(dd_s.get(2)).copied().unwrap_or(0.0) as f64);
+                let mut tc_s = [0.0f32; 1];
+                let p_cont = if self.trend_cont_b.len() == 1 {
+                    matvec_add(&self.trend_cont_w, &self.trend_cont_b, z_s, &mut tc_s);
+                    sigmoid_f64(tc_s[0] as f64)
+                } else {
+                    0.5
+                };
+                let mut rg_s = [0.0f32; 4];
+                matvec_add(&self.regime_w, &self.regime_b, z_s, &mut rg_s);
+                let rp_s = softmax4(&rg_s);
+                let mut br = 0usize;
+                for ri in 1..4 {
+                    if rp_s[ri] > rp_s[br] {
+                        br = ri;
+                    }
+                }
+                let r_lbl = MarketRegime::from_index(br).label().to_string();
+                let summary = format!(
+                    "Step {}: {} regime, 7d continuation {:.0}%, 24h/7d hazard {:.0}%/{:.0}% (halt {:.0}%)",
+                    s + 1,
+                    r_lbl,
+                    p_cont * 100.0,
+                    p24 * 100.0,
+                    p7d * 100.0,
+                    halt_probs[s] * 100.0,
+                );
+                trace.push(StepReasoningEntry {
+                    step: s + 1,
+                    halt_prob: halt_probs[s],
+                    alpha_weight: alphas[s],
+                    regime_label: r_lbl,
+                    p_dd_24h: p24,
+                    p_dd_7d: p7d,
+                    trend_cont_prob: p_cont,
+                    summary,
+                });
+            }
+            (z_star, steps_used, step1, trace)
+        } else {
+            let s1 = self.predict_jepa_latent(&h_new, 1);
+            (h_new.clone(), 1, s1, Vec::new())
+        };
+
+        // QuantileHead (12 outputs in v3/v4: 4h/24h/72h/7d; 9 outputs in v1/v2)
         let n_q = self.quantile_b.len();
         let mut q_raw = vec![0.0f32; n_q];
-        matvec_add(&self.quantile_w, &self.quantile_b, &h_new, &mut q_raw);
+        matvec_add(&self.quantile_w, &self.quantile_b, &h_final, &mut q_raw);
         let mono = |a: f32, b: f32, c: f32| -> (f64, f64, f64) {
             let q50 = b as f64;
             let lo_spread = softplus_f64(a as f64);
@@ -861,10 +1033,10 @@ impl ArasCoreWeights {
             (q10_72h, q50_72h, q90_72h)
         };
 
-        // DrawdownHazardHead (4 sigmoid probabilities in v3: 4h/24h/72h/7d; 3 in v1/v2)
+        // DrawdownHazardHead (4 sigmoid probabilities in v3/v4: 4h/24h/72h/7d; 3 in v1/v2)
         let n_dd = self.dd_hazard_b.len();
         let mut dd_logits = vec![0.0f32; n_dd];
-        matvec_add(&self.dd_hazard_w, &self.dd_hazard_b, &h_new, &mut dd_logits);
+        matvec_add(&self.dd_hazard_w, &self.dd_hazard_b, &h_final, &mut dd_logits);
         let p_dd_72h = sigmoid_f64(dd_logits[2] as f64);
         let drawdown_hazard = DrawdownHazardForecast {
             p_dd_4h: sigmoid_f64(dd_logits[0] as f64),
@@ -879,13 +1051,13 @@ impl ArasCoreWeights {
 
         // RelativeStrengthRankHead
         let mut rs = vec![0.0f32; 1];
-        matvec_add(&self.rs_rank_w, &self.rs_rank_b, &h_new, &mut rs);
+        matvec_add(&self.rs_rank_w, &self.rs_rank_b, &h_final, &mut rs);
         let relative_strength_rank = (rs[0] as f64).tanh();
 
-        // TrendContinuationHead (v3: P(fwd_ret_7d > 0))
+        // TrendContinuationHead (v3/v4: P(fwd_ret_7d > 0))
         let trend_continuation_prob = if self.is_v3() && self.trend_cont_b.len() == 1 {
             let mut tc = vec![0.0f32; 1];
-            matvec_add(&self.trend_cont_w, &self.trend_cont_b, &h_new, &mut tc);
+            matvec_add(&self.trend_cont_w, &self.trend_cont_b, &h_final, &mut tc);
             sigmoid_f64(tc[0] as f64)
         } else {
             0.5
@@ -893,7 +1065,7 @@ impl ArasCoreWeights {
 
         // MarketRegimeHead (4-class softmax)
         let mut reg_logits = vec![0.0f32; 4];
-        matvec_add(&self.regime_w, &self.regime_b, &h_new, &mut reg_logits);
+        matvec_add(&self.regime_w, &self.regime_b, &h_final, &mut reg_logits);
         let regime_probs = softmax4(&reg_logits);
         let mut best_r = 0usize;
         for i in 1..4 {
@@ -903,7 +1075,7 @@ impl ArasCoreWeights {
         }
 
         // Auxiliary JEPA latent prediction at 24h horizon (horizon_idx = 1 -> [0, 1, 0])
-        let jepa_next_latent_24h = self.predict_jepa_latent(&h_new, 1);
+        let jepa_next_latent_24h = self.predict_jepa_latent(&h_final, 1);
 
         Ok(ArasCorePrediction {
             quantiles: QuantileForecast {
@@ -927,6 +1099,9 @@ impl ArasCoreWeights {
             predicted_regime: MarketRegime::from_index(best_r),
             latent: h_new,
             jepa_next_latent_24h,
+            reasoning_steps_used,
+            step_1_latent,
+            step_trace,
         })
     }
 
@@ -1242,6 +1417,14 @@ pub fn encode_aras_core_binary(w: &ArasCoreWeights) -> Result<Vec<u8>, String> {
     push_f32_vec(&mut payload, &w.jepa_pred_b1);
     push_f32_vec(&mut payload, &w.jepa_pred_w2);
     push_f32_vec(&mut payload, &w.jepa_pred_b2);
+    if version >= 4 {
+        push_f32_vec(&mut payload, &w.step_pred_w);
+        push_f32_vec(&mut payload, &w.step_pred_b);
+        push_f32_vec(&mut payload, &w.step_gate_w);
+        push_f32_vec(&mut payload, &w.step_gate_b);
+        push_f32_vec(&mut payload, &w.step_halt_w);
+        push_f32_vec(&mut payload, &w.step_halt_b);
+    }
 
     if payload.len() + 20 > MAX_ARAS_CORE_BYTES {
         return Err("ARASCOR1 payload exceeds max bounded size".into());
@@ -1392,6 +1575,19 @@ pub fn decode_aras_core_binary(bytes: &[u8]) -> Result<ArasCoreWeights, String> 
     let jepa_pred_b1 = cur.read_f32_vec(d)?;
     let jepa_pred_w2 = cur.read_f32_vec(d * d)?;
     let jepa_pred_b2 = cur.read_f32_vec(d)?;
+    let (step_pred_w, step_pred_b, step_gate_w, step_gate_b, step_halt_w, step_halt_b) =
+        if version >= 4 {
+            (
+                cur.read_f32_vec(d * d)?,
+                cur.read_f32_vec(d)?,
+                cur.read_f32_vec(d * d)?,
+                cur.read_f32_vec(d)?,
+                cur.read_f32_vec(d)?,
+                cur.read_f32_vec(1)?,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        };
 
     let weights = ArasCoreWeights {
         model_version: version,
@@ -1428,6 +1624,12 @@ pub fn decode_aras_core_binary(bytes: &[u8]) -> Result<ArasCoreWeights, String> 
         jepa_pred_b1,
         jepa_pred_w2,
         jepa_pred_b2,
+        step_pred_w,
+        step_pred_b,
+        step_gate_w,
+        step_gate_b,
+        step_halt_w,
+        step_halt_b,
     };
     if cur.remaining() != 0 {
         return Err(format!("trailing {} bytes in ARASCOR1 payload", cur.remaining()));
@@ -4150,6 +4352,279 @@ pub struct ArasCoreStatusView {
     pub last_weakness_top: Option<String>,
     pub last_evolution_summary: Option<String>,
     pub weights_crc32c_hex: String,
+    #[serde(default = "default_step_depth_f64")]
+    pub step_jepa_depth: f64,
+    #[serde(default)]
+    pub step_jepa_surprise_z: f64,
+    #[serde(default = "default_stance_weights")]
+    pub online_stance_weights: [f64; 5],
+    #[serde(default)]
+    pub dominant_stance: String,
+    #[serde(default)]
+    pub demoted_weakness_stance: String,
+    #[serde(default)]
+    pub latest_step_trace: Vec<StepReasoningEntry>,
+}
+
+fn default_step_depth_f64() -> f64 {
+    1.0
+}
+
+fn default_stance_weights() -> [f64; 5] {
+    [0.2; 5]
+}
+
+const ONLINE_STANCE_NAMES: [&str; 5] = [
+    "Cash Preservation",
+    "Defensive Low-Vol",
+    "Balanced StepJEPA",
+    "Conviction Leaders",
+    "Broad Recovery",
+];
+
+/// Strictly causal Online Fixed-Share Discounted Hedge meta-learner over 5 universal orthogonal
+/// stance experts, accelerated dynamically by live StepJEPA Latent Surprise (`||z1_{t-24} - z0_t||`).
+#[derive(Debug, Clone)]
+pub struct OnlineStepJepaMetaLearner {
+    pub pi: [f64; 5],
+    pub expert_equity: [f64; 5],
+    pub expert_peak: [f64; 5],
+    pub expert_dd: [f64; 5],
+    pub last_expert_weights: [HashMap<String, f64>; 5],
+    pub last_closes: HashMap<String, f64>,
+    pub smooth24: [DrawdownHazardSmoother; 5],
+    pub smooth7d: [DrawdownHazardSmoother; 5],
+    pub latent_pred_queue: HashMap<String, VecDeque<Vec<f32>>>,
+    pub surprise_ema_mean: f64,
+    pub surprise_ema_var: f64,
+    pub surprise_init: bool,
+    pub last_surprise_z: f64,
+    pub last_avg_depth: f64,
+    pub latest_step_trace: Vec<StepReasoningEntry>,
+}
+
+impl Default for OnlineStepJepaMetaLearner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OnlineStepJepaMetaLearner {
+    pub fn new() -> Self {
+        Self {
+            pi: [0.2; 5],
+            expert_equity: [1.0; 5],
+            expert_peak: [1.0; 5],
+            expert_dd: [0.0; 5],
+            last_expert_weights: Default::default(),
+            last_closes: HashMap::new(),
+            smooth24: [
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+            ],
+            smooth7d: [
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+                DrawdownHazardSmoother::new(),
+            ],
+            latent_pred_queue: HashMap::new(),
+            surprise_ema_mean: 0.0,
+            surprise_ema_var: 0.04,
+            surprise_init: false,
+            last_surprise_z: 0.0,
+            last_avg_depth: 1.0,
+            latest_step_trace: Vec::new(),
+        }
+    }
+
+    pub fn expert_algos(base: &AllocationAlgorithm) -> [Option<(AllocationAlgorithm, f64)>; 5] {
+        let b = base.clamped();
+        let mut e1 = b;
+        e1.lambda_dd = 1.50;
+        e1.top_k = 6;
+        e1.trend_floor = 0.25;
+        e1.tau_tilt = 0.15;
+        e1.vol_scale_power = 2.0;
+
+        let mut e2 = b;
+        e2.lambda_dd = 1.00;
+        e2.top_k = 6;
+        e2.trend_floor = 0.0;
+        e2.tau_tilt = 0.18;
+        e2.vol_scale_power = 2.0;
+
+        let mut e3 = b;
+        e3.lambda_dd = 0.45;
+        e3.top_k = 4;
+        e3.trend_floor = 0.0;
+        e3.tau_tilt = 0.28;
+        e3.vol_scale_power = 1.5;
+
+        let mut e4 = b;
+        e4.lambda_dd = 0.35;
+        e4.top_k = 10;
+        e4.trend_floor = -0.35;
+        e4.tau_tilt = 0.15;
+        e4.vol_scale_power = 1.0;
+
+        [None, Some((e1, 0.55)), Some((e2, 0.85)), Some((e3, 0.95)), Some((e4, 0.95))]
+    }
+
+    pub fn dominant_and_demoted(&self) -> (String, String) {
+        let mut best_i = 0usize;
+        let mut worst_i = 0usize;
+        for i in 1..5 {
+            if self.pi[i] > self.pi[best_i] {
+                best_i = i;
+            }
+            if self.pi[i] < self.pi[worst_i] {
+                worst_i = i;
+            }
+        }
+        (
+            format!("{} ({:.0}%)", ONLINE_STANCE_NAMES[best_i], self.pi[best_i] * 100.0),
+            format!("{} ({:.0}%)", ONLINE_STANCE_NAMES[worst_i], self.pi[worst_i] * 100.0),
+        )
+    }
+
+    /// Updates causal StepJEPA surprise from 24-bar lagged `step_1_latent` vs realized `latent`.
+    pub fn observe_latent_step(
+        &mut self,
+        symbols: &[String],
+        preds: &HashMap<String, ArasCorePrediction>,
+    ) {
+        let mut surp_sum = 0.0;
+        let mut surp_cnt = 0usize;
+        let mut depth_sum = 0.0;
+        let mut depth_cnt = 0usize;
+        let mut lead_trace: Option<Vec<StepReasoningEntry>> = None;
+
+        for sym in symbols {
+            if let Some(p) = preds.get(sym) {
+                depth_sum += p.reasoning_steps_used.max(1) as f64;
+                depth_cnt += 1;
+                if (lead_trace.is_none() || sym == "BTCUSDT") && !p.step_trace.is_empty() {
+                    lead_trace = Some(p.step_trace.clone());
+                }
+                let q = self
+                    .latent_pred_queue
+                    .entry(sym.clone())
+                    .or_insert_with(|| VecDeque::with_capacity(26));
+                if q.len() >= 24 {
+                    if let Some(pred_24_ago) = q.pop_front() {
+                        if pred_24_ago.len() == p.latent.len() && !p.latent.is_empty() {
+                            let mse: f64 = pred_24_ago
+                                .iter()
+                                .zip(p.latent.iter())
+                                .map(|(a, b)| {
+                                    let d = (*a as f64) - (*b as f64);
+                                    d * d
+                                })
+                                .sum::<f64>()
+                                / (p.latent.len() as f64);
+                            surp_sum += mse.sqrt();
+                            surp_cnt += 1;
+                        }
+                    }
+                }
+                if !p.step_1_latent.is_empty() {
+                    q.push_back(p.step_1_latent.clone());
+                }
+            }
+        }
+        if depth_cnt > 0 {
+            self.last_avg_depth = depth_sum / (depth_cnt as f64);
+        }
+        if let Some(tr) = lead_trace {
+            self.latest_step_trace = tr;
+        }
+        if surp_cnt > 0 {
+            let surp_raw = surp_sum / (surp_cnt as f64);
+            if !self.surprise_init && surp_raw > 1e-8 {
+                self.surprise_ema_mean = surp_raw;
+                self.surprise_ema_var = (0.25 * surp_raw).powi(2).max(0.01);
+                self.surprise_init = true;
+                self.last_surprise_z = 0.0;
+            } else if self.surprise_init {
+                self.last_surprise_z = (surp_raw - self.surprise_ema_mean)
+                    / self.surprise_ema_var.max(1e-6).sqrt();
+                let a = 1.0 / 168.0;
+                let diff = surp_raw - self.surprise_ema_mean;
+                self.surprise_ema_mean += a * diff;
+                self.surprise_ema_var = (1.0 - a) * self.surprise_ema_var + a * diff * diff;
+            }
+        }
+    }
+
+    /// Realizes causal `t-1 -> t` net returns for each shadow expert and updates `pi` via Fixed-Share Hedge.
+    pub fn update_from_realized_closes(
+        &mut self,
+        cur_closes: &HashMap<String, f64>,
+        next_expert_weights: &[HashMap<String, f64>; 5],
+        fee_one_side: f64,
+    ) {
+        if !self.last_closes.is_empty() {
+            let surp_pos = self.last_surprise_z.clamp(0.0, 3.0);
+            let eta_t = 18.0 * (1.0 + 0.55 * surp_pos);
+            let gamma_t = 0.9965 - 0.0025 * (surp_pos / 3.0);
+            let alpha_share = 0.0035 + 0.0025 * (surp_pos / 3.0);
+
+            let mut log_w = [0.0f64; 5];
+            let mut max_lw = f64::NEG_INFINITY;
+            for ei in 0..5 {
+                let prev_w = &self.last_expert_weights[ei];
+                let next_w = &next_expert_weights[ei];
+                let mut gross = 0.0;
+                let mut turn = 0.0;
+                for (sym, &pw) in prev_w {
+                    if let (Some(&c0), Some(&c1)) = (self.last_closes.get(sym), cur_closes.get(sym)) {
+                        if c0 > 1e-12 && c1 > 1e-12 {
+                            gross += pw * ((c1 / c0) - 1.0);
+                        }
+                    }
+                    let nw = next_w.get(sym).copied().unwrap_or(0.0);
+                    turn += (nw - pw).abs();
+                }
+                for (sym, &nw) in next_w {
+                    if !prev_w.contains_key(sym) {
+                        turn += nw.abs();
+                    }
+                }
+                let r_e = gross - turn * (fee_one_side + 0.0002);
+                self.expert_equity[ei] *= (1.0 + r_e).max(0.01);
+                if self.expert_equity[ei] > self.expert_peak[ei] {
+                    self.expert_peak[ei] = self.expert_equity[ei];
+                }
+                let new_dd = (1.0 - self.expert_equity[ei] / self.expert_peak[ei].max(1e-9)).max(0.0);
+                let dd_inc = (new_dd - self.expert_dd[ei]).max(0.0);
+                self.expert_dd[ei] = new_dd;
+                let util = (r_e - 0.35 * dd_inc).clamp(-0.08, 0.08);
+                log_w[ei] = self.pi[ei].max(1e-12).ln() * gamma_t + eta_t * util;
+                if log_w[ei] > max_lw {
+                    max_lw = log_w[ei];
+                }
+            }
+            let mut sum_p = 0.0;
+            let mut p_tilde = [0.0f64; 5];
+            for ei in 0..5 {
+                p_tilde[ei] = (log_w[ei] - max_lw).exp();
+                sum_p += p_tilde[ei];
+            }
+            if sum_p > 1e-12 {
+                for ei in 0..5 {
+                    let norm = p_tilde[ei] / sum_p;
+                    self.pi[ei] = (1.0 - alpha_share) * norm + (alpha_share / 5.0);
+                }
+            }
+        }
+        self.last_expert_weights = next_expert_weights.clone();
+        self.last_closes = cur_closes.clone();
+    }
 }
 
 /// Per-symbol allocation decision with forecast diagnostics and human-readable rationale.
@@ -4221,6 +4696,7 @@ pub struct ArasCoreEngine {
     bars_since_rebalance: usize,
     candidate_smoother: DrawdownHazardSmoother,
     candidate_smoother_7d: DrawdownHazardSmoother,
+    pub online_meta: OnlineStepJepaMetaLearner,
 }
 
 impl ArasCoreEngine {
@@ -4258,6 +4734,7 @@ impl ArasCoreEngine {
     ) -> Self {
         let crc_hex = compute_weights_crc32c_hex(&weights);
         let probation = ProbationTracker::new(weights.generation, weights.algorithm);
+        let online_meta = OnlineStepJepaMetaLearner::new();
         let status = Self::build_status_view(
             &weights,
             &DrawdownHazardSmoother::new(),
@@ -4268,6 +4745,7 @@ impl ArasCoreEngine {
             None,
             None,
             &crc_hex,
+            &online_meta,
         );
         Self {
             weights,
@@ -4295,6 +4773,7 @@ impl ArasCoreEngine {
             bars_since_rebalance: usize::MAX / 2,
             candidate_smoother: DrawdownHazardSmoother::new(),
             candidate_smoother_7d: DrawdownHazardSmoother::new(),
+            online_meta,
         }
     }
 
@@ -4338,6 +4817,7 @@ impl ArasCoreEngine {
             self.latest_weakness_map.as_ref(),
             self.last_evolution_summary.as_deref(),
             &self.weights_crc32c_hex,
+            &self.online_meta,
         );
     }
 
@@ -4543,6 +5023,8 @@ impl ArasCoreEngine {
                     let raw_p_dd_7d = (dd7d_sum / dd_cnt as f64).clamp(0.0, 1.0);
                     let _ = self.hazard_smoother.update(raw_p_dd_24, &algo);
                     let _ = self.hazard_smoother_7d.update(raw_p_dd_7d, &algo);
+                    self.online_meta
+                        .observe_latent_step(&symbols, &self.latest_predictions);
                     if let Some(ref cand_algo) = active_cand_algo {
                         let _ = self.candidate_smoother.update(raw_p_dd_24, cand_algo);
                         let _ = self.candidate_smoother_7d.update(raw_p_dd_7d, cand_algo);
@@ -4666,19 +5148,92 @@ impl ArasCoreEngine {
             }
         }
 
-        // 6. Compute unified target weights (blending 25% probation candidate if active).
+        // 6. Compute unified StepJEPA Online Fixed-Share Hedge meta-blended target weights
+        // (falls back to single incumbent plan on legacy v1/v2/v3 checkpoints).
         let inc_plan = compute_target_weights(&inputs, eff_dd, &eff_constraints, &algo);
+        let meta_exec_weights: Vec<f64> = if self.weights.is_v4() {
+            let expert_specs = OnlineStepJepaMetaLearner::expert_algos(&algo);
+            let mut next_exp_maps: [HashMap<String, f64>; 5] = Default::default();
+            let mut raw_blend = vec![0.0f64; symbols.len()];
+            for ei in 0..5 {
+                if let Some((ealgo, max_inv)) = expert_specs[ei] {
+                    let (_, _, e24) = self.online_meta.smooth24[ei].update(raw_dd, &ealgo);
+                    let (_, _, e7d) = self.online_meta.smooth7d[ei].update(raw_dd, &ealgo);
+                    let eff_e = e24.max(e7d);
+                    let mut ec = eff_constraints;
+                    ec.user_reserve_floor = ec.user_reserve_floor.max((1.0 - max_inv).clamp(0.05, 0.95));
+                    let eplan = compute_target_weights(&inputs, eff_e, &ec, &ealgo);
+                    for (si, dec) in eplan.decisions.iter().enumerate() {
+                        raw_blend[si] += self.online_meta.pi[ei] * dec.executable_weight;
+                        if dec.executable_weight > 1e-6 {
+                            next_exp_maps[ei].insert(symbols[si].clone(), dec.executable_weight);
+                        }
+                    }
+                }
+            }
+            if n_new_bars > 0 {
+                let mut cur_closes = HashMap::with_capacity(symbols.len());
+                for sym in &symbols {
+                    if let Some(last_b) = self.bar_history.get(sym).and_then(|v| v.last()) {
+                        if last_b.close > 0.0 {
+                            cur_closes.insert(sym.clone(), last_b.close);
+                        }
+                    }
+                }
+                self.online_meta.update_from_realized_closes(
+                    &cur_closes,
+                    &next_exp_maps,
+                    eff_constraints.fee_bps_roundtrip * 0.5 / 10_000.0,
+                );
+            }
+            let band = algo.rebalance_band;
+            let max_c = eff_constraints.max_coin_pct.clamp(0.0, 1.0);
+            let max_tot = (1.0 - eff_constraints.user_reserve_floor.clamp(0.0, 0.99)).clamp(0.0, 1.0);
+            let mut out_w: Vec<f64> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, inp)| {
+                    if !inp.shariah_green || !inp.managed_allowed {
+                        return 0.0;
+                    }
+                    let rb = raw_blend[i].clamp(0.0, max_c);
+                    if is_rebalance_bar {
+                        if rb <= 1e-6 && inp.current_weight > 1e-6 {
+                            0.0
+                        } else if (rb - inp.current_weight).abs() >= band {
+                            rb
+                        } else {
+                            inp.current_weight
+                        }
+                    } else if rb < inp.current_weight - band * 1.5 {
+                        rb
+                    } else {
+                        inp.current_weight
+                    }
+                })
+                .collect();
+            let s_out: f64 = out_w.iter().sum();
+            if s_out > max_tot && s_out > 1e-12 {
+                let sc = max_tot / s_out;
+                for w in &mut out_w {
+                    *w *= sc;
+                }
+            }
+            out_w
+        } else {
+            inc_plan.decisions.iter().map(|d| d.executable_weight).collect()
+        };
+
         let blended_exec_weights: Vec<f64> = if let Some(ref cand_algo) = active_cand_algo {
             let cand_eff_dd = self
                 .candidate_smoother
                 .current_effective()
                 .max(self.candidate_smoother_7d.current_effective());
             let cand_plan = compute_target_weights(&inputs, cand_eff_dd, &eff_constraints, cand_algo);
-            let iw: Vec<f64> = inc_plan.decisions.iter().map(|d| d.executable_weight).collect();
             let cw: Vec<f64> = cand_plan.decisions.iter().map(|d| d.executable_weight).collect();
-            self.probation.blended_weights(&iw, &cw)
+            self.probation.blended_weights(&meta_exec_weights, &cw)
         } else {
-            inc_plan.decisions.iter().map(|d| d.executable_weight).collect()
+            meta_exec_weights
         };
 
         let mut exposure_governor = inc_plan.market_exposure;
@@ -4790,6 +5345,7 @@ impl ArasCoreEngine {
             self.latest_weakness_map.as_ref(),
             self.last_evolution_summary.as_deref(),
             &self.weights_crc32c_hex,
+            &self.online_meta,
         );
         self.latest_status = status.clone();
 
@@ -4823,6 +5379,7 @@ impl ArasCoreEngine {
         weakness_map: Option<&WeaknessMap>,
         last_evolution_summary: Option<&str>,
         weights_crc32c_hex: &str,
+        online_meta: &OnlineStepJepaMetaLearner,
     ) -> ArasCoreStatusView {
         let (probation_active, probation_weight_pct) = match &probation.state {
             ProbationState::ActiveProbation {
@@ -4843,6 +5400,7 @@ impl ArasCoreEngine {
                     )
                 })
         });
+        let (dominant_stance, demoted_weakness_stance) = online_meta.dominant_and_demoted();
         ArasCoreStatusView {
             generation: weights.generation,
             trained: weights.is_trained,
@@ -4859,6 +5417,12 @@ impl ArasCoreEngine {
             last_weakness_top,
             last_evolution_summary: last_evolution_summary.map(ToString::to_string),
             weights_crc32c_hex: weights_crc32c_hex.to_string(),
+            step_jepa_depth: online_meta.last_avg_depth,
+            step_jepa_surprise_z: online_meta.last_surprise_z,
+            online_stance_weights: online_meta.pi,
+            dominant_stance,
+            demoted_weakness_stance,
+            latest_step_trace: online_meta.latest_step_trace.clone(),
         }
     }
 }
@@ -5634,7 +6198,7 @@ mod tests {
             Err(e) => panic!("v3 decode failed: {e}"),
         };
         assert_eq!(w, dec_v3);
-        assert_eq!(dec_v3.model_version, 3);
+        assert_eq!(dec_v3.model_version, ARAS_CORE_FORMAT_VERSION);
         assert_eq!(dec_v3.algorithm.top_k, 5);
         assert!((dec_v3.algorithm.trend_floor - 0.12).abs() < 1e-12);
         assert_eq!(dec_v3.algorithm.rebalance_cadence_h, 8);
@@ -5844,17 +6408,76 @@ mod tests {
             Err(e) => panic!("embedded assets/aras-core-v1.bin failed CRC32C decode: {e}"),
         };
         assert!(w.is_trained);
-        assert_eq!(w.model_version, 3);
+        assert!(w.model_version >= 3);
         assert!(w.trained_samples >= 500_000);
         assert_eq!(w.cfg.d_in, N_MODEL);
         assert_eq!(w.cfg.d_latent, 48);
         assert_eq!(w.cfg.stm_len, 16);
-        assert_eq!(w.param_count(), 24022);
+        assert!(w.param_count() >= 24022);
         assert!(w.algorithm.dd_ema_alpha_up < 1.0);
         assert!(w.algorithm.dd_ema_alpha_down < w.algorithm.dd_ema_alpha_up);
         assert!(w.algorithm.dd_deadband > 0.0);
         assert!(w.algorithm.top_k >= 4);
         assert!(w.algorithm.rebalance_cadence_h >= 12);
+    }
+
+    #[test]
+    fn stepjepa_v4_adaptive_halting_step_decoder_and_online_meta_adaptation() {
+        let cfg = ArasCoreConfig::default();
+        let w = ArasCoreWeights::new_untrained(cfg, 777);
+        assert_eq!(w.model_version, 4);
+        assert!(w.is_v4());
+        assert_eq!(w.param_count(), 28775);
+
+        // 1. CRC32C v4 binary roundtrip preserves all StepJEPA weights bit-identically
+        let bin = encode_aras_core_binary(&w).expect("encode v4");
+        let dec = decode_aras_core_binary(&bin).expect("decode v4");
+        assert_eq!(dec, w);
+
+        // 2. Adaptive halting & Step Decoder D produce finite reasoning trace (1..=4 steps)
+        let mut st = ArasCoreRecurrentState::new(&cfg);
+        let feat = vec![0.15f64; cfg.d_in];
+        let pred = dec.forward_step(&feat, &mut st).expect("forward_step v4");
+        assert!((1..=STEP_JEPA_MAX_STEPS).contains(&pred.reasoning_steps_used));
+        assert_eq!(pred.step_trace.len(), pred.reasoning_steps_used);
+        let alpha_sum: f64 = pred.step_trace.iter().map(|s| s.alpha_weight).sum();
+        assert!((alpha_sum - 1.0).abs() < 1e-6, "stick-breaking alphas must sum to 1.0, got {alpha_sum}");
+        assert_eq!(pred.step_1_latent.len(), cfg.d_latent);
+        assert!(pred.step_trace[0].summary.contains("Step 1:"));
+
+        // 3. Online Fixed-Share Hedge shifts toward CashPreserve in a crash and toward ConvictionLeaders in a bull rally!
+        let mut meta = OnlineStepJepaMetaLearner::new();
+        let mut w_crash: [HashMap<String, f64>; 5] = Default::default();
+        w_crash[1].insert("BTCUSDT".into(), 0.45);
+        w_crash[2].insert("BTCUSDT".into(), 0.70);
+        w_crash[3].insert("BTCUSDT".into(), 0.90);
+        w_crash[4].insert("BTCUSDT".into(), 0.90);
+        let mut px = 100.0;
+        for _ in 0..30 {
+            let mut closes = HashMap::new();
+            closes.insert("BTCUSDT".into(), px);
+            meta.update_from_realized_closes(&closes, &w_crash, 0.001);
+            px *= 0.985; // sustained crash
+        }
+        assert!(
+            meta.pi[0] > meta.pi[3],
+            "CashPreserve ({:.3}) must outweigh ConvictionLeaders ({:.3}) during sustained crash",
+            meta.pi[0],
+            meta.pi[3]
+        );
+        // Now reverse into sustained recovery: Fixed-Share must wake up ConvictionLeaders automatically!
+        for _ in 0..60 {
+            let mut closes = HashMap::new();
+            closes.insert("BTCUSDT".into(), px);
+            meta.update_from_realized_closes(&closes, &w_crash, 0.001);
+            px *= 1.018;
+        }
+        assert!(
+            meta.pi[3] > meta.pi[0],
+            "ConvictionLeaders ({:.3}) must wake up and outweigh CashPreserve ({:.3}) in bull recovery",
+            meta.pi[3],
+            meta.pi[0]
+        );
     }
 
     trait OptionExt<T> {

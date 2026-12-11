@@ -136,6 +136,10 @@ pub struct LiveBrainContext {
     pub aras_core_regime_label: String,
     pub aras_core_probation_active: bool,
     pub aras_core_last_weakness_top: Option<String>,
+    pub aras_core_step_depth: f64,
+    pub aras_core_surprise_z: f64,
+    pub aras_core_dominant_stance: String,
+    pub aras_core_step_trace_summary: String,
     pub cycle_blocks: HashMap<String, String>,
     pub recent_decisions: Vec<String>,
     pub recent_news: Vec<String>,
@@ -1072,6 +1076,14 @@ impl BrainEngine {
             aras_core_regime_label: humanize_aras_regime(&aras_st.regime_label).to_string(),
             aras_core_probation_active: aras_st.probation_active,
             aras_core_last_weakness_top: aras_st.last_weakness_top,
+            aras_core_step_depth: aras_st.step_jepa_depth,
+            aras_core_surprise_z: aras_st.step_jepa_surprise_z,
+            aras_core_dominant_stance: aras_st.dominant_stance,
+            aras_core_step_trace_summary: aras_st
+                .latest_step_trace
+                .last()
+                .map(|s| s.summary.clone())
+                .unwrap_or_default(),
             cycle_blocks,
             recent_decisions,
             recent_news,
@@ -4666,8 +4678,23 @@ fn build_ambient_compact_brief(
         .as_deref()
         .map(|s| format!("top watch: {}", clean_ambient_prose(s)))
         .unwrap_or_else(|| "no flagged weaknesses".to_string());
+    let step_note = if !snap.aras_core_step_trace_summary.is_empty() {
+        format!(
+            "StepJEPA {:.1} steps, stance {}, surprise {:+.1}z ({})",
+            snap.aras_core_step_depth,
+            snap.aras_core_dominant_stance,
+            snap.aras_core_surprise_z,
+            clean_ambient_prose(&snap.aras_core_step_trace_summary)
+        )
+    } else {
+        format!(
+            "StepJEPA {:.1} steps, stance {}",
+            snap.aras_core_step_depth,
+            if snap.aras_core_dominant_stance.is_empty() { "Balanced" } else { snap.aras_core_dominant_stance.as_str() }
+        )
+    };
     let compact_state = format!(
-        "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, {} tradable RED.\nAras Core: Gen {}, {} regime, target exposure {:.0}%, crash risk {:.0}% ({}). Last: {}.\nAlerts: {}.",
+        "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, {} tradable RED.\nAras Core: Gen {}, {} regime, target exposure {:.0}%, crash risk {:.0}% ({}; {}). Last: {}.\nAlerts: {}.",
         if snap.account_environment == "live" { "Live Spot" } else { "Testnet" },
         snap.ai_mode,
         if snap.bot_paused { "paused" } else { "active" },
@@ -4681,6 +4708,7 @@ fn build_ambient_compact_brief(
         regime_clean,
         snap.aras_core_exposure_governor_pct,
         snap.aras_core_market_dd_hazard_ema * 100.0,
+        step_note,
         weakness_brief,
         dec_snip,
         alerts_brief

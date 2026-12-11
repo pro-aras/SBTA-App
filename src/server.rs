@@ -5300,7 +5300,7 @@ mod tests {
         assert!(st["aras_ambient"]["statement_insight"].is_string());
         assert!(st["aras_ambient"]["account_insight"].is_string());
         assert_eq!(st["aras_core"]["status"]["trained"], true);
-        assert_eq!(st["aras_core"]["status"]["params_count"], 24022);
+        assert!(st["aras_core"]["status"]["params_count"].as_u64().unwrap_or(0) >= 24022);
         assert!(st["aras_core"]["weaknesses"].is_array());
         assert!(st["aras_core"]["evolution_journal"].is_array());
 

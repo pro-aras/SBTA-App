@@ -68,7 +68,9 @@ DEFAULT_SYMBOLS = [
 ]
 
 ARAS_CORE_MAGIC = b"ARASCOR1"
-ARAS_CORE_FORMAT_VERSION = 3
+ARAS_CORE_FORMAT_VERSION = 4
+STEP_JEPA_MAX_STEPS = 4
+STEP_JEPA_HALT_THRESH = 0.85
 N_MODEL = 36
 MIN_HISTORY_BARS = 73
 EMBARGO_BARS = 72
@@ -850,6 +852,13 @@ class ArasCoreTrainerV3:
             "jepa_pred_b1": np.zeros(d, dtype=np.float32),
             "jepa_pred_w2": (xavier(d, d) * 0.3).astype(np.float32),
             "jepa_pred_b2": np.zeros(d, dtype=np.float32),
+            # StepJEPA v4: shared gated latent step predictor P + adaptive halting head h(z_k)
+            "step_pred_w": (xavier(d, d) * 0.35).astype(np.float32),
+            "step_pred_b": np.zeros(d, dtype=np.float32),
+            "step_gate_w": (xavier(d, d) * 0.35).astype(np.float32),
+            "step_gate_b": np.full(d, -0.5, dtype=np.float32),
+            "step_halt_w": (xavier(1, d) * 0.25).astype(np.float32),
+            "step_halt_b": np.array([0.25], dtype=np.float32),
         }
         self.adam_m = {k: np.zeros_like(v) for k, v in self.params.items()}
         self.adam_v = {k: np.zeros_like(v) for k, v in self.params.items()}
@@ -891,6 +900,68 @@ class ArasCoreTrainerV3:
             "gate": gate, "cand": cand, "h": h,
         })
         return h, ec
+
+    def _step_transition(self, z_k: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+        """One StepJEPA latent reasoning transition: z_{k+1} = LN(z_k + SiLU(W_p z_k + b_p) * sigmoid(W_g z_k + b_g))."""
+        p = self.params
+        val_pre = z_k @ p["step_pred_w"].T + p["step_pred_b"]
+        val = _silu(val_pre)
+        gat_pre = z_k @ p["step_gate_w"].T + p["step_gate_b"]
+        gat = _sigmoid(gat_pre)
+        z_pre = z_k + val * gat
+        z_next, _, inv = _layer_norm(z_pre)
+        return z_next, {
+            "z_in": z_k, "val_pre": val_pre, "val": val,
+            "gat_pre": gat_pre, "gat": gat, "z_next": z_next, "inv": inv,
+        }
+
+    def _step_jepa_ponder(self, z0: np.ndarray, early_exit: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, object]]:
+        """StepJEPA adaptive-depth latent reasoning (up to STEP_JEPA_MAX_STEPS=4 steps).
+        Returns (z_star, z_step1, steps_used, cache)."""
+        p = self.params
+        B = z0.shape[0]
+        zs: List[np.ndarray] = [z0]
+        trans_caches: List[Dict[str, np.ndarray]] = []
+        halt_probs: List[np.ndarray] = []
+
+        z_cur = z0
+        for s in range(STEP_JEPA_MAX_STEPS):
+            hp = _sigmoid((z_cur @ p["step_halt_w"].T + p["step_halt_b"]).reshape(-1))
+            halt_probs.append(hp)
+            if s < STEP_JEPA_MAX_STEPS - 1:
+                z_nxt, tc = self._step_transition(z_cur)
+                zs.append(z_nxt)
+                trans_caches.append(tc)
+                z_cur = z_nxt
+
+        # Stick-breaking adaptive halting matching Rust forward_step bit-for-bit!
+        rem = np.ones(B, dtype=np.float64)
+        cum = np.zeros(B, dtype=np.float64)
+        alphas: List[np.ndarray] = []
+        steps_used = np.zeros(B, dtype=np.float64)
+        active = np.ones(B, dtype=bool)
+        for s in range(STEP_JEPA_MAX_STEPS):
+            hp = halt_probs[s].astype(np.float64)
+            if early_exit:
+                will_halt = (s == STEP_JEPA_MAX_STEPS - 1) | ((cum + rem * hp) >= STEP_JEPA_HALT_THRESH)
+                a_s = np.where(active, np.where(will_halt, rem, rem * hp), 0.0)
+                steps_used = np.where(active & will_halt, float(s + 1), steps_used)
+                cum = np.where(active, cum + a_s, cum)
+                rem = np.where(active & (~will_halt), rem * (1.0 - hp), 0.0)
+                active = active & (~will_halt)
+            else:
+                a_s = rem if s == STEP_JEPA_MAX_STEPS - 1 else (rem * hp)
+                rem = rem * (1.0 - hp)
+                steps_used += a_s * float(s + 1)
+            alphas.append(a_s.astype(np.float32))
+
+        z_star = np.zeros_like(z0, dtype=np.float32)
+        for s in range(STEP_JEPA_MAX_STEPS):
+            z_star += alphas[s][:, None] * zs[s]
+
+        return z_star, zs[1], steps_used, {
+            "zs": zs, "trans": trans_caches, "halt_probs": halt_probs, "alphas": alphas,
+        }
 
     def fit(
         self,
@@ -943,8 +1014,11 @@ class ArasCoreTrainerV3:
                 regb = y_reg[idx]
                 B = xb.shape[0]
 
-                h, cache = self._forward_tcn(xb, x4, x15)
+                h0, cache = self._forward_tcn(xb, x4, x15)
                 z_tgt, _ = self._encode_single(xnb)
+
+                # StepJEPA v4: adaptive-depth latent rollout z0 -> z1 -> z2 -> z3 -> z_star
+                h, z_step1, _steps_b, sj_cache = self._step_jepa_ponder(h0, early_exit=False)
 
                 # 1. Dual-Horizon DrawdownHazardHead (4h, 24h, 72h, 7d)
                 dd_logits = h @ p["dd_hazard_w"].T + p["dd_hazard_b"]
@@ -988,22 +1062,38 @@ class ArasCoreTrainerV3:
                 reg_oh[np.arange(B), regb] = 1.0
                 d_reg_logits = (reg_probs - reg_oh) / B * 0.5
 
-                # 6. Auxiliary JEPA latent predictor + VICReg loss
+                # 6. Auxiliary JEPA latent predictor + StepJEPA Step-1 rollout + SIGReg isotropic Gaussian regularization
                 j_in = np.concatenate([h, np.broadcast_to(hor_oh, (B, 3))], axis=-1)
                 j_mid_pre = j_in @ p["jepa_pred_w1"].T + p["jepa_pred_b1"]
                 j_mid = _silu(j_mid_pre)
                 j_out = j_mid @ p["jepa_pred_w2"].T + p["jepa_pred_b2"]
                 diff_j = j_out - z_tgt
                 inv_loss = float(np.mean(diff_j * diff_j))
-                jm = np.mean(j_out, axis=0, keepdims=True)
-                jc = j_out - jm
-                j_std = np.sqrt(np.mean(jc * jc, axis=0) + 1e-4)
-                var_loss = float(np.mean(np.maximum(0.0, 1.0 - j_std)))
-                last_vicreg = 25.0 * inv_loss + 25.0 * var_loss
 
-                d_j_out = (2.0 * diff_j / (B * d)) * 0.12
-                active_v = (j_std < 1.0).astype(np.float64)
-                d_j_out += (-jc * (active_v / np.maximum(j_std, 1e-4)) / (B * d)) * 0.12
+                # StepJEPA Step-1 latent target alignment: z_step1 -> sg(z_tgt)
+                diff_s1 = z_step1 - z_tgt
+                step_mse = float(np.mean(diff_s1 * diff_s1))
+
+                # SIGReg isotropic Gaussian moment regularization on z_step1 (zero mean, unit var, low off-diag cov)
+                s1_mean = np.mean(z_step1, axis=0, keepdims=True)
+                s1_c = z_step1 - s1_mean
+                s1_std = np.sqrt(np.mean(s1_c * s1_c, axis=0) + 1e-4)
+                var_loss = float(np.mean(np.maximum(0.0, 1.0 - s1_std)))
+                cov_mat = (s1_c.T @ s1_c) / max(B - 1, 1)
+                cov_off = cov_mat.copy()
+                np.fill_diagonal(cov_off, 0.0)
+                cov_loss = float(np.mean(cov_off * cov_off))
+                last_vicreg = 15.0 * step_mse + 10.0 * inv_loss + 20.0 * var_loss + 5.0 * cov_loss
+
+                d_j_out = (2.0 * diff_j / (B * d)) * 0.10
+
+                # Calibrated StepJEPA halting objective: halt early when z0->z_tgt surprise is low, think deeper when high!
+                row_err = np.mean(diff_s1 * diff_s1, axis=1)
+                med_err = float(np.median(row_err))
+                std_err = float(np.std(row_err) + 1e-4)
+                halt_tgt0 = _sigmoid(-1.5 * (row_err - med_err) / std_err)  # high halt prob on calm/predictable rows
+                hp0 = sj_cache["halt_probs"][0]
+                d_halt0 = ((hp0 - halt_tgt0) / B * 0.25).reshape(-1, 1)
 
                 grads: Dict[str, np.ndarray] = {}
                 grads["dd_hazard_w"] = d_dd_logits.T @ h
@@ -1024,7 +1114,7 @@ class ArasCoreTrainerV3:
                 grads["jepa_pred_b1"] = np.sum(d_j_mid, axis=0)
                 d_h_jepa = (d_j_mid @ p["jepa_pred_w1"])[:, :d]
 
-                d_h = (
+                d_h_star = (
                     d_dd_logits @ p["dd_hazard_w"]
                     + d_q_raw @ p["quantile_w"]
                     + d_rs_raw @ p["rs_rank_w"]
@@ -1032,6 +1122,64 @@ class ArasCoreTrainerV3:
                     + d_reg_logits @ p["regime_w"]
                     + d_h_jepa
                 )
+
+                # Backprop through StepJEPA adaptive-depth rollout (z_star = sum alpha_s * z_s) + SIGReg on z_step1
+                zs_list = sj_cache["zs"]
+                trans_list = sj_cache["trans"]
+                alphas_list = sj_cache["alphas"]
+                hps_list = sj_cache["halt_probs"]
+
+                d_zs = [d_h_star * alphas_list[s][:, None] for s in range(STEP_JEPA_MAX_STEPS)]
+                # Add StepJEPA rollout MSE + SIGReg gradient directly onto z_step1 (= zs[1])
+                active_v = (s1_std < 1.0).astype(np.float64)
+                d_s1_sigreg = (
+                    (2.0 * diff_s1 / (B * d)) * 0.20
+                    + (2.0 * s1_mean / (B * d)) * 0.05
+                    + (-s1_c * (active_v / np.maximum(s1_std, 1e-4)) / (B * d)) * 0.15
+                    + ((4.0 / (d * d * max(B - 1, 1))) * (s1_c @ cov_off)) * 0.10
+                )
+                d_zs[1] = d_zs[1] + d_s1_sigreg
+
+                # Backprop through step_halt weights (calibrated halting + task gradient on alpha_0)
+                d_step_halt_w = d_halt0.T @ zs_list[0]
+                d_step_halt_b = np.sum(d_halt0, axis=0)
+                # Task gradient through step-0 halt probability p_0
+                d_p0_task = np.sum(d_h_star * (zs_list[0] - zs_list[1]), axis=1) * hp0 * (1.0 - hp0)
+                d_p0_col = (d_p0_task * 0.25).reshape(-1, 1)
+                d_step_halt_w += d_p0_col.T @ zs_list[0]
+                d_step_halt_b += np.sum(d_p0_col, axis=0)
+                grads["step_halt_w"] = d_step_halt_w
+                grads["step_halt_b"] = d_step_halt_b
+
+                # Backprop shared StepJEPA transition block backwards from step K-1 -> 0
+                g_sp_w = np.zeros_like(p["step_pred_w"], dtype=np.float64)
+                g_sp_b = np.zeros_like(p["step_pred_b"], dtype=np.float64)
+                g_sg_w = np.zeros_like(p["step_gate_w"], dtype=np.float64)
+                g_sg_b = np.zeros_like(p["step_gate_b"], dtype=np.float64)
+                d_carry = d_zs[STEP_JEPA_MAX_STEPS - 1]
+                for s in range(STEP_JEPA_MAX_STEPS - 2, -1, -1):
+                    tc = trans_list[s]
+                    z_nxt = tc["z_next"]
+                    inv_s = tc["inv"]
+                    d_zpre = inv_s * (
+                        d_carry
+                        - np.mean(d_carry, axis=-1, keepdims=True)
+                        - z_nxt * np.mean(d_carry * z_nxt, axis=-1, keepdims=True)
+                    )
+                    d_val_s = d_zpre * tc["gat"] * _silu_grad(tc["val_pre"])
+                    d_gat_s = d_zpre * tc["val"] * tc["gat"] * (1.0 - tc["gat"])
+                    z_in_s = tc["z_in"]
+                    g_sp_w += d_val_s.T @ z_in_s
+                    g_sp_b += np.sum(d_val_s, axis=0)
+                    g_sg_w += d_gat_s.T @ z_in_s
+                    g_sg_b += np.sum(d_gat_s, axis=0)
+                    d_prev = d_zpre + d_val_s @ p["step_pred_w"] + d_gat_s @ p["step_gate_w"]
+                    d_carry = d_zs[s] + d_prev
+                grads["step_pred_w"] = g_sp_w
+                grads["step_pred_b"] = g_sp_b
+                grads["step_gate_w"] = g_sg_w
+                grads["step_gate_b"] = g_sg_b
+                d_h = d_carry + (d_halt0 + d_p0_col) @ p["step_halt_w"]
 
                 # Backprop gated multi-scale TCN fusion: h = (1 - g) * z + g * cand
                 gate = cache["gate"]
@@ -1103,6 +1251,8 @@ class ArasCoreTrainerV3:
         rs_pred = np.zeros((T, S), dtype=np.float64)
         cont_pred = np.full((T, S), 0.5, dtype=np.float64)
         reg_probs = np.zeros((T, S, 4), dtype=np.float64)
+        step_depth = np.ones((T, S), dtype=np.float64)
+        step_surprise = np.zeros((T, S), dtype=np.float64)
 
         for i in range(S):
             act = np.flatnonzero(active_mask[:, i])
@@ -1119,7 +1269,16 @@ class ArasCoreTrainerV3:
             cat = np.concatenate([z, mem], axis=-1)
             gate = _sigmoid(cat @ p["gru_wz"].T + p["gru_bz"])
             cand = np.tanh(cat @ p["gru_wh"].T + p["gru_bh"])
-            h = (1.0 - gate) * z + gate * cand
+            h0 = (1.0 - gate) * z + gate * cand
+            h, z_step1, depths, _ = self._step_jepa_ponder(h0, early_exit=True)
+
+            # Strictly causal 24h StepJEPA latent prediction surprise: ||z_step1[t-24] - z[t]||_2
+            if L_i > 24:
+                err24 = np.sqrt(np.mean((z_step1[:-24] - z[24:]) ** 2, axis=1))
+                surp_i = np.zeros(L_i, dtype=np.float64)
+                surp_i[24:] = err24
+                step_surprise[act, i] = surp_i
+            step_depth[act, i] = depths
 
             q_raw = h @ p["quantile_w"].T + p["quantile_b"]
             dd_probs = _sigmoid(h @ p["dd_hazard_w"].T + p["dd_hazard_b"])
@@ -1141,6 +1300,8 @@ class ArasCoreTrainerV3:
             "rs_rank": rs_pred,
             "trend_cont_prob": cont_pred,
             "regime_probs": reg_probs,
+            "step_depth": step_depth,
+            "step_surprise": step_surprise,
         }
 
     def export_arascor1_binary(
@@ -1194,6 +1355,8 @@ class ArasCoreTrainerV3:
             "rs_rank_w", "rs_rank_b", "trend_cont_w", "trend_cont_b",
             "regime_w", "regime_b",
             "jepa_pred_w1", "jepa_pred_b1", "jepa_pred_w2", "jepa_pred_b2",
+            "step_pred_w", "step_pred_b", "step_gate_w", "step_gate_b",
+            "step_halt_w", "step_halt_b",
         ]
         for key in order:
             arr = np.ascontiguousarray(self.params[key].reshape(-1), dtype="<f4")
@@ -1547,6 +1710,205 @@ def run_cost_aware_backtest(
         "PrematureWhipsawStop": whipsaw_loss_bps,
         "AdverseEntrySpike": spike_loss_bps,
     })
+
+
+def build_general_stepjepa_experts(base: AllocationAlgorithm) -> List[Tuple[str, Optional[AllocationAlgorithm], float]]:
+    """5 universal, domain-general orthogonal stance experts (ZERO year/regime hardcoding):
+    0: CashPreserve (0% risk anchor), 1: DefensiveLowVol, 2: BalancedStepJepa,
+    3: ConvictionLeaders (concentrated Top-4), 4: BroadRecovery (broad Top-10)."""
+    b = base.clamped()
+    e1 = AllocationAlgorithm(**{**asdict(b), "lambda_dd": 1.50, "top_k": 6, "trend_floor": 0.25, "tau_tilt": 0.15, "vol_scale_power": 2.0})
+    e2 = AllocationAlgorithm(**{**asdict(b), "lambda_dd": 1.00, "top_k": 6, "trend_floor": 0.00, "tau_tilt": 0.18, "vol_scale_power": 2.0})
+    e3 = AllocationAlgorithm(**{**asdict(b), "lambda_dd": 0.45, "top_k": 4, "trend_floor": 0.00, "tau_tilt": 0.28, "vol_scale_power": 1.5})
+    e4 = AllocationAlgorithm(**{**asdict(b), "lambda_dd": 0.35, "top_k": 10, "trend_floor": -0.35, "tau_tilt": 0.15, "vol_scale_power": 1.0})
+    return [
+        ("CashPreserve", None, 0.0),
+        ("DefensiveLowVol", e1, 0.55),
+        ("BalancedStepJepa", e2, 0.85),
+        ("ConvictionLeaders", e3, 0.95),
+        ("BroadRecovery", e4, 0.95),
+    ]
+
+
+def run_online_stepjepa_meta_backtest(
+    panel: Dict[str, np.ndarray],
+    preds: Dict[str, np.ndarray],
+    start: int,
+    end: int,
+    base_algo: AllocationAlgorithm,
+    fee_bps_rt: float = 20.0,
+) -> Dict[str, object]:
+    """Strictly causal Online Fixed-Share Discounted Hedge meta-learner over 5 universal experts,
+    accelerated dynamically by real-time StepJEPA Latent Surprise (||z1_{t-24} - z0_t||_2).
+    Zero lookahead: expert weights at bar t depend strictly on realized net-of-fee returns <= t."""
+    symbols: List[str] = panel["symbols"]
+    C = panel["close"]
+    has_bar = panel["has_bar"]
+    active = panel["active"]
+    vols = panel["park24"]
+    vols72 = panel["park72"]
+    vols30 = panel["park720"]
+    spreads = np.maximum(panel["ar_spread"], 0.0002)
+    ret1z = panel["z"][:, :, 0]
+    raw = panel["raw"]
+    xs_rs_24 = raw[:, :, 14]
+    xs_rs_blend = 0.15 * raw[:, :, 14] + 0.35 * raw[:, :, 32] + 0.50 * raw[:, :, 33]
+    t7, t14, t30 = raw[:, :, 24], raw[:, :, 25], raw[:, :, 26]
+    tsmom_macro = 0.15 * t7 + 0.35 * t14 + 0.50 * t30
+    tsmom_eff = np.where(t30 < 0.0, np.minimum(tsmom_macro, t30), tsmom_macro)
+
+    T, S = C.shape
+    q50_eff = np.maximum(np.maximum(preds["q50_24h"], preds["q50_72h"]), preds["q50_7d"])
+    p_dd_24 = preds["p_dd_24h"]
+    p_dd_7d = preds["p_dd_7d"]
+    vol_ref = np.maximum(np.maximum(vols72, vols), 1e-4)
+    sigma_7d = np.maximum(vol_ref * math.sqrt(168.0), 0.02)
+    q50_7d_norm = np.clip(preds["q50_7d"] / sigma_7d, -2.0, 2.0)
+    cont_centered = 2.0 * (np.clip(preds["trend_cont_prob"], 0.0, 1.0) - 0.5)
+    m_rs = 0.40 * preds["rs_rank"] + 0.35 * cont_centered + 0.15 * q50_7d_norm - 0.25 * p_dd_7d
+    surp_panel = preds.get("step_surprise", np.zeros((T, S), dtype=np.float64))
+    depth_panel = preds.get("step_depth", np.ones((T, S), dtype=np.float64))
+
+    experts = build_general_stepjepa_experts(base_algo)
+    E = len(experts)
+    fee_one = (fee_bps_rt * 0.5) / 10_000.0
+    cadence = base_algo.clamped().rebalance_cadence_h
+    rebal_band = base_algo.clamped().rebalance_band
+
+    # Shadow state per expert + live meta portfolio state
+    exp_w = np.zeros((E, S), dtype=np.float64)
+    exp_held = np.zeros((E, S), dtype=np.int64)
+    exp_since = np.full((E, S), 10_000, dtype=np.int64)
+    exp_peak_c = np.zeros((E, S), dtype=np.float64)
+    exp_eq = np.ones(E, dtype=np.float64)
+    exp_peak_eq = np.ones(E, dtype=np.float64)
+    exp_dd = np.zeros(E, dtype=np.float64)
+    smooth24 = [DrawdownHazardSmoother() for _ in range(E)]
+    smooth7d = [DrawdownHazardSmoother() for _ in range(E)]
+
+    # Online Fixed-Share Hedge simplex weights (uniform cold start — zero prior bias!)
+    pi = np.full(E, 1.0 / E, dtype=np.float64)
+    surp_ema_mean = 0.0
+    surp_ema_var = 0.04
+    surp_init = False
+
+    w_live = np.zeros(S, dtype=np.float64)
+    bars_since_rebal = 10_000
+    n_steps = max(0, end - start - 1)
+    bar_rets = np.zeros(n_steps)
+    bar_exps = np.zeros(n_steps)
+    sched = np.zeros((n_steps, S))
+    total_turn = 0.0
+    total_cost_bps = 0.0
+    pi_sum = np.zeros(E, dtype=np.float64)
+    depth_sum = 0.0
+
+    for k, t in enumerate(range(start, end - 1)):
+        elig = active[t] & has_bar[t + 1] & (C[t] > 0.0) & (C[t + 1] > 0.0)
+        raw_mkt_24 = float(np.mean(p_dd_24[t, elig])) if np.any(elig) else 0.25
+        raw_mkt_7d = float(np.mean(p_dd_7d[t, elig])) if np.any(elig) else 0.25
+        is_rebal = (cadence <= 1) or (bars_since_rebal >= cadence)
+
+        # Causal StepJEPA surprise z-score
+        surp_raw = float(np.mean(surp_panel[t, elig])) if np.any(elig) else 0.0
+        if np.any(elig):
+            depth_sum += float(np.mean(depth_panel[t, elig]))
+        if not surp_init and surp_raw > 1e-8:
+            surp_ema_mean = surp_raw
+            surp_ema_var = max(0.01, (0.25 * surp_raw) ** 2)
+            surp_init = True
+            surp_z = 0.0
+        else:
+            surp_z = (surp_raw - surp_ema_mean) / math.sqrt(max(surp_ema_var, 1e-6))
+            a_s = 1.0 / 168.0
+            diff_s = surp_raw - surp_ema_mean
+            surp_ema_mean += a_s * diff_s
+            surp_ema_var = (1.0 - a_s) * surp_ema_var + a_s * (diff_s * diff_s)
+        surp_pos = max(0.0, min(3.0, surp_z))
+
+        # Step 1: Compute each general expert's causal target weights at bar t
+        nw_exp = np.zeros((E, S), dtype=np.float64)
+        for ei, (_ename, ealgo, max_inv) in enumerate(experts):
+            if ealgo is None:
+                nw_exp[ei] = 0.0
+                continue
+            _, _, e24 = smooth24[ei].update(raw_mkt_24, ealgo)
+            _, _, e7d = smooth7d[ei].update(raw_mkt_7d, ealgo)
+            eff_e = max(e24, e7d)
+            hmask = exp_w[ei] > 1e-6
+            exp_peak_c[ei] = np.where(hmask, np.maximum(exp_peak_c[ei], C[t]), 0.0)
+            tdd = np.where(hmask & (exp_peak_c[ei] > 1e-12), np.maximum(0.0, 1.0 - C[t] / np.maximum(exp_peak_c[ei], 1e-12)), 0.0)
+            nw_i = compute_target_weights_step(
+                symbols, elig, vols[t], vols30[t], spreads[t], exp_w[ei], exp_held[ei], exp_since[ei], tdd,
+                ret1z[t], xs_rs_24[t], xs_rs_blend[t], tsmom_eff[t], q50_eff[t], m_rs[t],
+                p_dd_24[t], p_dd_7d[t], eff_e, is_rebal, ealgo,
+                max_coin_pct=0.35, reserve_floor=max(0.05, 1.0 - max_inv), fee_bps_rt=fee_bps_rt,
+            )
+            nw_exp[ei] = nw_i
+
+        # Step 2: Meta-blend using STRICTLY prior online weights `pi` (causal!) + hysteresis band
+        raw_blend = pi @ nw_exp
+        raw_blend = np.clip(raw_blend, 0.0, 0.35)
+        if is_rebal:
+            nw_live = np.where(np.abs(raw_blend - w_live) >= rebal_band, raw_blend, w_live)
+            nw_live = np.where((raw_blend <= 1e-6) & (w_live > 1e-6), 0.0, nw_live)
+        else:
+            # Between cadences only honor emergency de-risking drops (never churn entries)
+            nw_live = np.where(raw_blend < w_live - rebal_band * 1.5, raw_blend, w_live)
+        nw_live = np.where(elig, nw_live, 0.0)
+        tot_live = float(np.sum(nw_live))
+        if tot_live > 0.95:
+            nw_live *= 0.95 / tot_live
+        bars_since_rebal = 1 if is_rebal else (bars_since_rebal + 1)
+
+        # Step 3: Realize live meta-portfolio return AND each expert's shadow net return on t -> t+1
+        asset_ret = np.where(elig, (C[t + 1] / np.maximum(C[t], 1e-12)) - 1.0, 0.0)
+        turn_live = np.abs(nw_live - w_live)
+        cost_live = float(np.sum(turn_live * (fee_one + 0.5 * spreads[t])))
+        net_live = float(np.sum(nw_live * asset_ret)) - cost_live
+
+        bar_rets[k] = net_live
+        bar_exps[k] = float(np.sum(nw_live))
+        sched[k] = nw_live
+        total_turn += float(np.sum(turn_live))
+        total_cost_bps += cost_live * 10_000.0
+        pi_sum += pi
+
+        # Step 4: Strictly causal Online Fixed-Share Discounted Hedge update from realized t -> t+1 outcomes!
+        eta_t = 18.0 * (1.0 + 0.55 * surp_pos)
+        gamma_t = 0.9965 - 0.0025 * (surp_pos / 3.0)
+        alpha_share = 0.0035 + 0.0025 * (surp_pos / 3.0)
+
+        log_w = np.log(np.maximum(pi, 1e-12)) * gamma_t
+        for ei in range(E):
+            t_e = np.abs(nw_exp[ei] - exp_w[ei])
+            c_e = float(np.sum(t_e * (fee_one + 0.5 * spreads[t])))
+            r_e = float(np.sum(nw_exp[ei] * asset_ret)) - c_e
+            exp_eq[ei] *= max(0.01, 1.0 + r_e)
+            if exp_eq[ei] > exp_peak_eq[ei]:
+                exp_peak_eq[ei] = exp_eq[ei]
+            new_dd = max(0.0, 1.0 - exp_eq[ei] / max(exp_peak_eq[ei], 1e-9))
+            dd_inc = max(0.0, new_dd - exp_dd[ei])
+            exp_dd[ei] = new_dd
+            util = r_e - 0.35 * dd_inc
+            log_w[ei] += eta_t * max(-0.08, min(0.08, util))
+
+            entered = (exp_w[ei] <= 1e-6) & (nw_exp[ei] > 1e-6)
+            exp_peak_c[ei] = np.where(entered, C[t], np.where(nw_exp[ei] > 1e-6, exp_peak_c[ei], 0.0))
+            exp_held[ei] = np.where(nw_exp[ei] > 1e-6, exp_held[ei] + 1, 0)
+            exp_since[ei] = np.where(nw_exp[ei] > 1e-6, 10_000, exp_since[ei] + 1)
+            exp_w[ei] = nw_exp[ei]
+
+        log_w -= np.max(log_w)
+        p_tilde = np.exp(log_w)
+        p_tilde /= max(float(np.sum(p_tilde)), 1e-12)
+        pi = (1.0 - alpha_share) * p_tilde + (alpha_share / E)
+        w_live = nw_live
+
+    out = _metrics_from_bar_returns(bar_rets, bar_exps, sched, total_turn, total_cost_bps, {})
+    out["avg_expert_weights"] = [round(float(x / max(n_steps, 1)), 3) for x in pi_sum]
+    out["avg_step_depth"] = round(float(depth_sum / max(n_steps, 1)), 2)
+    return out
 
 
 def run_btc_buy_and_hold(
@@ -2053,7 +2415,8 @@ def main() -> int:
         "baseline_a_inv_vol_25": [],
         "baseline_b_btc_bh": [],
         "baseline_c_frozen_dm": [],
-        "aras_core_v3": [],
+        "aras_core_v4_frozen": [],
+        "aras_core_v4_online": [],
     }
     comp_daily_rets: Dict[str, List[np.ndarray]] = {k: [] for k in comp_bar_rets}
     comp_exps: Dict[str, List[np.ndarray]] = {k: [] for k in comp_bar_rets}
@@ -2146,25 +2509,34 @@ def main() -> int:
         r_a = run_cost_aware_backtest(panel, None, y_start, y_end, algo_base_a, use_neural_heads=False)
         r_b = run_btc_buy_and_hold(panel, y_start, y_end)
         r_c = run_cost_aware_backtest(panel, None, y_start, y_end, algo_base_c, use_neural_heads=False)
-        r_v3 = run_cost_aware_backtest(panel, preds, y_start, y_end, active_algo, use_neural_heads=True)
+        r_v4_frozen = run_cost_aware_backtest(panel, preds, y_start, y_end, active_algo, use_neural_heads=True)
+        r_v4_online = run_online_stepjepa_meta_backtest(panel, preds, y_start, y_end, active_algo, fee_bps_rt=20.0)
 
         for key, res in [
             ("baseline_a_inv_vol_25", r_a),
             ("baseline_b_btc_bh", r_b),
             ("baseline_c_frozen_dm", r_c),
-            ("aras_core_v3", r_v3),
+            ("aras_core_v4_frozen", r_v4_frozen),
+            ("aras_core_v4_online", r_v4_online),
         ]:
             comp_bar_rets[key].append(res["bar_returns"])
             comp_daily_rets[key].append(res["daily_returns"])
             comp_exps[key].append(res["bar_exposures"])
             comp_costs[key] += float(res["total_cost_bps"])
 
-        # Exact paired daily sign-flip p-values vs Baselines A, B, C
-        n_d = min(len(r_v3["daily_returns"]), len(r_a["daily_returns"]), len(r_b["daily_returns"]), len(r_c["daily_returns"]))
+        # Exact paired daily sign-flip p-values of Online StepJEPA vs [BaseA, BaseB, BaseC, FrozenStepJEPA]
+        n_d = min(
+            len(r_v4_online["daily_returns"]),
+            len(r_v4_frozen["daily_returns"]),
+            len(r_a["daily_returns"]),
+            len(r_b["daily_returns"]),
+            len(r_c["daily_returns"]),
+        )
         p_raw_vs = [
-            paired_sign_flip_p(r_v3["daily_returns"][:n_d] - r_a["daily_returns"][:n_d], 101 + year),
-            paired_sign_flip_p(r_v3["daily_returns"][:n_d] - r_b["daily_returns"][:n_d], 202 + year),
-            paired_sign_flip_p(r_v3["daily_returns"][:n_d] - r_c["daily_returns"][:n_d], 303 + year),
+            paired_sign_flip_p(r_v4_online["daily_returns"][:n_d] - r_a["daily_returns"][:n_d], 101 + year),
+            paired_sign_flip_p(r_v4_online["daily_returns"][:n_d] - r_b["daily_returns"][:n_d], 202 + year),
+            paired_sign_flip_p(r_v4_online["daily_returns"][:n_d] - r_c["daily_returns"][:n_d], 303 + year),
+            paired_sign_flip_p(r_v4_online["daily_returns"][:n_d] - r_v4_frozen["daily_returns"][:n_d], 404 + year),
         ]
         p_holm_vs = holm_bonferroni(p_raw_vs)
 
@@ -2177,18 +2549,20 @@ def main() -> int:
             "hazard_7d_auc": round(auc7d, 4),
             "hazard_7d_brier": round(b7d, 4),
             "cont_7d_auc": round(auc_ct, 4),
+            "avg_step_depth": r_v4_online["avg_step_depth"],
+            "avg_expert_weights": r_v4_online["avg_expert_weights"],
             "baseline_a_inv_vol_25": summarize_metrics(r_a),
             "baseline_b_btc_bh": summarize_metrics(r_b),
             "baseline_c_frozen_dm": summarize_metrics(r_c),
-            "aras_core_v3": summarize_metrics(r_v3),
-            "p_holm_v3_vs_ABC": [round(p, 4) for p in p_holm_vs],
+            "aras_core_v4_frozen": summarize_metrics(r_v4_frozen),
+            "aras_core_v4_online": summarize_metrics(r_v4_online),
+            "p_holm_online_vs_ABCF": [round(p, 4) for p in p_holm_vs],
         }
         print(
-            f"  [{yr_key}] AUC(24h={auc24:.3f}, 7d={auc7d:.3f}, cont7d={auc_ct:.3f}) | "
-            f"BaseA={r_a['total_return']*100:+.1f}% (DD {r_a['max_drawdown']*100:.1f}%) | "
-            f"BTC={r_b['total_return']*100:+.1f}% (DD {r_b['max_drawdown']*100:.1f}%) | "
-            f"BaseC(DM)={r_c['total_return']*100:+.1f}% (DD {r_c['max_drawdown']*100:.1f}%, Sh {r_c['sharpe']:.2f}) | "
-            f"ArasV3={r_v3['total_return']*100:+.1f}% (DD {r_v3['max_drawdown']*100:.1f}%, Sh {r_v3['sharpe']:.2f}, Exp {r_v3['avg_exposure']*100:.0f}%, Cost {r_v3['total_cost_bps']:.0f}bps)"
+            f"  [{yr_key}] AUC(24h={auc24:.3f}, 7d={auc7d:.3f}, cont={auc_ct:.3f}, depth={r_v4_online['avg_step_depth']:.2f}) | "
+            f"BaseC={r_c['total_return']*100:+.1f}% (DD {r_c['max_drawdown']*100:.1f}%, Sh {r_c['sharpe']:.2f}) | "
+            f"V4_Frozen={r_v4_frozen['total_return']*100:+.1f}% (DD {r_v4_frozen['max_drawdown']*100:.1f}%, Sh {r_v4_frozen['sharpe']:.2f}) | "
+            f"V4_Online={r_v4_online['total_return']*100:+.1f}% (DD {r_v4_online['max_drawdown']*100:.1f}%, Sh {r_v4_online['sharpe']:.2f}, Exp {r_v4_online['avg_exposure']*100:.0f}%, pi={r_v4_online['avg_expert_weights']})"
         )
 
     # Full multi-year compounded OOS summary
@@ -2199,15 +2573,17 @@ def main() -> int:
         m = _metrics_from_bar_returns(br, ex, np.zeros((0, 0)), 0.0, comp_costs[key], {})
         comp_summary[key] = summarize_metrics(m)
 
-    d_v3 = np.concatenate(comp_daily_rets["aras_core_v3"])
+    d_on = np.concatenate(comp_daily_rets["aras_core_v4_online"])
+    d_fr = np.concatenate(comp_daily_rets["aras_core_v4_frozen"])
     d_a = np.concatenate(comp_daily_rets["baseline_a_inv_vol_25"])
     d_b = np.concatenate(comp_daily_rets["baseline_b_btc_bh"])
     d_c = np.concatenate(comp_daily_rets["baseline_c_frozen_dm"])
-    n_all = min(len(d_v3), len(d_a), len(d_b), len(d_c))
+    n_all = min(len(d_on), len(d_fr), len(d_a), len(d_b), len(d_c))
     p_comp_holm = holm_bonferroni([
-        paired_sign_flip_p(d_v3[:n_all] - d_a[:n_all], 901),
-        paired_sign_flip_p(d_v3[:n_all] - d_b[:n_all], 902),
-        paired_sign_flip_p(d_v3[:n_all] - d_c[:n_all], 903),
+        paired_sign_flip_p(d_on[:n_all] - d_a[:n_all], 901),
+        paired_sign_flip_p(d_on[:n_all] - d_b[:n_all], 902),
+        paired_sign_flip_p(d_on[:n_all] - d_c[:n_all], 903),
+        paired_sign_flip_p(d_on[:n_all] - d_fr[:n_all], 904),
     ])
 
     exported_bytes = 0
