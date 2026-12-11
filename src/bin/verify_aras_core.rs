@@ -46,9 +46,12 @@ fn main() {
         }
     };
     println!(
-        "OK ARASCOR1 verified: bytes={} params={} gen={} trained={} samples={} vicreg={:.4} brier24={:.4} val_sharpe={:.3} lambda_dd={:.2} tau_tilt={:.2} band={:.3} fallback={} sample_p_dd24={:.4} sample_q50_24h={:.5}",
+        "OK ARASCOR1 v{} verified: bytes={} params={} d_in={} d_latent={} gen={} trained={} samples={} vicreg={:.4} brier24={:.4} val_sharpe={:.3} lambda_dd={:.2} top_k={} trend_floor={:.2} cadence={}h band={:.3} fallback={} sample_p_dd24={:.4} sample_p_dd7d={:.4} sample_p_cont={:.4} sample_q50_7d={:.5}",
+        w.model_version,
         raw.len(),
         w.param_count(),
+        w.cfg.d_in,
+        w.cfg.d_latent,
         w.generation,
         w.is_trained,
         w.trained_samples,
@@ -56,10 +59,14 @@ fn main() {
         w.val_brier_dd24,
         w.val_sharpe,
         w.algorithm.lambda_dd,
-        w.algorithm.tau_tilt,
+        w.algorithm.top_k,
+        w.algorithm.trend_floor,
+        w.algorithm.rebalance_cadence_h,
         w.algorithm.rebalance_band,
         used_fallback,
         pred.drawdown_hazard.p_dd_24h,
-        pred.quantiles.q50_24h
+        pred.drawdown_hazard.p_dd_7d,
+        pred.trend_continuation_prob,
+        pred.quantiles.q50_7d
     );
 }

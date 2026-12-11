@@ -46,17 +46,36 @@ pub const F_BTC_DRAWDOWN: usize = 17;
 pub const F_BTC_VOL_OF_VOL: usize = 18;
 pub const F_HOW_SIN: usize = 19;
 pub const F_HOW_COS: usize = 20;
-pub const F_MANAGED_WEIGHT: usize = 21;
-pub const F_BARS_HELD: usize = 22;
-pub const F_UNREALIZED_PNL_SIGMA: usize = 23;
+// Multi-horizon macro trend, slow-bleed drawdown, vol-regime & cross-sectional momentum (v3)
+pub const F_RET_7D: usize = 21;
+pub const F_RET_14D: usize = 22;
+pub const F_RET_30D: usize = 23;
+pub const F_TSMOM_7D: usize = 24;
+pub const F_TSMOM_14D: usize = 25;
+pub const F_TSMOM_30D: usize = 26;
+pub const F_SYM_DD_30D: usize = 27;
+pub const F_SYM_DD_DUR_30D: usize = 28;
+pub const F_BTC_DD_DUR_30D: usize = 29;
+pub const F_BREADTH_POS_7D: usize = 30;
+pub const F_VOL_REGIME_RATIO: usize = 31;
+pub const F_XS_RANK_7D: usize = 32;
+pub const F_XS_RANK_30D: usize = 33;
+pub const F_XS_EXCESS_7D: usize = 34;
+pub const F_XS_EXCESS_30D: usize = 35;
+pub const F_MANAGED_WEIGHT: usize = 36;
+pub const F_BARS_HELD: usize = 37;
+pub const F_UNREALIZED_PNL_SIGMA: usize = 38;
 
 /// Total number of raw features per symbol row.
-pub const N_RAW: usize = 24;
-/// Features consumed by the Aras Core model. Holding context (`21..24`) is portfolio-dependent and
-/// does not exist in historical training samples, so it is excluded from the model input to avoid
-/// train/serve skew; it is still emitted for the allocation layer and diagnostics.
-pub const N_MODEL: usize = 21;
-/// Features `0..N_ZSCORED` are rolling z-scored against their own trailing history.
+pub const N_RAW: usize = 39;
+/// Features consumed by the Aras Core v3 model (`0..36`). Holding context (`36..39`) is
+/// portfolio-dependent and excluded from the model input to avoid train/serve skew.
+pub const N_MODEL: usize = 36;
+/// Legacy v1/v2 model input width (`0..21`) retained for backward-compatible checkpoints.
+pub const N_MODEL_V1: usize = 21;
+/// Features `0..N_ZSCORED` plus `21..24` (`ret_7d`, `ret_14d`, `ret_30d`) are rolling z-scored;
+/// macro TSMOM, drawdown depth/duration, breadth, vol-ratio, and XS ranks/excess are already
+/// dimensionless & scale-free so they preserve absolute bear-vs-bull sign across multi-month regimes.
 pub const N_ZSCORED: usize = 19;
 
 pub const FEATURE_NAMES: [&str; N_RAW] = [
@@ -81,6 +100,21 @@ pub const FEATURE_NAMES: [&str; N_RAW] = [
     "btc_vol_of_vol",
     "hour_of_week_sin",
     "hour_of_week_cos",
+    "ret_7d",
+    "ret_14d",
+    "ret_30d",
+    "tsmom_7d",
+    "tsmom_14d",
+    "tsmom_30d",
+    "sym_dd_30d",
+    "sym_dd_dur_30d",
+    "btc_dd_dur_30d",
+    "breadth_pos_7d",
+    "vol_regime_ratio",
+    "xs_rank_ret_7d",
+    "xs_rank_ret_30d",
+    "xs_excess_7d",
+    "xs_excess_30d",
     "managed_weight",
     "bars_held_log1p",
     "unrealized_pnl_sigma",
@@ -127,26 +161,43 @@ pub struct HoldingContext {
     pub unrealized_pnl_sigma: f64,
 }
 
-/// One emitted feature row: raw values and their causal rolling z-scores.
+/// One emitted feature row: raw values, causal rolling z-scores, and smooth 30d Parkinson vol.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SymbolFeatureRow {
     pub open_time_ms: i64,
     pub raw: [f64; N_RAW],
     pub z: [f64; N_RAW],
+    pub vol_30d: f64,
 }
 
 impl SymbolFeatureRow {
-    /// Model input vector (z-scored market features, holding context excluded).
+    /// Model input vector (36-dim z-scored & scale-free market features, holding context excluded).
     pub fn model_input(&self) -> [f64; N_MODEL] {
         let mut out = [0.0; N_MODEL];
         out.copy_from_slice(&self.z[..N_MODEL]);
         out
     }
 
+    /// Legacy 21-dim model input prefix for backward-compatible v1/v2 checkpoints.
+    pub fn model_input_v1(&self) -> [f64; N_MODEL_V1] {
+        let mut out = [0.0; N_MODEL_V1];
+        out.copy_from_slice(&self.z[..N_MODEL_V1]);
+        out
+    }
+
+    /// Slice of `d_in` model features (`N_MODEL_V1 = 21` or `N_MODEL = 36`), zero-padded if larger.
+    pub fn model_input_sized(&self, d_in: usize) -> Vec<f64> {
+        let mut out = vec![0.0; d_in];
+        let k = d_in.min(N_MODEL);
+        out[..k].copy_from_slice(&self.z[..k]);
+        out
+    }
+
     /// Full vector (raw ++ z) used by the causality test for an exhaustive comparison.
     pub fn full_vector(&self) -> Vec<f64> {
-        let mut v = Vec::with_capacity(2 * N_RAW + 1);
+        let mut v = Vec::with_capacity(2 * N_RAW + 2);
         v.push(self.open_time_ms as f64);
+        v.push(self.vol_30d);
         v.extend_from_slice(&self.raw);
         v.extend_from_slice(&self.z);
         v
@@ -271,6 +322,14 @@ impl RollingMax {
     fn max(&self) -> f64 {
         self.dq.front().map(|&(_, v)| v).unwrap_or(0.0)
     }
+
+    /// Number of bars elapsed since the current rolling peak was recorded (`0` if peak is current bar).
+    fn bars_since_peak(&self) -> u64 {
+        match self.dq.front() {
+            Some(&(peak_i, _)) if self.idx > peak_i => (self.idx - 1).saturating_sub(peak_i),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +337,8 @@ struct SymbolState {
     closes: VecDeque<f64>,
     park24: RollingStat,
     park72: RollingStat,
+    park168: RollingStat,
+    park720: RollingStat,
     gk24: RollingStat,
     gk72: RollingStat,
     ar: RollingStat,
@@ -289,16 +350,20 @@ struct SymbolState {
     peak: RollingMax,
     vol24_hist: RollingStat,
     zstats: Vec<RollingStat>,
+    macro_ret_zstats: [RollingStat; 3],
     prev: Option<Bar>,
     n_bars: usize,
 }
 
 impl SymbolState {
     fn new(cfg: &FeatureConfig) -> Self {
+        let close_cap = cfg.peak_window.max(720).max(cfg.ma_long).max(MIN_HISTORY_BARS) + 2;
         Self {
-            closes: VecDeque::with_capacity(cfg.ma_long.max(MIN_HISTORY_BARS) + 2),
+            closes: VecDeque::with_capacity(close_cap),
             park24: RollingStat::new(24),
             park72: RollingStat::new(72),
+            park168: RollingStat::new(168),
+            park720: RollingStat::new(720),
             gk24: RollingStat::new(24),
             gk72: RollingStat::new(72),
             ar: RollingStat::new(cfg.spread_window),
@@ -310,6 +375,11 @@ impl SymbolState {
             peak: RollingMax::new(cfg.peak_window),
             vol24_hist: RollingStat::new(cfg.vol_of_vol_window),
             zstats: (0..N_ZSCORED).map(|_| RollingStat::new(cfg.z_window)).collect(),
+            macro_ret_zstats: [
+                RollingStat::new(cfg.z_window),
+                RollingStat::new(cfg.z_window),
+                RollingStat::new(cfg.z_window),
+            ],
             prev: None,
             n_bars: 0,
         }
@@ -329,6 +399,24 @@ impl SymbolState {
         }
     }
 
+    /// Causal log-return using `min(lag, available_bars - 1)` so macro trend features warm up
+    /// smoothly between `MIN_HISTORY_BARS` (73) and 720 bars without ever looking ahead.
+    /// Returns `(log_return, effective_lag)`.
+    fn log_ret_available(&self, lag: usize) -> (f64, usize) {
+        let n = self.closes.len();
+        if n < 2 {
+            return (0.0, 1);
+        }
+        let eff = lag.min(n - 1).max(1);
+        let now = self.closes[n - 1];
+        let then = self.closes[n - 1 - eff];
+        if now > 0.0 && then > 0.0 {
+            ((now / then).ln(), eff)
+        } else {
+            (0.0, eff)
+        }
+    }
+
     fn update(&mut self, b: &Bar, cfg: &FeatureConfig) {
         let o = b.open.max(f64::MIN_POSITIVE);
         let h = b.high.max(f64::MIN_POSITIVE);
@@ -340,6 +428,8 @@ impl SymbolState {
         let gk_term = 0.5 * hl * hl - (2.0 * std::f64::consts::LN_2 - 1.0) * co * co;
         self.park24.push(park_term);
         self.park72.push(park_term);
+        self.park168.push(park_term);
+        self.park720.push(park_term);
         self.gk24.push(gk_term);
         self.gk72.push(gk_term);
         // Causal Abdi-Ranaldo (2017): s^2 = 4 (c_{t-1} - eta_{t-1}) (c_{t-1} - eta_t), using only the
@@ -361,7 +451,7 @@ impl SymbolState {
             self.down_vol.push(b.volume.max(0.0));
         }
         self.closes.push_back(c);
-        let keep = cfg.ma_long.max(MIN_HISTORY_BARS) + 1;
+        let keep = cfg.peak_window.max(720).max(cfg.ma_long).max(MIN_HISTORY_BARS) + 1;
         while self.closes.len() > keep {
             self.closes.pop_front();
         }
@@ -450,6 +540,12 @@ impl CausalFeatureExtractor {
         // Cross-sectional context (only symbols active at this timestamp participate).
         let ret24: Vec<f64> = self.states.iter().map(|s| s.log_ret(24)).collect();
         let ret72: Vec<f64> = self.states.iter().map(|s| s.log_ret(72)).collect();
+        let ret7d_pair: Vec<(f64, usize)> = self.states.iter().map(|s| s.log_ret_available(168)).collect();
+        let ret14d_pair: Vec<(f64, usize)> = self.states.iter().map(|s| s.log_ret_available(336)).collect();
+        let ret30d_pair: Vec<(f64, usize)> = self.states.iter().map(|s| s.log_ret_available(720)).collect();
+        let ret7d: Vec<f64> = ret7d_pair.iter().map(|&(r, _)| r).collect();
+        let ret30d: Vec<f64> = ret30d_pair.iter().map(|&(r, _)| r).collect();
+
         let btc_active = self.btc_idx.filter(|&i| active[i]);
         let eth_active = self.eth_idx.filter(|&i| active[i]);
         let btc24 = btc_active.map(|i| ret24[i]);
@@ -460,6 +556,7 @@ impl CausalFeatureExtractor {
         let mut above100 = 0usize;
         let mut n_ma20 = 0usize;
         let mut n_ma100 = 0usize;
+        let mut pos_7d = 0usize;
         for i in 0..n {
             if !active[i] {
                 continue;
@@ -478,11 +575,14 @@ impl CausalFeatureExtractor {
                     above100 += 1;
                 }
             }
+            if ret7d[i] > 0.0 {
+                pos_7d += 1;
+            }
         }
         let breadth20 = if n_ma20 > 0 { above20 as f64 / n_ma20 as f64 } else { 0.5 };
         let breadth100 = if n_ma100 > 0 { above100 as f64 / n_ma100 as f64 } else { 0.5 };
 
-        let (btc_dd, btc_vov, btc_dd_sigma) = match btc_active {
+        let (btc_dd, btc_vov, btc_dd_sigma, btc_dd_dur_30d) = match btc_active {
             Some(i) => {
                 let st = &self.states[i];
                 let c = st.closes.back().copied().unwrap_or(0.0);
@@ -491,23 +591,50 @@ impl CausalFeatureExtractor {
                 let vov = st.vol24_hist.std();
                 let daily_vol = st.park_vol(&st.park24) * 24f64.sqrt();
                 let dd_sigma = if daily_vol > 1e-12 { dd / daily_vol } else { 0.0 };
-                (dd, vov, dd_sigma)
+                let dur = (st.peak.bars_since_peak() as f64 / cfg.peak_window.max(1) as f64).clamp(0.0, 1.0);
+                (dd, vov, dd_sigma, dur)
             }
-            None => (0.0, 0.0, 0.0),
+            None => (0.0, 0.0, 0.0, 0.0),
         };
 
-        // Cross-sectional rank of 24h return among active symbols, mapped to [-1, 1].
+        // Cross-sectional ranks (24h, 7d, 30d) & cross-sectional medians among active symbols.
         let act_idx: Vec<usize> = (0..n).filter(|&i| active[i]).collect();
-        let mut xs_rank = vec![0.0; n];
-        if act_idx.len() > 1 {
-            for &i in &act_idx {
-                let below = act_idx
-                    .iter()
-                    .filter(|&&j| ret24[j] < ret24[i] || (ret24[j] == ret24[i] && j < i))
-                    .count();
-                xs_rank[i] = 2.0 * below as f64 / (act_idx.len() - 1) as f64 - 1.0;
+        let breadth_pos_7d = if !act_idx.is_empty() {
+            pos_7d as f64 / act_idx.len() as f64
+        } else {
+            0.5
+        };
+        let compute_xs_rank = |vals: &[f64]| -> Vec<f64> {
+            let mut out = vec![0.0; n];
+            if act_idx.len() > 1 {
+                for &i in &act_idx {
+                    let below = act_idx
+                        .iter()
+                        .filter(|&&j| vals[j] < vals[i] || (vals[j] == vals[i] && j < i))
+                        .count();
+                    out[i] = 2.0 * below as f64 / (act_idx.len() - 1) as f64 - 1.0;
+                }
             }
-        }
+            out
+        };
+        let compute_xs_median = |vals: &[f64]| -> f64 {
+            if act_idx.is_empty() {
+                return 0.0;
+            }
+            let mut v: Vec<f64> = act_idx.iter().map(|&i| vals[i]).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let m = v.len();
+            if m % 2 == 1 {
+                v[m / 2]
+            } else {
+                0.5 * (v[m / 2 - 1] + v[m / 2])
+            }
+        };
+        let xs_rank = compute_xs_rank(&ret24);
+        let xs_rank_7d = compute_xs_rank(&ret7d);
+        let xs_rank_30d = compute_xs_rank(&ret30d);
+        let med_ret_7d = compute_xs_median(&ret7d);
+        let med_ret_30d = compute_xs_median(&ret30d);
 
         let hour_of_week = ((time_ms.div_euclid(3_600_000) + 72).rem_euclid(168)) as f64;
         let ang = 2.0 * std::f64::consts::PI * hour_of_week / 168.0;
@@ -547,6 +674,38 @@ impl CausalFeatureExtractor {
             raw[F_BTC_VOL_OF_VOL] = btc_vov;
             raw[F_HOW_SIN] = how_sin;
             raw[F_HOW_COS] = how_cos;
+
+            // Multi-horizon macro trend, slow-bleed drawdown, vol-regime & XS momentum (v3)
+            let (r7, eff7) = ret7d_pair[i];
+            let (r14, eff14) = ret14d_pair[i];
+            let (r30, eff30) = ret30d_pair[i];
+            let vol7d = st.park_vol(&st.park168).max(1e-4);
+            let vol30d = st.park_vol(&st.park720).max(1e-4);
+            let denom7 = (vol7d * (eff7 as f64).sqrt()).max(1e-4);
+            let denom14 = (vol30d * (eff14 as f64).sqrt()).max(1e-4);
+            let denom30 = (vol30d * (eff30 as f64).sqrt()).max(1e-4);
+            let c_now = st.closes.back().copied().unwrap_or(0.0);
+            let pk_sym = st.peak.max();
+            let sym_dd = if pk_sym > 0.0 { (c_now / pk_sym - 1.0).clamp(-1.0, 0.0) } else { 0.0 };
+            let sym_dd_dur = (st.peak.bars_since_peak() as f64 / cfg.peak_window.max(1) as f64).clamp(0.0, 1.0);
+            let vol_ratio = ((vol7d + 1e-6) / (vol30d + 1e-6)).ln().clamp(-3.0, 3.0);
+
+            raw[F_RET_7D] = r7;
+            raw[F_RET_14D] = r14;
+            raw[F_RET_30D] = r30;
+            raw[F_TSMOM_7D] = (r7 / denom7).clamp(-6.0, 6.0);
+            raw[F_TSMOM_14D] = (r14 / denom14).clamp(-6.0, 6.0);
+            raw[F_TSMOM_30D] = (r30 / denom30).clamp(-6.0, 6.0);
+            raw[F_SYM_DD_30D] = sym_dd;
+            raw[F_SYM_DD_DUR_30D] = sym_dd_dur;
+            raw[F_BTC_DD_DUR_30D] = btc_dd_dur_30d;
+            raw[F_BREADTH_POS_7D] = breadth_pos_7d;
+            raw[F_VOL_REGIME_RATIO] = vol_ratio;
+            raw[F_XS_RANK_7D] = xs_rank_7d[i];
+            raw[F_XS_RANK_30D] = xs_rank_30d[i];
+            raw[F_XS_EXCESS_7D] = ((r7 - med_ret_7d) / denom7).clamp(-6.0, 6.0);
+            raw[F_XS_EXCESS_30D] = ((r30 - med_ret_30d) / denom30).clamp(-6.0, 6.0);
+
             let hc = holding.get(i).copied().unwrap_or_default();
             raw[F_MANAGED_WEIGHT] = hc.managed_weight;
             raw[F_BARS_HELD] = hc.bars_held.max(0.0).ln_1p();
@@ -567,14 +726,31 @@ impl CausalFeatureExtractor {
                     0.0
                 };
             }
-            // Cross-sectional rank and calendar features are already scale-free.
+            // Rolling z-score raw multi-horizon log-returns (`ret_7d`, `ret_14d`, `ret_30d`).
+            for (j, &idx_f) in [F_RET_7D, F_RET_14D, F_RET_30D].iter().enumerate() {
+                let zs = &mut st.macro_ret_zstats[j];
+                zs.push(raw[idx_f]);
+                let sd = zs.std();
+                z[idx_f] = if zs.len() >= cfg.z_min_samples && sd > 1e-12 {
+                    ((raw[idx_f] - zs.mean()) / sd).clamp(-cfg.z_clip, cfg.z_clip)
+                } else {
+                    0.0
+                };
+            }
+            // Cross-sectional ranks, calendar features, TSMOM, drawdown depth/duration, breadth &
+            // vol-regime ratio are already scale-free (preserving absolute bull-vs-bear sign).
             z[F_XS_RANK_24H] = raw[F_XS_RANK_24H];
             z[F_HOW_SIN] = how_sin;
             z[F_HOW_COS] = how_cos;
+            z[F_SYM_DD_30D] = (raw[F_SYM_DD_30D] * 3.0).clamp(-3.0, 0.0);
+            z[F_SYM_DD_DUR_30D] = 2.0 * raw[F_SYM_DD_DUR_30D] - 1.0;
+            z[F_BTC_DD_DUR_30D] = 2.0 * raw[F_BTC_DD_DUR_30D] - 1.0;
+            z[F_BREADTH_POS_7D] = 2.0 * raw[F_BREADTH_POS_7D] - 1.0;
             rows[i] = Some(SymbolFeatureRow {
                 open_time_ms: time_ms,
                 raw,
                 z,
+                vol_30d: vol30d,
             });
         }
         Ok(StepOutput {
@@ -770,5 +946,47 @@ mod tests {
         assert!(ex.step(10, &[Some(b)], &[]).is_ok());
         assert!(ex.step(10, &[Some(b)], &[]).is_err());
         assert!(ex.step(20, &[Some(b), Some(b)], &[]).is_err());
+    }
+
+    #[test]
+    fn slow_bleed_bear_preserves_negative_tsmom_and_drawdown_duration() {
+        let syms = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+        let mut ex = CausalFeatureExtractor::new(&syms, FeatureConfig::default());
+        let t0 = 1_700_000_000_000i64;
+        let mut px = [100.0, 50.0];
+        let mut last_row = None;
+        // 1500 hours (~62 days) of -0.05%/hr steady slow-bleed bear market
+        for t in 0..1500 {
+            let mut bars = Vec::with_capacity(2);
+            for p in &mut px {
+                let o = *p;
+                let c = o * 0.9995;
+                let h = o * 1.001;
+                let l = c * 0.999;
+                *p = c;
+                bars.push(Some(Bar {
+                    open_time_ms: t0 + t as i64 * 3_600_000,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    volume: 1000.0,
+                }));
+            }
+            if let Ok(out) = ex.step(t0 + t as i64 * 3_600_000, &bars, &[]) {
+                if let Some(r) = out.rows[0] {
+                    last_row = Some(r);
+                }
+            }
+        }
+        let r = match last_row {
+            Some(r) => r,
+            None => panic!("expected emitted feature row"),
+        };
+        assert!(r.z[F_TSMOM_7D] < -1.0, "expected negative tsmom_7d, got {}", r.z[F_TSMOM_7D]);
+        assert!(r.z[F_TSMOM_30D] < -1.0, "expected negative tsmom_30d, got {}", r.z[F_TSMOM_30D]);
+        assert!(r.raw[F_SYM_DD_30D] < -0.20, "expected deep sym_dd_30d, got {}", r.raw[F_SYM_DD_30D]);
+        assert!(r.raw[F_SYM_DD_DUR_30D] > 0.90, "expected long drawdown duration, got {}", r.raw[F_SYM_DD_DUR_30D]);
+        assert!(r.raw[F_BREADTH_POS_7D] < 0.01, "expected zero positive breadth, got {}", r.raw[F_BREADTH_POS_7D]);
     }
 }

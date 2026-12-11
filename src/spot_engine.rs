@@ -3079,12 +3079,15 @@ mod tests {
             bars_by_sym.insert((*sym).to_string(), v);
         }
 
-        // Load real embedded trained weights (9,713 params) and ensure positive q50 for deterministic cap check.
+        // Load real embedded trained v3 weights (24,022 params) and ensure positive q50/trend for deterministic cap check.
         let mut weights = load_embedded_aras_core().expect("embedded aras-core-v1.bin must decode");
         assert!(weights.is_trained);
-        assert_eq!(weights.param_count(), 9713);
+        assert_eq!(weights.model_version, 3);
+        assert_eq!(weights.param_count(), 24022);
         weights.quantile_b[4] = 0.04;
+        weights.quantile_b[10] = 0.06;
         weights.dd_hazard_b[1] = -2.2;
+        weights.dd_hazard_b[3] = -2.2;
 
         let mut eng = ArasCoreEngine::from_weights(weights.clone(), None, None, false);
 
