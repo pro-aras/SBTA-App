@@ -4706,6 +4706,51 @@ html[data-theme="light"] .notif-badge {
   gap: 8px;
   min-width: 0;
 }
+.notif-item-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.notif-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--c-ink-3);
+  cursor: pointer;
+  padding: 0;
+  transition: background 140ms var(--e-std), color 140ms var(--e-std), border-color 140ms var(--e-std);
+}
+.notif-dismiss-btn:hover {
+  background: var(--c-surface-3);
+  border-color: var(--c-border);
+  color: var(--c-ink);
+}
+.notif-dismiss-btn:focus-visible {
+  outline: 2px solid var(--c-accent);
+  outline-offset: 1px;
+}
+.notif-dismiss-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.notif-dd-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.notif-item.is-archived {
+  opacity: 0.82;
+}
+.notif-item.is-archived:hover {
+  opacity: 1;
+}
 .notif-item-title {
   display: flex;
   align-items: flex-start;
@@ -5787,6 +5832,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <span class="pill pill-neutral" id="zakatEnvPill" hidden>Practice Only (Testnet)</span>
                 <span class="pill pill-neutral" id="zakatHawlPill">Day 1 of 354</span>
                 <span class="pill pill-neutral" id="zakatNisabPill">Silver 595g</span>
+                <button type="button" class="btn btn-sm btn-ghost" id="startNewHawlBtn" title="Reset Lunar Hawl Day 1 to today after reviewing Zakat">New Hawl</button>
               </div>
             </div>
             <div class="tg-status-banner sub-mb-8" id="zakatTestnetNote" hidden>
@@ -5832,6 +5878,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </div>
                 <button type="button" class="btn btn-sm" id="saveZakatRatesBtn">Save Rates</button>
               </div>
+              <div class="card-meta meta-2xs sub-mt-4" id="zakatRatesAsOf">Default reference rates shown. Confirm current local Gold and Silver prices before paying Zakat.</div>
               <div class="grid-2 sub-mt-8">
                 <div class="field">
                   <label for="stmtSilverRate">Silver Reference (AED / gram)</label>
@@ -8306,6 +8353,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
     return (app.state && Array.isArray(app.state.notifications)) ? app.state.notifications : [];
   }
 
+  function getArchivedNotificationsList() {
+    return (app.state && Array.isArray(app.state.archived_notifications)) ? app.state.archived_notifications : [];
+  }
+
   function highlightTargetElement(el) {
     if (!el) return;
     el.scrollIntoView({ behavior: reducedMotionQuery.matches ? 'auto' : 'smooth', block: 'center' });
@@ -8319,11 +8370,25 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const k = String(kind || '').trim().toLowerCase();
     const map = {
       auto_reconciled_sync_glitch: 'Auto-synced',
+      auto_reconciled_transient_bounce: 'Auto-healed',
+      auto_reconciled: 'Reconciled',
+      ip_whitelisted: 'IP whitelisted',
+      ip_reconciled: 'IP matched',
+      binance_sync_verified: 'Verified by sync',
+      shariah_cleared: 'Shariah cleared',
+      dismissed_by_user: 'Dismissed',
+      superseded: 'Superseded',
+      updated: 'Updated',
+      hawl_rolled: 'Hawl reset',
+      environment_switched: 'Network changed',
+      vault_key_updated: 'Key updated',
+      vault_key_verified: 'Key verified',
+      api_key_disconnected: 'Key removed',
       external_deposit: 'Deposit recorded',
       personal_card_spend: 'Card spend',
       cash_withdrawal: 'Withdrawal',
       external_transfer: 'Transfer',
-      dismiss_remind_later: 'Deferred'
+      dismiss_remind_later: 'Snoozed'
     };
     if (map[k]) return map[k];
     const clean = humanizeLabel(k || 'Resolved');
@@ -8446,33 +8511,40 @@ html[data-theme="light"] .mismatch-prompt-banner {
     return { key: 'overview', label: 'Overview', symbol: '' };
   }
 
+  function mapBackendNotif(n) {
+    const sev = String(n.severity || 'info').toLowerCase();
+    const kind = String(n.kind || '').toLowerCase();
+    const isImportant = Boolean(
+      n.requires_prompt ||
+      sev === 'warn' || sev === 'warning' || sev === 'danger' || sev === 'error' ||
+      kind.includes('ip_change') || kind.includes('shariah') || kind.includes('gap') ||
+      kind.includes('mismatch') || kind.includes('drawdown') || kind.includes('hawl')
+    );
+    return {
+      source: 'backend',
+      id: n.id,
+      kind: n.kind || '',
+      title: n.title || humanizeLabel(n.kind || 'Alert'),
+      message: n.message || '',
+      severity: sev,
+      created_utc: n.updated_utc || n.created_utc,
+      resolved_utc: n.resolved_utc || '',
+      ts_ms: Date.parse(n.updated_utc || n.created_utc || '') || 0,
+      read: Boolean(n.read),
+      resolved: Boolean(n.resolved),
+      archived: Boolean(n.archived),
+      resolution_kind: n.resolution_kind || '',
+      requires_prompt: Boolean(n.requires_prompt),
+      amount_usd: n.amount_usd || 0,
+      target: '',
+      category: isImportant ? 'important' : 'activity'
+    };
+  }
+
   function getMergedNotifications() {
-    const backend = getNotificationsList().map(n => {
-      const sev = String(n.severity || 'info').toLowerCase();
-      const kind = String(n.kind || '').toLowerCase();
-      const isImportant = Boolean(
-        n.requires_prompt ||
-        sev === 'warn' || sev === 'warning' || sev === 'danger' || sev === 'error' ||
-        kind.includes('ip_change') || kind.includes('shariah') || kind.includes('gap') || kind.includes('mismatch') || kind.includes('drawdown')
-      );
-      return {
-        source: 'backend',
-        id: n.id,
-        kind: n.kind || '',
-        title: n.title || humanizeLabel(n.kind || 'Alert'),
-        message: n.message || '',
-        severity: sev,
-        created_utc: n.created_utc,
-        ts_ms: Date.parse(n.created_utc || '') || 0,
-        read: Boolean(n.read),
-        resolved: Boolean(n.resolved),
-        resolution_kind: n.resolution_kind || '',
-        requires_prompt: Boolean(n.requires_prompt),
-        amount_usd: n.amount_usd || 0,
-        target: '',
-        category: isImportant ? 'important' : 'activity'
-      };
-    });
+    const backend = getNotificationsList()
+      .map(mapBackendNotif)
+      .filter(n => !n.archived && !n.resolved);
     const localItems = (localActivityFeed || []).map(it => ({
       source: 'local',
       id: it.id,
@@ -8481,21 +8553,22 @@ html[data-theme="light"] .mismatch-prompt-banner {
       message: it.message || '',
       severity: it.tone === 'neg' ? 'danger' : it.tone === 'warn' ? 'warn' : it.tone === 'pos' ? 'pos' : 'info',
       created_utc: it.created_utc,
+      resolved_utc: '',
       ts_ms: Number(it.ts_ms || 0),
       read: Boolean(it.read),
       resolved: false,
+      archived: false,
       resolution_kind: '',
       requires_prompt: false,
       amount_usd: 0,
       target: it.target || '',
       category: it.category === 'important' ? 'important' : 'activity'
     }));
-    // AI-prioritized sort: active unresolved important alerts first, then newest first
     const priorityRank = (item) => {
-      if (item.category === 'important' && !item.resolved && !item.read) {
+      if (item.category === 'important' && !item.read) {
         return (item.severity === 'danger' || item.severity === 'error' || item.requires_prompt) ? 3 : 2;
       }
-      if (item.category === 'important' && !item.resolved) return 1;
+      if (item.category === 'important') return 1;
       return 0;
     };
     return [...backend, ...localItems].sort((a, b) => {
@@ -8505,15 +8578,46 @@ html[data-theme="light"] .mismatch-prompt-banner {
     });
   }
 
+  function getHistoryNotifications() {
+    const archivedBackend = getArchivedNotificationsList().map(mapBackendNotif);
+    const resolvedActive = getNotificationsList().map(mapBackendNotif).filter(n => n.archived || n.resolved);
+    const seen = new Set();
+    const out = [];
+    for (const item of [...archivedBackend, ...resolvedActive]) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out.sort((a, b) => {
+      const ta = Date.parse(a.resolved_utc || a.created_utc || '') || 0;
+      const tb = Date.parse(b.resolved_utc || b.created_utc || '') || 0;
+      return tb - ta;
+    });
+  }
+
   function renderNotificationBadge() {
     const badge = $('#notifBadge');
     if (!badge) return;
     const all = getMergedNotifications();
-    // Strict important-only counter: routine settings/activity confirmations NEVER trigger a numeric popup badge
-    const unreadImportant = all.filter(n => n.category === 'important' && !n.read && !n.resolved).length;
+    const unreadImportant = all.filter(n => n.category === 'important' && !n.read && !n.resolved && !n.archived).length;
     badge.hidden = unreadImportant <= 0;
     badge.classList.remove('is-neutral');
     badge.textContent = unreadImportant > 99 ? '99+' : String(unreadImportant);
+  }
+
+  function applyNotifResponseToState(res) {
+    if (!app.state || !res) return;
+    if (res.state) {
+      app.state = res.state;
+      return;
+    }
+    if (Array.isArray(res.notifications)) app.state.notifications = res.notifications;
+    if (Array.isArray(res.archived_notifications)) app.state.archived_notifications = res.archived_notifications;
+    if (typeof res.unread_count === 'number') app.state.unread_notifications_count = res.unread_count;
+    if (typeof res.pending_unclassified_outflow_usd === 'number') app.state.pending_unclassified_outflow_usd = res.pending_unclassified_outflow_usd;
+    if (typeof res.pending_unclassified_inflow_usd === 'number') app.state.pending_unclassified_inflow_usd = res.pending_unclassified_inflow_usd;
+    if (res.ip_monitor) app.state.ip_monitor = res.ip_monitor;
+    if (res.aras_ambient) app.state.aras_ambient = res.aras_ambient;
   }
 
   async function resolveNotificationAction(notifId, resolutionKind, amountUsd) {
@@ -8526,19 +8630,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
         method: 'POST',
         body: JSON.stringify(payload)
       });
-      if (res.state) {
-        app.state = res.state;
-      } else if (app.state) {
-        if (Array.isArray(res.notifications)) app.state.notifications = res.notifications;
-        if (typeof res.unread_count === 'number') app.state.unread_notifications_count = res.unread_count;
-        if (typeof res.pending_unclassified_outflow_usd === 'number') app.state.pending_unclassified_outflow_usd = res.pending_unclassified_outflow_usd;
-        if (typeof res.pending_unclassified_inflow_usd === 'number') app.state.pending_unclassified_inflow_usd = res.pending_unclassified_inflow_usd;
-      }
+      applyNotifResponseToState(res);
       renderAll();
       if (notifPopover.open) renderNotifDropdownContent();
       const friendly = resolutionKind === 'dismiss_remind_later'
-        ? 'Okay, Pure Spot P&L stays protected and we will check back later'
-        : `Recorded as ${humanizeLabel(resolutionKind)}. Trading P&L stays protected.`;
+        ? 'Snoozed to History. Pure Spot P&L stays protected.'
+        : `Recorded as ${humanizeLabel(resolutionKind)} and moved to History.`;
       showToast(friendly, resolutionKind === 'dismiss_remind_later' ? 'neutral' : 'pos');
     } catch (e) {
       showToast(e.message, 'neg');
@@ -8552,13 +8649,46 @@ html[data-theme="light"] .mismatch-prompt-banner {
         method: 'POST',
         body: JSON.stringify(body)
       });
-      if (app.state) {
-        if (Array.isArray(res.notifications)) app.state.notifications = res.notifications;
-        if (typeof res.unread_count === 'number') app.state.unread_notifications_count = res.unread_count;
-      }
+      applyNotifResponseToState(res);
       renderNotificationBadge();
+      if (typeof renderAmbientInsights === 'function') renderAmbientInsights();
       if (notifPopover.open) renderNotifDropdownContent();
     } catch {}
+  }
+
+  async function dismissNotificationAction(idOrNull, mode = 'single') {
+    try {
+      const payload = { mode };
+      if (idOrNull !== null && idOrNull !== undefined) payload.id = Number(idOrNull);
+      const res = await apiJson('/api/notifications/dismiss', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      applyNotifResponseToState(res);
+      renderNotificationBadge();
+      if (typeof renderAmbientInsights === 'function') renderAmbientInsights();
+      if (notifPopover.open) renderNotifDropdownContent();
+      const reaction = res.aras_ambient && res.aras_ambient.ai_reaction;
+      if (mode !== 'single' && reaction) {
+        showToast(reaction, 'pos');
+      }
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
+  }
+
+  async function quickAcknowledgeIpFromNotif() {
+    try {
+      const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST' });
+      applyNotifResponseToState(res);
+      renderAll();
+      if (notifPopover.open) renderNotifDropdownContent();
+      const msg = (res.aras_ambient && res.aras_ambient.ai_reaction)
+        || 'Binance API whitelist update confirmed and IP alert cleared.';
+      showToast(msg, 'pos');
+    } catch (e) {
+      showToast(e.message, 'neg');
+    }
   }
 
   function buildMismatchResolveButtons(notif) {
@@ -8579,25 +8709,31 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function renderNotifDropdownContent() {
     if (!notifPopover.el) return;
     const prevScroll = notifPopover.el.querySelector('.notif-dd-list')?.scrollTop || 0;
-    const all = getMergedNotifications();
-    const importantList = all.filter(n => n.category === 'important');
-    const activityList = all.filter(n => n.category === 'activity');
-    const unreadImportant = importantList.filter(n => !n.read && !n.resolved).length;
-    const activeTab = notifPopover.activeTab || 'all';
-    const filtered = activeTab === 'important'
-      ? importantList
+    const activeAll = getMergedNotifications();
+    const activeAlerts = activeAll.filter(n => n.category === 'important');
+    const activityList = activeAll.filter(n => n.category === 'activity');
+    const historyList = getHistoryNotifications();
+    const unreadImportant = activeAlerts.filter(n => !n.read).length;
+    const readActiveCount = activeAlerts.filter(n => n.read && !n.requires_prompt).length;
+
+    const validTabs = ['active', 'activity', 'history'];
+    const activeTab = validTabs.includes(notifPopover.activeTab) ? notifPopover.activeTab : 'active';
+    const filtered = activeTab === 'active'
+      ? activeAlerts
       : activeTab === 'activity'
         ? activityList
-        : all;
+        : historyList;
 
     const amb = (app.state && app.state.aras_ambient) || {};
-    const leadAlert = importantList.find(n => !n.resolved && !n.read) || importantList.find(n => !n.resolved);
+    const leadAlert = activeAlerts.find(n => !n.read) || activeAlerts[0] || null;
     const leadTarget = leadAlert ? resolveNotificationTarget(leadAlert) : null;
-    const aiPriority = String(amb.notifications_priority || (unreadImportant > 0 ? 'action_needed' : 'calm')).toLowerCase();
-    const isActionNeeded = aiPriority === 'action_needed' || unreadImportant > 0;
+    const aiPriority = activeAlerts.length === 0
+      ? (String(amb.notifications_priority || 'calm').toLowerCase() === 'watch' ? 'watch' : 'calm')
+      : 'action_needed';
+    const isActionNeeded = aiPriority === 'action_needed';
     const aiSummary = cleanText(amb.notifications_summary || (
       leadAlert
-        ? `${leadAlert.title}. Open this alert to review and resolve it.`
+        ? `${leadAlert.title}. Open this alert to review or dismiss it.`
         : 'All exchange, Shariah, and balance guards are clear right now.'
     ));
     const aiActionTarget = amb.notifications_action_target || (leadTarget ? leadTarget.key : 'overview');
@@ -8606,41 +8742,53 @@ html[data-theme="light"] .mismatch-prompt-banner {
     const aiPillText = isActionNeeded ? 'Action Needed' : aiPriority === 'watch' ? 'Watching' : 'All Clear';
     const aiDotTone = isActionNeeded ? 'tone-warn' : aiPriority === 'watch' ? 'tone-info' : 'tone-pos';
 
-    const emptyCopy = activeTab === 'important'
-      ? 'No active alerts right now. IP changes, balance discrepancies, and Shariah compliance notices appear here.'
+    const emptyCopy = activeTab === 'active'
+      ? 'No active alerts. Handled and cleared items move automatically to History.'
       : activeTab === 'activity'
-        ? 'No recent settings or activity confirmations yet.'
-        : 'No notifications yet. Priority alerts and quiet activity confirmations appear here.';
+        ? 'No recent routine confirmations yet.'
+        : 'No archived or resolved alerts in History yet.';
 
     const chevronSvg = '<svg class="notif-item-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.5 4.5L13 10l-5.5 5.5"/></svg>';
+    const closeSvg = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9"/></svg>';
 
     const bodyHtml = !filtered.length
       ? `<div class="empty-state empty-m-12"><p>${emptyCopy}</p></div>`
-      : filtered.slice(0, 30).map((n, idx) => {
-          const sevDot = n.severity === 'warn' || n.severity === 'warning' ? 'warn' : n.severity === 'error' || n.severity === 'danger' ? 'neg' : n.severity === 'pos' || n.severity === 'success' ? 'pos' : '';
-          const showResolve = Boolean(n.source === 'backend' && n.requires_prompt && !n.resolved);
-          const isActivePriority = n.category === 'important' && !n.resolved && !n.read;
+      : filtered.slice(0, 35).map((n, idx) => {
+          const isHist = activeTab === 'history' || n.resolved || n.archived;
+          const sevDot = isHist
+            ? 'pos'
+            : (n.severity === 'warn' || n.severity === 'warning' ? 'warn' : n.severity === 'error' || n.severity === 'danger' ? 'neg' : n.severity === 'pos' || n.severity === 'success' ? 'pos' : '');
+          const showResolve = Boolean(!isHist && n.source === 'backend' && n.requires_prompt && !n.resolved);
+          const showQuickIpAck = Boolean(!isHist && n.source === 'backend' && String(n.kind || '').includes('public_ip_changed'));
+          const isActivePriority = !isHist && n.category === 'important' && !n.read;
           const isDanger = isActivePriority && (n.severity === 'danger' || n.severity === 'error');
           const dest = resolveNotificationTarget(n);
-          const statusPill = n.resolved
+          const statusPill = isHist
             ? `<span class="pill pill-pos pill-xs" title="${esc(humanizeLabel(n.resolution_kind || 'Resolved'))}">${esc(formatResolutionLabel(n.resolution_kind))}</span>`
             : n.category === 'important'
-              ? `<span class="pill ${isDanger ? 'pill-neg' : 'pill-warn'} pill-xs">${isActivePriority ? 'Priority' : 'Alert'}</span>`
+              ? `<span class="pill ${isDanger ? 'pill-neg' : (n.read ? 'pill-neutral' : 'pill-warn')} pill-xs">${isActivePriority ? 'Priority' : 'Read'}</span>`
               : '<span class="pill pill-neutral pill-xs">Activity</span>';
-          const actionRow = showResolve
-            ? `<div class="notif-item-actions">${buildMismatchResolveButtons(n)}</div>`
+          let actionRow = '';
+          if (showResolve) {
+            actionRow = `<div class="notif-item-actions">${buildMismatchResolveButtons(n)}</div>`;
+          } else if (showQuickIpAck) {
+            actionRow = `<div class="notif-item-actions"><button type="button" class="btn btn-sm btn-primary" data-notif-ack-ip="1">Mark Updated on Binance</button></div>`;
+          }
+          const dismissBtn = !isHist
+            ? `<button type="button" class="notif-dismiss-btn" data-notif-dismiss-id="${esc(String(n.id))}" data-notif-dismiss-src="${esc(n.source)}" title="Dismiss to History" aria-label="Dismiss notification">${closeSvg}</button>`
             : '';
+          const timeStamp = isHist && n.resolved_utc ? n.resolved_utc : n.created_utc;
           return `
-            <div class="notif-item ${(!n.read && !n.resolved && n.category === 'important') ? 'is-unread' : ''} ${isActivePriority ? 'is-priority' : ''} ${isDanger ? 'is-danger' : ''}" role="button" tabindex="0" data-notif-idx="${idx}" data-notif-id="${esc(String(n.id))}" data-notif-src="${esc(n.source)}" data-notif-target="${esc(dest.key)}" data-notif-sym="${esc(dest.symbol)}">
+            <div class="notif-item ${(!isHist && !n.read && n.category === 'important') ? 'is-unread' : ''} ${isActivePriority ? 'is-priority' : ''} ${isDanger ? 'is-danger' : ''} ${isHist ? 'is-archived' : ''}" role="button" tabindex="0" data-notif-idx="${idx}" data-notif-id="${esc(String(n.id))}" data-notif-src="${esc(n.source)}" data-notif-target="${esc(dest.key)}" data-notif-sym="${esc(dest.symbol)}" data-notif-hist="${isHist ? '1' : '0'}">
               <div class="notif-item-head">
                 <span class="notif-item-title"><span class="status-dot ${sevDot}" aria-hidden="true"></span><span>${esc(cleanText(n.title))}</span></span>
-                ${chevronSvg}
+                <span class="notif-item-head-actions">${dismissBtn}${chevronSvg}</span>
               </div>
               <div class="notif-item-msg">${esc(cleanText(n.message))}</div>
               <div class="notif-item-meta">
                 <div class="notif-item-pills">
                   ${statusPill}
-                  <span class="notif-item-time mono">${esc(fmtLocalTime(n.created_utc))}</span>
+                  <span class="notif-item-time mono">${esc(fmtLocalTime(timeStamp))}</span>
                 </div>
                 <span class="notif-item-go">${esc(dest.label)} &rarr;</span>
               </div>
@@ -8648,10 +8796,18 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>`;
         }).join('');
 
+    const headActionBtns = [];
+    if (unreadImportant > 0) {
+      headActionBtns.push('<button type="button" class="btn btn-sm btn-ghost" id="notifMarkAllReadBtn">Mark read</button>');
+    }
+    if (activeAlerts.length > 0 && (readActiveCount > 0 || activeAlerts.some(n => !n.requires_prompt))) {
+      headActionBtns.push(`<button type="button" class="btn btn-sm btn-ghost" id="notifClearHandledBtn">${readActiveCount > 0 ? 'Clear read' : 'Clear all'}</button>`);
+    }
+
     notifPopover.el.innerHTML = `
       <div class="notif-dd-head">
-        <span class="notif-dd-title">Notifications ${unreadImportant > 0 ? `<span class="pill pill-warn pill-xs">${unreadImportant} alert${unreadImportant === 1 ? '' : 's'}</span>` : ''}</span>
-        ${unreadImportant > 0 ? '<button type="button" class="btn btn-sm btn-ghost" id="notifMarkAllReadBtn">Mark read</button>' : '<span class="card-meta">All clear</span>'}
+        <span class="notif-dd-title">Notifications ${activeAlerts.length > 0 ? `<span class="pill ${unreadImportant > 0 ? 'pill-warn' : 'pill-neutral'} pill-xs">${activeAlerts.length} active</span>` : ''}</span>
+        <div class="notif-dd-head-actions">${headActionBtns.length ? headActionBtns.join('') : '<span class="card-meta">All clear</span>'}</div>
       </div>
       <div class="notif-ai-card ${isActionNeeded ? 'is-action' : ''}">
         <div class="notif-ai-head">
@@ -8661,19 +8817,19 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <div class="notif-ai-summary">${esc(aiSummary)}</div>
         ${isActionNeeded ? `
           <div class="notif-ai-foot">
-            <span class="card-meta meta-2xs">Guided directly to the alert</span>
+            <span class="card-meta meta-2xs">Synced with live exchange &amp; compliance guards</span>
             <button type="button" class="btn btn-sm btn-primary" id="notifAiLeadBtn" data-ai-target="${esc(aiActionTarget)}">${esc(aiActionLabel)} &rarr;</button>
           </div>` : ''}
       </div>
       <div class="notif-dd-tabs" role="tablist" aria-label="Notification categories">
-        <button type="button" class="notif-tab-btn ${activeTab === 'all' ? 'active' : ''}" data-notif-tab="all" role="tab" aria-selected="${activeTab === 'all'}"><span class="notif-tab-lbl">All</span><span class="notif-tab-cnt">${all.length}</span></button>
-        <button type="button" class="notif-tab-btn ${activeTab === 'important' ? 'active' : ''}" data-notif-tab="important" role="tab" aria-selected="${activeTab === 'important'}"><span class="notif-tab-lbl">Alerts</span><span class="notif-tab-cnt ${unreadImportant > 0 ? 'is-alert' : ''}">${importantList.length}</span></button>
+        <button type="button" class="notif-tab-btn ${activeTab === 'active' ? 'active' : ''}" data-notif-tab="active" role="tab" aria-selected="${activeTab === 'active'}"><span class="notif-tab-lbl">Active</span><span class="notif-tab-cnt ${unreadImportant > 0 ? 'is-alert' : ''}">${activeAlerts.length}</span></button>
         <button type="button" class="notif-tab-btn ${activeTab === 'activity' ? 'active' : ''}" data-notif-tab="activity" role="tab" aria-selected="${activeTab === 'activity'}"><span class="notif-tab-lbl">Activity</span><span class="notif-tab-cnt">${activityList.length}</span></button>
+        <button type="button" class="notif-tab-btn ${activeTab === 'history' ? 'active' : ''}" data-notif-tab="history" role="tab" aria-selected="${activeTab === 'history'}"><span class="notif-tab-lbl">History</span><span class="notif-tab-cnt">${historyList.length}</span></button>
       </div>
       <div class="notif-dd-list">${bodyHtml}</div>
-      ${localActivityFeed.length ? `
+      ${localActivityFeed.length && activeTab === 'activity' ? `
         <div class="notif-dd-foot">
-          <span class="card-meta meta-2xs">Routine updates stay quiet without badge popups</span>
+          <span class="card-meta meta-2xs">Routine confirmations stay quiet without badge popups</span>
           <button type="button" class="btn btn-sm btn-ghost" id="notifClearActivityBtn">Clear activity</button>
         </div>` : ''}`;
 
@@ -8689,7 +8845,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     $$('[data-notif-tab]', notifPopover.el).forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        notifPopover.activeTab = btn.dataset.notifTab || 'all';
+        notifPopover.activeTab = btn.dataset.notifTab || 'active';
         renderNotifDropdownContent();
       });
     });
@@ -8699,8 +8855,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
       localActivityFeed = localActivityFeed.map(it => ({ ...it, read: true }));
       saveActivityFeed(localActivityFeed);
       markNotificationsRead('all');
-      renderNotificationBadge();
-      renderNotifDropdownContent();
+    });
+
+    $('#notifClearHandledBtn', notifPopover.el)?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mode = readActiveCount > 0 ? 'read_and_resolved' : 'all';
+      dismissNotificationAction(null, mode);
     });
 
     $('#notifClearActivityBtn', notifPopover.el)?.addEventListener('click', (e) => {
@@ -8711,17 +8871,45 @@ html[data-theme="light"] .mismatch-prompt-banner {
       renderNotifDropdownContent();
     });
 
+    $$('[data-notif-dismiss-id]', notifPopover.el).forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const did = btn.dataset.notifDismissId;
+        const src = btn.dataset.notifDismissSrc;
+        if (src === 'local') {
+          localActivityFeed = localActivityFeed.filter(it => String(it.id) !== String(did));
+          saveActivityFeed(localActivityFeed);
+          renderNotificationBadge();
+          renderNotifDropdownContent();
+        } else {
+          btn.disabled = true;
+          dismissNotificationAction(did, 'single');
+        }
+      });
+    });
+
+    $$('[data-notif-ack-ip]', notifPopover.el).forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        btn.disabled = true;
+        await quickAcknowledgeIpFromNotif();
+      });
+    });
+
     const activateNotifRow = (rowEl) => {
       const nid = rowEl.dataset.notifId;
       const src = rowEl.dataset.notifSrc;
       const target = rowEl.dataset.notifTarget || 'overview';
       const sym = rowEl.dataset.notifSym || '';
-      if (src === 'backend' && nid) {
-        markNotificationsRead(nid);
-      } else if (src === 'local' && nid) {
-        localActivityFeed = localActivityFeed.map(it => String(it.id) === String(nid) ? { ...it, read: true } : it);
-        saveActivityFeed(localActivityFeed);
-        renderNotificationBadge();
+      const isHist = rowEl.dataset.notifHist === '1';
+      if (!isHist) {
+        if (src === 'backend' && nid) {
+          markNotificationsRead(nid);
+        } else if (src === 'local' && nid) {
+          localActivityFeed = localActivityFeed.map(it => String(it.id) === String(nid) ? { ...it, read: true } : it);
+          saveActivityFeed(localActivityFeed);
+          renderNotificationBadge();
+        }
       }
       navigateToCanonicalTarget(target, sym);
     };
@@ -9788,8 +9976,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
         btn.disabled = true;
         try {
           const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST', body: '{}' });
+          applyNotifResponseToState(res);
           await loadState();
-          showToast(res.detail || 'Marked public IP as updated in Binance API Management', 'pos');
+          showToast((res.aras_ambient && res.aras_ambient.ai_reaction) || res.detail || 'Marked public IP as updated in Binance API Management', 'pos');
         } catch (e) {
           showToast(e.message, 'neg');
           btn.disabled = false;
@@ -11179,6 +11368,30 @@ html[data-theme="light"] .mismatch-prompt-banner {
     if ($('#stmtGoldRate') && document.activeElement !== $('#stmtGoldRate') && Number.isFinite(goldVal) && goldVal > 0) {
       $('#stmtGoldRate').value = goldVal.toFixed(2);
     }
+    const ratesAsOf = $('#zakatRatesAsOf');
+    if (ratesAsOf) {
+      const rateTs = st.zakat_metal_rates_updated_iso || '';
+      ratesAsOf.textContent = rateTs
+        ? `Rates confirmed ${fmtLocalTime(rateTs)}`
+        : 'Default reference rates shown. Confirm current local Gold and Silver prices before paying Zakat.';
+    }
+    const hawlBtn = $('#startNewHawlBtn');
+    if (hawlBtn && !hawlBtn.dataset.bound) {
+      hawlBtn.dataset.bound = '1';
+      hawlBtn.addEventListener('click', async () => {
+        hawlBtn.disabled = true;
+        try {
+          const res = await apiJson('/api/zakat/start-new-hawl', { method: 'POST' });
+          if (res.state) app.state = res.state;
+          renderAll();
+          showToast('Started fresh 354-day Lunar Hawl cycle (Day 1).', 'pos');
+        } catch (e) {
+          showToast(e.message, 'neg');
+        } finally {
+          hawlBtn.disabled = false;
+        }
+      });
+    }
 
     const zakAssetsNum = Math.max(0, Number(z.zakatable_assets_subfils || 0));
     const nisabThreshNum = Math.max(1, Number(z.nisab_threshold_subfils || 1));
@@ -12469,9 +12682,10 @@ html[data-theme="light"] .mismatch-prompt-banner {
   $('#ipWatchAckBtn')?.addEventListener('click', async () => {
     try {
       const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST', body: '{}' });
+      applyNotifResponseToState(res);
       await loadState();
       renderIpMonitorPanel();
-      showToast(res.detail || 'Marked current public IP as updated on Binance', 'pos');
+      showToast((res.aras_ambient && res.aras_ambient.ai_reaction) || res.detail || 'Marked current public IP as updated on Binance', 'pos');
     } catch (e) {
       showToast(e.message, 'neg');
     }

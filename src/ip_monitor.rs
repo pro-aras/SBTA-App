@@ -451,6 +451,16 @@ pub async fn check_and_notify_ip_change(
     };
 
     if !changed {
+        // If current public IP matches the whitelisted IP again, auto-clear any pending IP alert!
+        if !whitelisted_ip.is_empty() && detected_ip == whitelisted_ip {
+            let _ = ledger.set_meta("ip_monitor_needs_binance_update", "0");
+            let _ = ledger.resolve_notifications_by_kind_pattern(
+                "public_ip_changed",
+                "ip_reconciled",
+                &format!("Public IP ({detected_ip}) matches your whitelisted Binance API IP."),
+                true,
+            );
+        }
         // Even if IP did not change since last check, if Binance returned -2015 and current IP
         // differs from whitelisted_ip and hasn't been alerted yet, send the reminder alert!
         if binance_rejected
@@ -508,11 +518,13 @@ pub async fn check_and_notify_ip_change(
         let notif_msg = format!(
             "Your public IP changed from {prior_ip} to {detected_ip}. Update your trusted IP restriction in Binance API Management so Spot sync and trading continue smoothly."
         );
-        let _ = ledger.insert_simple_notification(
+        let _ = ledger.upsert_active_notification(
+            "public_ip_changed",
             "public_ip_changed",
             "warn",
             "Public IP changed: update Binance API whitelist",
             &notif_msg,
+            true,
         );
     }
 

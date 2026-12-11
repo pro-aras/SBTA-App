@@ -757,10 +757,29 @@ pub fn get_update_status(ledger: &LedgerDb, vault: &VaultManager) -> Result<Upda
     let latest_format = ledger.get_meta("latest_artifact_format", "");
 
     let dl = read_download_state();
-    let staged_version_meta = ledger.get_meta("staged_update_version", "");
-    let staged_artifact_meta = ledger.get_meta("staged_artifact_path", "");
-    let staged_binary_meta = ledger.get_meta("staged_binary_path", "");
-    let staged_mode_meta = ledger.get_meta("staged_install_mode", "");
+    let staged_version_meta_raw = ledger.get_meta("staged_update_version", "");
+    let staged_stale = !staged_version_meta_raw.trim().is_empty()
+        && crate::ledger::compare_semver_ge(&current, &staged_version_meta_raw);
+    let staged_version_meta = if staged_stale {
+        String::new()
+    } else {
+        staged_version_meta_raw
+    };
+    let staged_artifact_meta = if staged_stale {
+        String::new()
+    } else {
+        ledger.get_meta("staged_artifact_path", "")
+    };
+    let staged_binary_meta = if staged_stale {
+        String::new()
+    } else {
+        ledger.get_meta("staged_binary_path", "")
+    };
+    let staged_mode_meta = if staged_stale {
+        String::new()
+    } else {
+        ledger.get_meta("staged_install_mode", "")
+    };
 
     let staged_ready = !dl.downloading
         && !staged_version_meta.trim().is_empty()
@@ -881,6 +900,24 @@ pub async fn check_live_release_manifest(
                             let _ = ledger.set_meta("latest_signed_manifest_json", &signed_json);
                             let _ = ledger
                                 .set_meta("latest_release_notes", &signed.payload.notes.join("\n"));
+                            let cur_ver = ledger.get_meta("current_version", APP_VERSION);
+                            if !crate::ledger::compare_semver_ge(&cur_ver, &signed.payload.version) {
+                                let _ = ledger.upsert_active_notification(
+                                    "update_available",
+                                    "update_available",
+                                    "info",
+                                    &format!("SBTA v{} update available", signed.payload.version),
+                                    "A verified signed release is ready. Open Updates in Account to download and install in one click.",
+                                    true,
+                                );
+                            } else {
+                                let _ = ledger.resolve_notifications_by_dedup_key(
+                                    "update_available",
+                                    "updated",
+                                    &format!("Running latest SBTA v{cur_ver}."),
+                                    true,
+                                );
+                            }
                             if let Some(art) =
                                 select_inapp_artifact_for_current_platform(&signed.payload)
                             {

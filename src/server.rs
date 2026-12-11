@@ -165,6 +165,9 @@ impl AppState {
         {
             let _ = ledger.set_meta("engine_last_model_loaded", "Aras AI");
         }
+        let startup_fx = brain.cached_fx_or_default();
+        let startup_aed = *startup_fx.rates.get("AED").unwrap_or(&3.6725);
+        let _ = ledger.reconcile_notification_lifecycles(startup_aed, APP_VERSION);
         brain.refresh_live_context(&ledger, &vault, "startup");
         Arc::new(Self {
             port,
@@ -182,7 +185,16 @@ impl AppState {
         })
     }
 
+    pub fn reconcile_pipelines(&self) {
+        let fx = self.brain.cached_fx_or_default();
+        let usd_to_aed = *fx.rates.get("AED").unwrap_or(&3.6725);
+        let _ = self
+            .ledger
+            .reconcile_notification_lifecycles(usd_to_aed, APP_VERSION);
+    }
+
     pub fn refresh_ecosystem(&self, reason: &str) {
+        self.reconcile_pipelines();
         self.brain
             .refresh_live_context(&self.ledger, &self.vault, reason);
         #[cfg(not(test))]
@@ -336,8 +348,10 @@ impl AppState {
             .cloned()
             .collect();
 
-        let notifications = self.ledger.list_notifications(30).unwrap_or_default();
+        let notifications = self.ledger.list_notifications(50).unwrap_or_default();
+        let archived_notifications = self.ledger.list_archived_notifications(40).unwrap_or_default();
         let unread_notifications_count = self.ledger.unread_notifications_count();
+        let zakat_metal_rates_updated_iso = self.ledger.get_meta("zakat_metal_rates_updated_iso", "");
         let (pending_unclassified_outflow_usd, pending_unclassified_inflow_usd) =
             self.ledger.get_pending_unclassified_usd(usd_to_aed);
         let executed_trades = self.ledger.list_executed_spot_trades(30).unwrap_or_default();
@@ -396,7 +410,9 @@ impl AppState {
             "active_positions": active_positions,
             "auto_sync_status": auto_sync_status,
             "notifications": notifications,
+            "archived_notifications": archived_notifications,
             "unread_notifications_count": unread_notifications_count,
+            "zakat_metal_rates_updated_iso": zakat_metal_rates_updated_iso,
             "pending_unclassified_outflow_usd": pending_unclassified_outflow_usd,
             "pending_unclassified_inflow_usd": pending_unclassified_inflow_usd,
             "profile": profile,
@@ -886,7 +902,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/autonomous/recalibrate", post(api_autonomous_recalibrate))
         .route("/api/notifications", get(api_notifications_get))
         .route("/api/notifications/read", post(api_notifications_read))
+        .route("/api/notifications/dismiss", post(api_notifications_dismiss))
         .route("/api/notifications/resolve", post(api_notifications_resolve))
+        .route("/api/zakat/start-new-hawl", post(api_zakat_start_new_hawl))
         .route("/api/coins/pin", post(api_coins_pin))
         .route("/api/coins/exclude", post(api_coins_exclude))
         .route("/api/coins/restore", post(api_coins_restore))
@@ -1220,10 +1238,12 @@ async fn api_notifications_get(State(st): State<Arc<AppState>>) -> Response {
     let (pend_out, pend_in) = st.ledger.get_pending_unclassified_usd(usd_to_aed);
     match st.ledger.list_notifications(50) {
         Ok(notifications) => {
+            let archived_notifications = st.ledger.list_archived_notifications(40).unwrap_or_default();
             let unread_count = st.ledger.unread_notifications_count();
             Json(json!({
                 "ok": true,
                 "notifications": notifications,
+                "archived_notifications": archived_notifications,
                 "unread_count": unread_count,
                 "pending_unclassified_outflow_usd": pend_out,
                 "pending_unclassified_inflow_usd": pend_in
@@ -1254,7 +1274,9 @@ async fn api_notifications_read(
         Ok(_) => {
             st.refresh_ecosystem("notifications_read");
             let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+            let archived_notifications = st.ledger.list_archived_notifications(40).unwrap_or_default();
             let unread_count = st.ledger.unread_notifications_count();
+            let aras_ambient = st.brain.latest_ambient_pulse(&st.ledger, &st.vault);
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "notifications_read",
@@ -1263,7 +1285,84 @@ async fn api_notifications_read(
             Json(json!({
                 "ok": true,
                 "notifications": notifications,
-                "unread_count": unread_count
+                "archived_notifications": archived_notifications,
+                "unread_count": unread_count,
+                "aras_ambient": aras_ambient
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DismissNotificationsReq {
+    id: Option<i64>,
+    #[serde(default = "default_dismiss_mode")]
+    mode: String,
+}
+
+fn default_dismiss_mode() -> String {
+    "single".to_string()
+}
+
+async fn api_notifications_dismiss(
+    State(st): State<Arc<AppState>>,
+    body: Option<Json<DismissNotificationsReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    match st.ledger.dismiss_notifications(req.id, &req.mode) {
+        Ok(affected) => {
+            st.refresh_ecosystem("notifications_dismissed");
+            let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+            let archived_notifications = st.ledger.list_archived_notifications(40).unwrap_or_default();
+            let unread_count = st.ledger.unread_notifications_count();
+            let aras_ambient = st.brain.latest_ambient_pulse(&st.ledger, &st.vault);
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "notifications_dismissed",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            Json(json!({
+                "ok": true,
+                "affected": affected,
+                "notifications": notifications,
+                "archived_notifications": archived_notifications,
+                "unread_count": unread_count,
+                "aras_ambient": aras_ambient
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_zakat_start_new_hawl(State(st): State<Arc<AppState>>) -> Response {
+    match st.ledger.start_new_hawl_cycle() {
+        Ok(new_start_iso) => {
+            let cal = resolve_current_calibration(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("hawl_started");
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "hawl_started",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({
+                "ok": true,
+                "hawl_start_iso": new_start_iso,
+                "hawl_day": 1,
+                "state": state_json
             }))
             .into_response()
         }
@@ -1307,6 +1406,7 @@ async fn api_notifications_resolve(
                 "ts_iso": Utc::now().to_rfc3339()
             }));
             let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+            let archived_notifications = st.ledger.list_archived_notifications(40).unwrap_or_default();
             let unread_count = st.ledger.unread_notifications_count();
             let (pend_out, pend_in) = st.ledger.get_pending_unclassified_usd(usd_to_aed);
             let state_json = st.build_state_json().await.ok();
@@ -1314,6 +1414,7 @@ async fn api_notifications_resolve(
                 "ok": true,
                 "notification": notification,
                 "notifications": notifications,
+                "archived_notifications": archived_notifications,
                 "unread_count": unread_count,
                 "pending_unclassified_outflow_usd": pend_out,
                 "pending_unclassified_inflow_usd": pend_in,
@@ -1780,6 +1881,27 @@ async fn api_profile_update(
 
     match st.ledger.update_profile(&effective_req) {
         Ok(p) => {
+            if env_switched {
+                // Switching between Testnet and Live clears stale account-scoped alerts from the prior environment.
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "shariah_red_review",
+                    "environment_switched",
+                    "Cleared prior environment holding alerts after switching Binance network.",
+                    true,
+                );
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "news_shariah_review",
+                    "environment_switched",
+                    "Cleared prior environment news alerts after switching Binance network.",
+                    true,
+                );
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "balance_mismatch_%",
+                    "environment_switched",
+                    "Cleared prior environment balance notices after switching Binance network.",
+                    true,
+                );
+            }
             st.brain.invalidate_briefing_cache();
             st.brain
                 .observe_and_personalize_from_profile(prev.as_ref(), &p, &st.ledger);
@@ -2117,8 +2239,18 @@ async fn api_outflow_confirm(
 ) -> Response {
     match st.ledger.confirm_outflow_review(id, &req.status) {
         Ok(_) => {
+            let cal = resolve_current_calibration(&st.ledger, &st.vault);
+            st.brain
+                .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
+            st.refresh_ecosystem("outflow_confirmed");
+            st.broadcast_event(json!({
+                "type": "state_changed",
+                "reason": "outflow_confirmed",
+                "ts_iso": Utc::now().to_rfc3339()
+            }));
             let outflows = st.ledger.list_outflow_reviews().unwrap_or_default();
-            Json(json!({"ok": true, "outflows": outflows})).into_response()
+            let state_json = st.build_state_json().await.ok();
+            Json(json!({"ok": true, "outflows": outflows, "state": state_json})).into_response()
         }
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -2886,7 +3018,28 @@ async fn api_binance_sync(State(st): State<Arc<AppState>>) -> Response {
                 st.brain
                     .sync_aras_operational_memory(&st.ledger, &st.vault, &cal);
             }
-            st.refresh_ecosystem("binance_sync");
+            // Authenticated Binance sync succeeded -> if an IP whitelist alert was waiting,
+            // Binance just proved this public IP is accepted; auto-reconcile it cleanly!
+            let mut ip_verified_by_sync = false;
+            if st.ledger.get_meta("ip_monitor_needs_binance_update", "0") == "1" {
+                let cur_ip = st.ledger.get_meta("ip_monitor_current_ip", "");
+                if !cur_ip.is_empty() {
+                    let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &cur_ip);
+                }
+                let _ = st.ledger.set_meta("ip_monitor_needs_binance_update", "0");
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "public_ip_changed",
+                    "binance_sync_verified",
+                    "Authenticated Binance API sync succeeded on current IP; whitelist verified automatically.",
+                    true,
+                );
+                ip_verified_by_sync = true;
+            }
+            st.refresh_ecosystem(if ip_verified_by_sync {
+                "binance_sync_ip_verified"
+            } else {
+                "binance_sync"
+            });
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "binance_sync",
@@ -3229,6 +3382,25 @@ async fn api_vault_store(
                 cal
             };
 
+            if is_binance_active {
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "shariah_red_review",
+                    "vault_key_updated",
+                    "Re-evaluating holdings after updating Binance API key.",
+                    true,
+                );
+                let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                    "public_ip_changed",
+                    "vault_key_verified",
+                    "Verified Binance API key succeeded on current public IP.",
+                    true,
+                );
+                let cur_ip = st.ledger.get_meta("ip_monitor_current_ip", "");
+                if !cur_ip.is_empty() {
+                    let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &cur_ip);
+                }
+                let _ = st.ledger.set_meta("ip_monitor_needs_binance_update", "0");
+            }
             st.brain
                 .sync_aras_operational_memory(&st.ledger, &st.vault, &autonomous_state);
             st.refresh_ecosystem("vault_store");
@@ -3319,6 +3491,18 @@ async fn api_vault_delete(
                     !has_mainnet
                 };
                 if missing {
+                    let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                        "shariah_red_review",
+                        "api_key_disconnected",
+                        "Cleared exchange holding alerts after disconnecting Binance API key.",
+                        true,
+                    );
+                    let _ = st.ledger.resolve_notifications_by_kind_pattern(
+                        "balance_mismatch_%",
+                        "api_key_disconnected",
+                        "Cleared exchange balance alerts after disconnecting Binance API key.",
+                        true,
+                    );
                     st.record_auto_sync(
                         false,
                         &prof.account_environment,
@@ -3967,6 +4151,12 @@ async fn api_ip_monitor_acknowledge(State(st): State<Arc<AppState>>) -> Response
         let _ = st.ledger.set_meta("ip_monitor_whitelisted_ip", &cur_ip);
     }
     let _ = st.ledger.set_meta("ip_monitor_needs_binance_update", "0");
+    let _ = st.ledger.resolve_notifications_by_kind_pattern(
+        "public_ip_changed",
+        "ip_whitelisted",
+        &format!("User confirmed updating Binance API whitelist to {cur_ip}."),
+        true,
+    );
     let status = read_ip_monitor_status(&st.ledger, &st.vault);
     let cal = resolve_current_calibration(&st.ledger, &st.vault);
     st.brain
@@ -3977,10 +4167,18 @@ async fn api_ip_monitor_acknowledge(State(st): State<Arc<AppState>>) -> Response
         "reason": "ip_monitor_acknowledged",
         "ts_iso": Utc::now().to_rfc3339()
     }));
+    let notifications = st.ledger.list_notifications(50).unwrap_or_default();
+    let archived_notifications = st.ledger.list_archived_notifications(40).unwrap_or_default();
+    let unread_count = st.ledger.unread_notifications_count();
+    let aras_ambient = st.brain.latest_ambient_pulse(&st.ledger, &st.vault);
     Json(json!({
         "ok": true,
         "detail": "Marked current public IP as updated in Binance API Management.",
-        "ip_monitor": status
+        "ip_monitor": status,
+        "notifications": notifications,
+        "archived_notifications": archived_notifications,
+        "unread_count": unread_count,
+        "aras_ambient": aras_ambient
     }))
     .into_response()
 }

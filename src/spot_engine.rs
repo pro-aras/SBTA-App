@@ -1584,15 +1584,19 @@ impl SpotEngine {
                     let msg = format!(
                         "{sym_u} (${val_usd:.2}) is flagged non-compliant under live Shariah screening. All new buys are blocked automatically; review and confirm liquidation manually from the Shariah tab if you wish to sell."
                     );
-                    let _ = ledger.insert_dedup_notification(
+                    let dedup = format!("shariah_red_review:{sym_u}");
+                    let _ = ledger.upsert_active_notification(
+                        &dedup,
                         "shariah_red_review",
                         "warn",
                         &title,
                         &msg,
-                        24 * 3600,
+                        false,
                     );
                 }
             }
+            // Auto-resolve any stale Shariah RED notifications whose holding was unwound, fell below dust, or flipped GREEN.
+            let _ = ledger.reconcile_notification_lifecycles(usd_to_aed, crate::updater::APP_VERSION);
 
             // Phase B (P0-2): Protect & manage ONLY SBTA-managed or user-opted-in non-RED Spot positions.
             // Pre-existing wallet holdings remain 100% untouched unless `profile.manage_existing_holdings`
@@ -1728,12 +1732,14 @@ impl SpotEngine {
                             n.headline.trim(),
                             n.reasoning.trim()
                         );
-                        let _ = ledger.insert_dedup_notification(
+                        let news_dedup = format!("news_shariah_review:{sym}");
+                        let _ = ledger.upsert_active_notification(
+                            &news_dedup,
                             "news_shariah_review",
                             "warn",
-                            "Important: Shariah news headline requires review",
+                            &format!("Shariah news headline flagged on {sym}"),
                             &alert_msg,
-                            12 * 3600,
+                            false,
                         );
                     }
                 }

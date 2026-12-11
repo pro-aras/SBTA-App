@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 12;
+pub const TARGET_SCHEMA_VERSION: i32 = 13;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +194,14 @@ pub struct NotificationRow {
     pub resolution_kind: String,
     pub resolution_note: String,
     pub requires_prompt: bool,
+    #[serde(default)]
+    pub dedup_key: String,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub resolved_utc: String,
+    #[serde(default)]
+    pub updated_utc: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2901,6 +2909,14 @@ impl LedgerDb {
              ON CONFLICT(k) DO UPDATE SET v = excluded.v",
             params![format!("{:.2}", p.zakat_gold_aed_per_g)],
         );
+        if req.zakat_silver_aed_per_g.is_some() || req.zakat_gold_aed_per_g.is_some() {
+            let rate_now = Utc::now().to_rfc3339();
+            let _ = guard.execute(
+                "INSERT INTO app_meta(k, v) VALUES('zakat_metal_rates_updated_iso', ?1)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![rate_now],
+            );
+        }
         Ok(p)
     }
 
@@ -3023,7 +3039,69 @@ impl LedgerDb {
         (out_usd, in_usd)
     }
 
+    fn map_notification_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationRow> {
+        Ok(NotificationRow {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            severity: r.get(2)?,
+            title: r.get(3)?,
+            message: r.get(4)?,
+            amount_usd: r.get(5)?,
+            created_utc: r.get(6)?,
+            read: r.get::<_, i64>(7)? != 0,
+            resolved: r.get::<_, i64>(8)? != 0,
+            resolution_kind: r.get(9)?,
+            resolution_note: r.get(10)?,
+            requires_prompt: r.get::<_, i64>(11)? != 0,
+            dedup_key: r.get::<_, String>(12).unwrap_or_default(),
+            archived: r.get::<_, i64>(13).unwrap_or(0) != 0,
+            resolved_utc: r.get::<_, String>(14).unwrap_or_default(),
+            updated_utc: r.get::<_, String>(15).unwrap_or_default(),
+        })
+    }
+
+    /// Returns active (un-archived) notifications for the live inbox.
     pub fn list_notifications(&self, limit: usize) -> Result<Vec<NotificationRow>, String> {
+        self.list_notifications_filtered(limit, false)
+    }
+
+    /// Returns active notifications (`include_archived == false`) or full inbox + history (`true`).
+    pub fn list_notifications_filtered(
+        &self,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<NotificationRow>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let sql = if include_archived {
+            "SELECT id, kind, severity, title, message, amount_usd, created_utc,
+                    read, resolved, resolution_kind, resolution_note, requires_prompt,
+                    dedup_key, archived, resolved_utc, updated_utc
+             FROM notifications
+             ORDER BY archived ASC, resolved ASC, id DESC LIMIT ?1"
+        } else {
+            "SELECT id, kind, severity, title, message, amount_usd, created_utc,
+                    read, resolved, resolution_kind, resolution_note, requires_prompt,
+                    dedup_key, archived, resolved_utc, updated_utc
+             FROM notifications
+             WHERE archived = 0
+             ORDER BY resolved ASC, read ASC, id DESC LIMIT ?1"
+        };
+        let mut stmt = guard
+            .prepare(sql)
+            .map_err(|e| format!("prepare notifications failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 120) as i64], Self::map_notification_row)
+            .map_err(|e| format!("query notifications failed: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect notifications failed: {e}"))?;
+        Ok(rows)
+    }
+
+    /// Returns resolved/dismissed history rows (`archived = 1`) ordered newest first.
+    pub fn list_archived_notifications(&self, limit: usize) -> Result<Vec<NotificationRow>, String> {
         let guard = self
             .conn
             .lock()
@@ -3031,31 +3109,19 @@ impl LedgerDb {
         let mut stmt = guard
             .prepare(
                 "SELECT id, kind, severity, title, message, amount_usd, created_utc,
-                        read, resolved, resolution_kind, resolution_note, requires_prompt
+                        read, resolved, resolution_kind, resolution_note, requires_prompt,
+                        dedup_key, archived, resolved_utc, updated_utc
                  FROM notifications
-                 ORDER BY id DESC LIMIT ?1",
+                 WHERE archived = 1
+                 ORDER BY CASE WHEN resolved_utc != '' THEN resolved_utc ELSE created_utc END DESC, id DESC
+                 LIMIT ?1",
             )
-            .map_err(|e| format!("prepare notifications failed: {e}"))?;
+            .map_err(|e| format!("prepare archived notifications failed: {e}"))?;
         let rows = stmt
-            .query_map(params![limit.clamp(1, 100) as i64], |r| {
-                Ok(NotificationRow {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    severity: r.get(2)?,
-                    title: r.get(3)?,
-                    message: r.get(4)?,
-                    amount_usd: r.get(5)?,
-                    created_utc: r.get(6)?,
-                    read: r.get::<_, i64>(7)? != 0,
-                    resolved: r.get::<_, i64>(8)? != 0,
-                    resolution_kind: r.get(9)?,
-                    resolution_note: r.get(10)?,
-                    requires_prompt: r.get::<_, i64>(11)? != 0,
-                })
-            })
-            .map_err(|e| format!("query notifications failed: {e}"))?
+            .query_map(params![limit.clamp(1, 100) as i64], Self::map_notification_row)
+            .map_err(|e| format!("query archived notifications failed: {e}"))?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("collect notifications failed: {e}"))?;
+            .map_err(|e| format!("collect archived notifications failed: {e}"))?;
         Ok(rows)
     }
 
@@ -3066,7 +3132,8 @@ impl LedgerDb {
         guard
             .query_row(
                 "SELECT COUNT(*) FROM notifications
-                 WHERE read = 0
+                 WHERE archived = 0
+                   AND read = 0
                    AND resolved = 0
                    AND (
                      requires_prompt = 1
@@ -3076,6 +3143,7 @@ impl LedgerDb {
                      OR lower(kind) LIKE '%gap%'
                      OR lower(kind) LIKE '%mismatch%'
                      OR lower(kind) LIKE '%drawdown%'
+                     OR lower(kind) LIKE '%hawl%'
                    )",
                 [],
                 |r| r.get::<_, i64>(0),
@@ -3100,61 +3168,122 @@ impl LedgerDb {
             .execute(
                 "INSERT INTO notifications(
                     kind, severity, title, message, amount_usd, amount_subfils,
-                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
-                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0)",
+                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt,
+                    dedup_key, archived, resolved_utc, updated_utc
+                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0, '', 0, '', ?5)",
                 params![kind, severity, title, message, now],
             )
             .map_err(|e| format!("insert notification failed: {e}"))?;
         Ok(guard.last_insert_rowid())
     }
 
-    /// Inserts a non-duplicate notification if no matching `(kind, title)` notification was created
-    /// within `dedup_window_secs` while still unresolved (ignoring volatile live price changes in `message`).
+    /// Idempotent active-alert upsert keyed by deterministic `dedup_key`.
+    /// - If an active unresolved row with `dedup_key` exists: updates it in-place (never stacks duplicates).
+    /// - If `reopen_if_changed` is true and the message materially changed (e.g. a brand-new IP hop),
+    ///   re-marks it unread so the user sees the new condition.
+    /// - If the user explicitly dismissed the exact same non-blocking notice earlier and `reopen_if_changed`
+    ///   is false (e.g. pre-existing unmanaged RED holding), respects the dismissal without re-spamming.
+    pub fn upsert_active_notification(
+        &self,
+        dedup_key: &str,
+        kind: &str,
+        severity: &str,
+        title: &str,
+        message: &str,
+        reopen_if_changed: bool,
+    ) -> Result<Option<i64>, String> {
+        let clean_key = dedup_key.trim();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+
+        if !clean_key.is_empty() {
+            let active: Option<(i64, String, String)> = guard
+                .query_row(
+                    "SELECT id, title, message FROM notifications
+                     WHERE dedup_key = ?1 AND resolved = 0 AND archived = 0
+                     ORDER BY id DESC LIMIT 1",
+                    params![clean_key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| format!("upsert active notification lookup failed: {e}"))?;
+
+            if let Some((eid, old_title, old_msg)) = active {
+                let changed = old_title != title || old_msg != message;
+                if reopen_if_changed && changed {
+                    guard
+                        .execute(
+                            "UPDATE notifications
+                             SET kind = ?1, severity = ?2, title = ?3, message = ?4,
+                                 read = 0, updated_utc = ?5
+                             WHERE id = ?6",
+                            params![kind, severity, title, message, now, eid],
+                        )
+                        .map_err(|e| format!("update active notification failed: {e}"))?;
+                    return Ok(Some(eid));
+                }
+                if changed {
+                    let _ = guard.execute(
+                        "UPDATE notifications
+                         SET severity = ?1, title = ?2, message = ?3, updated_utc = ?4
+                         WHERE id = ?5",
+                        params![severity, title, message, now, eid],
+                    );
+                }
+                return Ok(None);
+            }
+
+            if !reopen_if_changed {
+                let prev_dismissed: Option<String> = guard
+                    .query_row(
+                        "SELECT resolution_kind FROM notifications
+                         WHERE dedup_key = ?1
+                         ORDER BY id DESC LIMIT 1",
+                        params![clean_key],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("check dismissed notification failed: {e}"))?;
+                if matches!(
+                    prev_dismissed.as_deref(),
+                    Some("dismissed_by_user") | Some("acknowledged_preexisting")
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        guard
+            .execute(
+                "INSERT INTO notifications(
+                    kind, severity, title, message, amount_usd, amount_subfils,
+                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt,
+                    dedup_key, archived, resolved_utc, updated_utc
+                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0, ?6, 0, '', ?5)",
+                params![kind, severity, title, message, now, clean_key],
+            )
+            .map_err(|e| format!("insert active notification failed: {e}"))?;
+        Ok(Some(guard.last_insert_rowid()))
+    }
+
+    /// Backwards-compatible dedup wrapper delegating to `upsert_active_notification`.
     pub fn insert_dedup_notification(
         &self,
         kind: &str,
         severity: &str,
         title: &str,
         message: &str,
-        dedup_window_secs: i64,
+        _dedup_window_secs: i64,
     ) -> Result<Option<i64>, String> {
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| "ledger mutex poisoned".to_string())?;
-        let existing: Option<(String, i64)> = guard
-            .query_row(
-                "SELECT created_utc, resolved FROM notifications
-                 WHERE kind = ?1 AND title = ?2
-                 ORDER BY id DESC LIMIT 1",
-                params![kind, title],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| format!("dedup notification lookup failed: {e}"))?;
-        if let Some((created_iso, resolved)) = existing {
-            if resolved == 0 {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&created_iso) {
-                    let age = (Utc::now() - dt.with_timezone(&Utc)).num_seconds().abs();
-                    if age < dedup_window_secs.max(60) {
-                        return Ok(None);
-                    }
-                } else {
-                    return Ok(None);
-                }
-            }
-        }
-        let now = Utc::now().to_rfc3339();
-        guard
-            .execute(
-                "INSERT INTO notifications(
-                    kind, severity, title, message, amount_usd, amount_subfils,
-                    created_utc, read, resolved, resolution_kind, resolution_note, requires_prompt
-                 ) VALUES (?1, ?2, ?3, ?4, 0.0, 0, ?5, 0, 0, '', '', 0)",
-                params![kind, severity, title, message, now],
-            )
-            .map_err(|e| format!("insert dedup notification failed: {e}"))?;
-        Ok(Some(guard.last_insert_rowid()))
+        let sym = extract_usdt_symbol(title).or_else(|| extract_usdt_symbol(message));
+        let key = match sym {
+            Some(s) => format!("{kind}:{s}"),
+            None => format!("{kind}:{}", title.trim()),
+        };
+        self.upsert_active_notification(&key, kind, severity, title, message, false)
     }
 
     pub fn mark_notifications_read(&self, id: Option<i64>, all: bool) -> Result<usize, String> {
@@ -3164,7 +3293,10 @@ impl LedgerDb {
             .map_err(|_| "ledger mutex poisoned".to_string())?;
         if all || id.is_none() {
             let n = guard
-                .execute("UPDATE notifications SET read = 1 WHERE read = 0", [])
+                .execute(
+                    "UPDATE notifications SET read = 1 WHERE archived = 0 AND read = 0",
+                    [],
+                )
                 .map_err(|e| format!("mark all notifications read failed: {e}"))?;
             Ok(n)
         } else if let Some(nid) = id {
@@ -3175,6 +3307,346 @@ impl LedgerDb {
         } else {
             Ok(0)
         }
+    }
+
+    /// Dismisses/archives notifications cleanly so handled items leave Active views and stay in History.
+    /// `mode`: `"single"` (requires `id`), `"read_and_resolved"`, or `"all"`.
+    pub fn dismiss_notifications(&self, id: Option<i64>, mode: &str) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "single" => {
+                let Some(nid) = id else {
+                    return Err("Notification id is required for single dismiss.".to_string());
+                };
+                let row: Option<(i64, i64)> = guard
+                    .query_row(
+                        "SELECT requires_prompt, resolved FROM notifications WHERE id = ?1",
+                        params![nid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| format!("dismiss lookup failed: {e}"))?;
+                let Some((req_prompt, is_resolved)) = row else {
+                    return Ok(0);
+                };
+                let n = if req_prompt != 0 && is_resolved == 0 {
+                    // Preserve accounting suspense guard: snooze out of active inbox without fabricating a classification.
+                    guard
+                        .execute(
+                            "UPDATE notifications
+                             SET read = 1, archived = 1, resolution_kind = 'dismiss_remind_later',
+                                 resolution_note = 'Snoozed by user from Notification Center',
+                                 updated_utc = ?1
+                             WHERE id = ?2",
+                            params![now, nid],
+                        )
+                        .map_err(|e| format!("snooze prompt notification failed: {e}"))?
+                } else {
+                    guard
+                        .execute(
+                            "UPDATE notifications
+                             SET read = 1, archived = 1, resolved = 1,
+                                 resolution_kind = CASE WHEN resolved = 0 OR resolution_kind = '' THEN 'dismissed_by_user' ELSE resolution_kind END,
+                                 resolved_utc = CASE WHEN resolved_utc = '' THEN ?1 ELSE resolved_utc END,
+                                 updated_utc = ?1
+                             WHERE id = ?2",
+                            params![now, nid],
+                        )
+                        .map_err(|e| format!("dismiss notification failed: {e}"))?
+                };
+                Ok(n)
+            }
+            "read_and_resolved" => {
+                let n = guard
+                    .execute(
+                        "UPDATE notifications
+                         SET archived = 1,
+                             resolved = CASE WHEN requires_prompt = 0 THEN 1 ELSE resolved END,
+                             resolution_kind = CASE
+                                 WHEN resolved = 0 AND requires_prompt = 0 AND resolution_kind = '' THEN 'dismissed_by_user'
+                                 ELSE resolution_kind
+                             END,
+                             resolved_utc = CASE WHEN resolved_utc = '' THEN ?1 ELSE resolved_utc END,
+                             updated_utc = ?1
+                         WHERE archived = 0
+                           AND (resolved = 1 OR (read = 1 AND requires_prompt = 0))",
+                        params![now],
+                    )
+                    .map_err(|e| format!("clear read/resolved notifications failed: {e}"))?;
+                Ok(n)
+            }
+            "all" => {
+                let n = guard
+                    .execute(
+                        "UPDATE notifications
+                         SET read = 1,
+                             archived = 1,
+                             resolved = 1,
+                             resolution_kind = CASE WHEN resolved = 0 OR resolution_kind = '' THEN 'dismissed_by_user' ELSE resolution_kind END,
+                             resolved_utc = CASE WHEN resolved_utc = '' THEN ?1 ELSE resolved_utc END,
+                             updated_utc = ?1
+                         WHERE archived = 0 AND (requires_prompt = 0 OR resolved = 1)",
+                        params![now],
+                    )
+                    .map_err(|e| format!("dismiss all notifications failed: {e}"))?;
+                Ok(n)
+            }
+            other => Err(format!("Unsupported dismiss mode '{other}'.")),
+        }
+    }
+
+    /// Resolves & optionally archives all active notifications matching an exact `dedup_key`.
+    pub fn resolve_notifications_by_dedup_key(
+        &self,
+        dedup_key: &str,
+        resolution_kind: &str,
+        resolution_note: &str,
+        auto_archive: bool,
+    ) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let arch = if auto_archive { 1i64 } else { 0i64 };
+        let n = guard
+            .execute(
+                "UPDATE notifications
+                 SET read = 1, resolved = 1, archived = MAX(archived, ?1), requires_prompt = 0,
+                     resolution_kind = ?2, resolution_note = ?3,
+                     resolved_utc = ?4, updated_utc = ?4
+                 WHERE dedup_key = ?5 AND (resolved = 0 OR archived = 0)",
+                params![arch, resolution_kind, resolution_note, now, dedup_key],
+            )
+            .map_err(|e| format!("resolve notifications by dedup_key failed: {e}"))?;
+        Ok(n)
+    }
+
+    /// Resolves & optionally archives all active notifications whose `kind` matches `kind_pattern` (SQL LIKE).
+    pub fn resolve_notifications_by_kind_pattern(
+        &self,
+        kind_pattern: &str,
+        resolution_kind: &str,
+        resolution_note: &str,
+        auto_archive: bool,
+    ) -> Result<usize, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let arch = if auto_archive { 1i64 } else { 0i64 };
+        let n = guard
+            .execute(
+                "UPDATE notifications
+                 SET read = 1, resolved = 1, archived = MAX(archived, ?1), requires_prompt = 0,
+                     resolution_kind = ?2, resolution_note = ?3,
+                     resolved_utc = ?4, updated_utc = ?4
+                 WHERE kind LIKE ?5 AND (resolved = 0 OR archived = 0)",
+                params![arch, resolution_kind, resolution_note, now, kind_pattern],
+            )
+            .map_err(|e| format!("resolve notifications by kind failed: {e}"))?;
+        Ok(n)
+    }
+
+    /// Deterministic bidirectional lifecycle reconciler across IP Monitor, Shariah RED holdings,
+    /// balance reconciliation suspense, software updater, and Lunar Hawl Day 354 completion.
+    /// Self-heals any drift between internal subsystem truth and active notifications.
+    pub fn reconcile_notification_lifecycles(
+        &self,
+        usd_to_aed: f64,
+        current_app_version: &str,
+    ) -> Result<usize, String> {
+        let fx = if usd_to_aed.is_finite() && usd_to_aed > 0.1 {
+            usd_to_aed
+        } else {
+            3.6725
+        };
+        let mut changed_total = 0usize;
+
+        // 1. IP Monitor <-> public_ip_changed notifications
+        let cur_ip = self.get_meta("ip_monitor_current_ip", "");
+        let wl_ip = self.get_meta("ip_monitor_whitelisted_ip", "");
+        let needs_ip_upd = self.get_meta("ip_monitor_needs_binance_update", "0") == "1";
+        let ip_matches = !cur_ip.is_empty() && !wl_ip.is_empty() && cur_ip == wl_ip;
+        if ip_matches && needs_ip_upd {
+            let _ = self.set_meta("ip_monitor_needs_binance_update", "0");
+        }
+        if !needs_ip_upd || ip_matches {
+            changed_total += self
+                .resolve_notifications_by_kind_pattern(
+                    "public_ip_changed",
+                    "ip_reconciled",
+                    "Current public IP matches whitelisted Binance API IP.",
+                    true,
+                )
+                .unwrap_or(0);
+        }
+
+        // 2. Shariah RED holdings <-> shariah_red_review:<SYM> notifications
+        let live_positions = self.list_positions().unwrap_or_default();
+        let red_set = self.red_symbols();
+        let mut active_red_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for p in &live_positions {
+            let sym_u = p.symbol.to_ascii_uppercase();
+            let val_usd = (p.value_subfils.max(0) as f64) / (fx * 10_000.0);
+            let is_red = red_set.contains(&sym_u) || p.halal_status.eq_ignore_ascii_case("RED");
+            if is_red && p.qty_sats > 0 && val_usd >= 10.0 {
+                active_red_syms.insert(sym_u);
+            }
+        }
+        let open_notifs = self.list_notifications(100).unwrap_or_default();
+        for n in &open_notifs {
+            if n.kind == "shariah_red_review" && !n.resolved {
+                let sym = n
+                    .dedup_key
+                    .strip_prefix("shariah_red_review:")
+                    .map(|s| s.to_ascii_uppercase())
+                    .or_else(|| extract_usdt_symbol(&n.title))
+                    .or_else(|| extract_usdt_symbol(&n.message));
+                let still_red = sym
+                    .as_ref()
+                    .map(|s| active_red_syms.contains(s))
+                    .unwrap_or(false);
+                if !still_red {
+                    let key = if !n.dedup_key.is_empty() {
+                        n.dedup_key.clone()
+                    } else if let Some(s) = sym {
+                        format!("shariah_red_review:{s}")
+                    } else {
+                        String::new()
+                    };
+                    if !key.is_empty() {
+                        changed_total += self
+                            .resolve_notifications_by_dedup_key(
+                                &key,
+                                "shariah_cleared",
+                                "Holding was unwound, dropped below dust, or is now compliant.",
+                                true,
+                            )
+                            .unwrap_or(0);
+                    } else {
+                        changed_total += self.dismiss_notifications(Some(n.id), "single").unwrap_or(0);
+                    }
+                }
+            }
+        }
+
+        // 3. Balance mismatch suspense <-> balance_mismatch_* notifications
+        let pend_out: i64 = self
+            .get_meta("pending_unclassified_outflow_subfils", "0")
+            .parse::<i64>()
+            .unwrap_or(0)
+            .max(0);
+        let pend_in: i64 = self
+            .get_meta("pending_unclassified_inflow_subfils", "0")
+            .parse::<i64>()
+            .unwrap_or(0)
+            .max(0);
+        if pend_out == 0 {
+            changed_total += self
+                .resolve_notifications_by_kind_pattern(
+                    "balance_mismatch_outflow",
+                    "auto_reconciled",
+                    "Balance discrepancy reconciled to zero.",
+                    true,
+                )
+                .unwrap_or(0);
+        }
+        if pend_in == 0 {
+            changed_total += self
+                .resolve_notifications_by_kind_pattern(
+                    "balance_mismatch_inflow",
+                    "auto_reconciled",
+                    "Balance discrepancy reconciled to zero.",
+                    true,
+                )
+                .unwrap_or(0);
+        }
+
+        // 4. Updater <-> update_available notifications + stale staged update cleanup
+        let latest_remote = self.get_meta("latest_remote_version", current_app_version);
+        if compare_semver_ge(current_app_version, &latest_remote) {
+            changed_total += self
+                .resolve_notifications_by_dedup_key(
+                    "update_available",
+                    "updated",
+                    &format!("Running latest SBTA v{current_app_version}."),
+                    true,
+                )
+                .unwrap_or(0);
+        }
+        let staged_ver = self.get_meta("staged_update_version", "");
+        if !staged_ver.trim().is_empty() && compare_semver_ge(current_app_version, &staged_ver) {
+            let _ = self.set_meta("staged_update_version", "");
+            let _ = self.set_meta("staged_artifact_path", "");
+            let _ = self.set_meta("staged_binary_path", "");
+            let _ = self.set_meta("staged_install_mode", "");
+        }
+
+        // 5. Lunar Hawl Day 354 completion notification (never silently wrap without alerting!)
+        if let Ok(cfg) = self.get_config() {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&cfg.hawl_start_iso) {
+                let days_elapsed = (Utc::now() - dt.with_timezone(&Utc)).num_days().max(0);
+                if days_elapsed >= HAWL_LUNAR_DAYS as i64 {
+                    let cycle_num = days_elapsed / (HAWL_LUNAR_DAYS as i64);
+                    let dedup = format!("hawl_complete:{cycle_num}");
+                    let _ = self.upsert_active_notification(
+                        &dedup,
+                        "hawl_complete",
+                        "warn",
+                        "Lunar Hawl complete: Zakat review ready",
+                        "354 lunar days have elapsed since your Hawl start date. Open Statement & Zakat to verify Gold/Silver rates, review your Zakat calculation, and start the next Hawl cycle.",
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 6. Auto-archive any resolved rows that somehow remained un-archived
+        if let Ok(guard) = self.conn.lock() {
+            let now = Utc::now().to_rfc3339();
+            let archived_now = guard
+                .execute(
+                    "UPDATE notifications
+                     SET archived = 1,
+                         resolved_utc = CASE WHEN resolved_utc = '' THEN ?1 ELSE resolved_utc END
+                     WHERE resolved = 1 AND archived = 0",
+                    params![now],
+                )
+                .unwrap_or(0);
+            changed_total += archived_now;
+        }
+
+        Ok(changed_total)
+    }
+
+    /// Starts a fresh Lunar Hawl cycle (Day 1 = today UTC) and auto-resolves any pending Hawl-complete alerts.
+    pub fn start_new_hawl_cycle(&self) -> Result<String, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let guard = self
+                .conn
+                .lock()
+                .map_err(|_| "ledger mutex poisoned".to_string())?;
+            guard
+                .execute(
+                    "UPDATE account_config SET hawl_day = 1, hawl_start_iso = ?1 WHERE id = 1",
+                    params![now],
+                )
+                .map_err(|e| format!("failed updating hawl_start_iso: {e}"))?;
+        }
+        let _ = self.resolve_notifications_by_kind_pattern(
+            "hawl_complete",
+            "hawl_rolled",
+            "New 354-day Lunar Hawl cycle started after Zakat review.",
+            true,
+        );
+        Ok(now)
     }
 
     /// Resolves a balance-mismatch notification atomically, moving funds cleanly from the
@@ -3229,8 +3701,12 @@ impl LedgerDb {
 
         if clean_kind == "dismiss_remind_later" {
             tx.execute(
-                "UPDATE notifications SET read = 1, requires_prompt = 0, resolution_kind = 'dismiss_remind_later', resolution_note = ?1 WHERE id = ?2",
-                params![clean_note, id],
+                "UPDATE notifications
+                 SET read = 1, archived = 1, requires_prompt = 0,
+                     resolution_kind = 'dismiss_remind_later', resolution_note = ?1,
+                     updated_utc = ?2
+                 WHERE id = ?3",
+                params![clean_note, now, id],
             )
             .map_err(|e| format!("snooze notification failed: {e}"))?;
         } else if already_resolved == 0 {
@@ -3313,9 +3789,11 @@ impl LedgerDb {
 
             tx.execute(
                 "UPDATE notifications
-                 SET read = 1, resolved = 1, requires_prompt = 0, resolution_kind = ?1, resolution_note = ?2
-                 WHERE id = ?3",
-                params![clean_kind, clean_note, id],
+                 SET read = 1, resolved = 1, archived = 1, requires_prompt = 0,
+                     resolution_kind = ?1, resolution_note = ?2,
+                     resolved_utc = ?3, updated_utc = ?3
+                 WHERE id = ?4",
+                params![clean_kind, clean_note, now, id],
             )
             .map_err(|e| format!("mark notification resolved failed: {e}"))?;
         }
@@ -3323,25 +3801,11 @@ impl LedgerDb {
         let updated = tx
             .query_row(
                 "SELECT id, kind, severity, title, message, amount_usd, created_utc,
-                        read, resolved, resolution_kind, resolution_note, requires_prompt
+                        read, resolved, resolution_kind, resolution_note, requires_prompt,
+                        dedup_key, archived, resolved_utc, updated_utc
                  FROM notifications WHERE id = ?1",
                 params![id],
-                |r| {
-                    Ok(NotificationRow {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        severity: r.get(2)?,
-                        title: r.get(3)?,
-                        message: r.get(4)?,
-                        amount_usd: r.get(5)?,
-                        created_utc: r.get(6)?,
-                        read: r.get::<_, i64>(7)? != 0,
-                        resolved: r.get::<_, i64>(8)? != 0,
-                        resolution_kind: r.get(9)?,
-                        resolution_note: r.get(10)?,
-                        requires_prompt: r.get::<_, i64>(11)? != 0,
-                    })
-                },
+                Self::map_notification_row,
             )
             .map_err(|e| format!("read resolved notification failed: {e}"))?;
 
@@ -4375,11 +4839,12 @@ impl LedgerDb {
                 if let Some((opp_id, opp_sub)) = bounced_pair {
                     let _ = tx.execute(
                         "UPDATE notifications
-                         SET resolved = 1, read = 1, requires_prompt = 0,
+                         SET resolved = 1, read = 1, archived = 1, requires_prompt = 0,
                              resolution_kind = 'auto_reconciled_transient_bounce',
-                             resolution_note = 'Self-healed equal-and-opposite exchange snapshot bounce automatically.'
-                         WHERE id = ?1",
-                        params![opp_id],
+                             resolution_note = 'Self-healed equal-and-opposite exchange snapshot bounce automatically.',
+                             resolved_utc = ?1, updated_utc = ?1
+                         WHERE id = ?2",
+                        params![now, opp_id],
                     );
                     let residual_gap = if confirmed_flow_subfils < 0 {
                         let next_in = cur_in.saturating_sub(opp_sub).max(0);
@@ -4602,17 +5067,21 @@ impl LedgerDb {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
 
+        let repair_now = Utc::now().to_rfc3339();
         let cleared = tx
             .execute(
                 "UPDATE notifications
                  SET resolved = 1,
                      read = 1,
+                     archived = 1,
                      requires_prompt = 0,
                      resolution_kind = 'auto_reconciled_sync_glitch',
-                     resolution_note = 'Cleared legacy FX/ticker-drop sync glitch after upgrade to quantity-exact reconciliation.'
+                     resolution_note = 'Cleared legacy FX/ticker-drop sync glitch after upgrade to quantity-exact reconciliation.',
+                     resolved_utc = ?1,
+                     updated_utc = ?1
                  WHERE kind IN ('balance_mismatch_outflow', 'balance_mismatch_inflow')
                    AND resolved = 0",
-                [],
+                params![repair_now],
             )
             .map_err(|e| format!("clear false mismatch notifications failed: {e}"))?;
 
@@ -7076,7 +7545,130 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v11->v12 backfill failed: {e}"))?;
     }
+    if current_ver < 13 {
+        let has_notif_col = |col_name: &str| -> bool {
+            conn.prepare("PRAGMA table_info(notifications)")
+                .and_then(|mut s| {
+                    let names: Vec<String> = s
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .flatten()
+                        .collect();
+                    Ok(names.iter().any(|n| n == col_name))
+                })
+                .unwrap_or(false)
+        };
+        for (col, ddl) in [
+            ("dedup_key", "ALTER TABLE notifications ADD COLUMN dedup_key TEXT NOT NULL DEFAULT ''"),
+            ("archived", "ALTER TABLE notifications ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"),
+            ("resolved_utc", "ALTER TABLE notifications ADD COLUMN resolved_utc TEXT NOT NULL DEFAULT ''"),
+            ("updated_utc", "ALTER TABLE notifications ADD COLUMN updated_utc TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !has_notif_col(col) {
+                conn.execute(ddl, [])
+                    .map_err(|e| format!("migration v12->v13 add notifications.{col} failed: {e}"))?;
+            }
+        }
+
+        // Backfill deterministic dedup_key on existing rows and self-heal legacy duplicates.
+        let now_mig = Utc::now().to_rfc3339();
+        let existing_rows: Vec<(i64, String, String, String)> = conn
+            .prepare("SELECT id, kind, title, message FROM notifications WHERE dedup_key = ''")
+            .and_then(|mut st| {
+                let list = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .flatten()
+                    .collect();
+                Ok(list)
+            })
+            .unwrap_or_default();
+        for (nid, kind, title, msg) in existing_rows {
+            let dk = if kind == "public_ip_changed" {
+                "public_ip_changed".to_string()
+            } else if kind == "shariah_red_review" || kind == "news_shariah_review" {
+                match extract_usdt_symbol(&title).or_else(|| extract_usdt_symbol(&msg)) {
+                    Some(sym) => format!("{kind}:{sym}"),
+                    None => format!("{kind}:{}", title.trim()),
+                }
+            } else if kind == "update_available" {
+                "update_available".to_string()
+            } else {
+                String::new()
+            };
+            if !dk.is_empty() {
+                let _ = conn.execute(
+                    "UPDATE notifications SET dedup_key = ?1, updated_utc = CASE WHEN updated_utc = '' THEN created_utc ELSE updated_utc END WHERE id = ?2",
+                    params![dk, nid],
+                );
+            }
+        }
+
+        // Supersede older duplicate rows sharing the same dedup_key, keeping ONLY MAX(id) active.
+        let _ = conn.execute(
+            "UPDATE notifications
+             SET read = 1, resolved = 1, archived = 1, requires_prompt = 0,
+                 resolution_kind = CASE WHEN resolution_kind = '' THEN 'superseded' ELSE resolution_kind END,
+                 resolved_utc = CASE WHEN resolved_utc = '' THEN ?1 ELSE resolved_utc END,
+                 updated_utc = ?1
+             WHERE dedup_key != ''
+               AND id NOT IN (
+                   SELECT MAX(id) FROM notifications WHERE dedup_key != '' GROUP BY dedup_key
+               )",
+            params![now_mig],
+        );
+
+        // Move already-resolved historical rows out of the active inbox into History.
+        let _ = conn.execute(
+            "UPDATE notifications
+             SET archived = 1,
+                 resolved_utc = CASE WHEN resolved_utc = '' THEN created_utc ELSE resolved_utc END,
+                 updated_utc = CASE WHEN updated_utc = '' THEN created_utc ELSE updated_utc END
+             WHERE resolved = 1 AND archived = 0",
+            [],
+        );
+
+        // Reconcile v11->v12 sbta_managed_qty accurately from net executed_spot_trades (never over-claiming pre-existing wallet balances).
+        let _ = conn.execute_batch(
+            "UPDATE position_meta
+             SET sbta_managed_qty = MIN(
+                 COALESCE((SELECT CAST(p.qty_sats AS REAL) / 100000000.0 FROM positions p WHERE p.symbol = position_meta.symbol), 0.0),
+                 MAX(0.0, COALESCE((
+                     SELECT SUM(CASE WHEN upper(side) = 'BUY' THEN qty ELSE -qty END)
+                     FROM executed_spot_trades t WHERE upper(t.symbol) = upper(position_meta.symbol)
+                 ), 0.0))
+             )
+             WHERE algo_family != 'adopted_holding';
+             CREATE INDEX IF NOT EXISTS idx_notifications_dedup ON notifications(dedup_key, archived, resolved);
+             PRAGMA user_version = 13;",
+        )
+        .map_err(|e| format!("migration v12->v13 finalize failed: {e}"))?;
+    }
     Ok(())
+}
+
+/// Extracts the first `*USDT` symbol token (e.g. `SPYBUSDT`, `BTCUSDT`) from free text.
+pub fn extract_usdt_symbol(text: &str) -> Option<String> {
+    for raw in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw.len() >= 6 && raw.len() <= 16 && raw.ends_with("USDT") && raw.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            return Some(raw.to_string());
+        }
+    }
+    None
+}
+
+/// Semver comparison returning true when `a >= b` (handles optional leading `v`).
+pub fn compare_semver_ge(a: &str, b: &str) -> bool {
+    let parse = |s: &str| -> (u32, u32, u32) {
+        let mut parts = s.trim().trim_start_matches(['v', 'V']).split('.');
+        let maj = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+        let min = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+        let pat = parts
+            .next()
+            .and_then(|x| x.split(['-', '+']).next())
+            .and_then(|x| x.parse::<u32>().ok())
+            .unwrap_or(0);
+        (maj, min, pat)
+    };
+    parse(a) >= parse(b)
 }
 
 /// P1-6: Checkpoints WAL (`TRUNCATE`), rotates any previous `.bak` -> `.bak.prev`, then copies `db_path` -> `bak_path`.
@@ -8293,6 +8885,129 @@ mod tests {
         assert!(bak2.exists());
         let prev = dir.join("ledger.sqlite3.bak.prev");
         assert!(prev.exists(), "second backup must rotate prior .bak to .bak.prev");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn notification_full_lifecycle_dedup_dismiss_reconcile_and_hawl_rollover() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "sbta_notif_lifecycle_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db = LedgerDb::open(&dir)?;
+
+        // 1. IP change upsert: second hop updates in-place (never stacks duplicates!)
+        db.set_meta("ip_monitor_current_ip", "2.51.34.124")?;
+        db.set_meta("ip_monitor_whitelisted_ip", "2.49.67.118")?;
+        db.set_meta("ip_monitor_needs_binance_update", "1")?;
+        db.upsert_active_notification(
+            "public_ip_changed",
+            "public_ip_changed",
+            "warn",
+            "Public IP changed: update Binance API whitelist",
+            "IP changed from 2.49.67.118 to 2.49.70.8.",
+            true,
+        )?;
+        db.upsert_active_notification(
+            "public_ip_changed",
+            "public_ip_changed",
+            "warn",
+            "Public IP changed: update Binance API whitelist",
+            "IP changed from 2.49.70.8 to 2.51.34.124.",
+            true,
+        )?;
+        let active = db.list_notifications(50)?;
+        assert_eq!(active.iter().filter(|n| n.kind == "public_ip_changed").count(), 1);
+        assert!(active[0].message.contains("2.51.34.124"));
+        assert_eq!(db.unread_notifications_count(), 1);
+
+        // 2. IP acknowledged / matched -> reconciler auto-resolves & archives to History
+        db.set_meta("ip_monitor_whitelisted_ip", "2.51.34.124")?;
+        db.reconcile_notification_lifecycles(3.6725, "3.2.7")?;
+        assert_eq!(db.list_notifications(50)?.len(), 0);
+        assert_eq!(db.unread_notifications_count(), 0);
+        assert_eq!(db.list_archived_notifications(20)?.len(), 1);
+        assert_eq!(db.get_meta("ip_monitor_needs_binance_update", "1"), "0");
+
+        // 3. Shariah RED alert: repeated upsert stays single row; dismissing stops spam; clearing auto-resolves
+        db.upsert_active_notification(
+            "shariah_red_review:SPYBUSDT",
+            "shariah_red_review",
+            "warn",
+            "Action needed: SPYBUSDT flagged non-compliant",
+            "SPYBUSDT ($700.00) flagged non-compliant.",
+            false,
+        )?;
+        db.upsert_active_notification(
+            "shariah_red_review:SPYBUSDT",
+            "shariah_red_review",
+            "warn",
+            "Action needed: SPYBUSDT flagged non-compliant",
+            "SPYBUSDT ($705.00) flagged non-compliant.",
+            false,
+        )?;
+        assert_eq!(db.list_notifications(50)?.len(), 1);
+        let spyb_id = db.list_notifications(50)?[0].id;
+        // User dismisses -> disappears from Active, enters History, and next cycle does NOT re-spam
+        db.dismiss_notifications(Some(spyb_id), "single")?;
+        assert_eq!(db.list_notifications(50)?.len(), 0);
+        let res_again = db.upsert_active_notification(
+            "shariah_red_review:SPYBUSDT",
+            "shariah_red_review",
+            "warn",
+            "Action needed: SPYBUSDT flagged non-compliant",
+            "SPYBUSDT ($706.00) flagged non-compliant.",
+            false,
+        )?;
+        assert!(res_again.is_none(), "dismissed pre-existing RED alert must not re-spam");
+
+        // Another RED holding alert where position is NOT held -> reconciler auto-clears it
+        db.upsert_active_notification(
+            "shariah_red_review:TRXUSDT",
+            "shariah_red_review",
+            "warn",
+            "Action needed: TRXUSDT flagged non-compliant",
+            "TRXUSDT ($250.00) flagged non-compliant.",
+            false,
+        )?;
+        assert_eq!(db.list_notifications(50)?.len(), 1);
+        db.reconcile_notification_lifecycles(3.6725, "3.2.7")?;
+        assert_eq!(db.list_notifications(50)?.len(), 0, "unheld RED coin alert must auto-resolve");
+
+        // 4. Updater alert + stale staged meta auto-clear when current_version catches up
+        db.set_meta("latest_remote_version", "3.2.7")?;
+        db.set_meta("staged_update_version", "3.2.7")?;
+        db.upsert_active_notification(
+            "update_available",
+            "update_available",
+            "info",
+            "SBTA v3.2.7 update available",
+            "Update available.",
+            true,
+        )?;
+        db.reconcile_notification_lifecycles(3.6725, "3.2.7")?;
+        assert_eq!(db.list_notifications(50)?.len(), 0);
+        assert_eq!(db.get_meta("staged_update_version", "stale"), "");
+
+        // 5. Lunar Hawl Day 354 completion emits alert, and start_new_hawl_cycle clears it
+        {
+            let guard = db.conn.lock().map_err(|_| "lock poisoned".to_string())?;
+            let old_hawl = (Utc::now() - chrono::Duration::days(356)).to_rfc3339();
+            guard
+                .execute(
+                    "UPDATE account_config SET hawl_start_iso = ?1 WHERE id = 1",
+                    params![old_hawl],
+                )
+                .map_err(|e| format!("{e}"))?;
+        }
+        db.reconcile_notification_lifecycles(3.6725, "3.2.7")?;
+        let hawl_notifs = db.list_notifications(50)?;
+        assert_eq!(hawl_notifs.iter().filter(|n| n.kind == "hawl_complete").count(), 1);
+        db.start_new_hawl_cycle()?;
+        assert_eq!(db.list_notifications(50)?.len(), 0);
+        assert_eq!(db.get_config()?.hawl_day, 1);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

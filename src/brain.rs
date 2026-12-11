@@ -249,6 +249,8 @@ pub struct ArasAmbientPulse {
     pub notifications_action_target: String,
     #[serde(default)]
     pub notifications_priority: String,
+    #[serde(default)]
+    pub ai_reaction: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -523,8 +525,9 @@ impl BrainEngine {
                     || kind.contains("shariah")
                     || kind.contains("gap")
                     || kind.contains("mismatch")
-                    || kind.contains("drawdown");
-                important && !n.resolved && !n.read
+                    || kind.contains("drawdown")
+                    || kind.contains("hawl");
+                important && !n.archived && !n.resolved && !n.read
             })
             .collect();
         let unread_important_notifs = active_important_rows.len();
@@ -643,13 +646,9 @@ impl BrainEngine {
     }
 
     /// 0ms instant RAM read returning the latest cached on-device Aras AI ambient intelligence
-    /// pulse, or a crisp state-derived warm-up pulse grounded strictly in real live numbers.
+    /// pulse, reconciled with live notification/pipeline truth so Aras AI NEVER contradicts
+    /// freshly cleared or dismissed alerts while a fresh 3B LLM synthesis runs in the background.
     pub fn latest_ambient_pulse(&self, ledger: &LedgerDb, vault: &VaultManager) -> ArasAmbientPulse {
-        if let Ok(guard) = self.ambient_pulse.lock() {
-            if let Some(cached) = guard.as_ref() {
-                return cached.pulse.clone();
-            }
-        }
         let cur = self.live_context();
         let snap = if cur.seq > 0 {
             cur
@@ -663,7 +662,27 @@ impl BrainEngine {
             ))
         };
         let fx = self.cached_fx_or_default();
-        build_deterministic_ambient_pulse(&snap, &fx)
+        let fresh_fp = compute_ambient_fingerprint(&snap);
+        let deterministic = build_deterministic_ambient_pulse(&snap, &fx);
+        if let Ok(guard) = self.ambient_pulse.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.fingerprint == fresh_fp {
+                    return cached.pulse.clone();
+                }
+                // State transitioned (e.g. user cleared/acknowledged an alert) while the 3B model
+                // is synthesizing the new reaction: keep fresh LLM portfolio insights, but overlay
+                // exact reconciled notification/account/reaction truth immediately with zero lag!
+                let mut merged = cached.pulse.clone();
+                merged.notifications_summary = deterministic.notifications_summary;
+                merged.notifications_action_label = deterministic.notifications_action_label;
+                merged.notifications_action_target = deterministic.notifications_action_target;
+                merged.notifications_priority = deterministic.notifications_priority;
+                merged.account_insight = deterministic.account_insight;
+                merged.ai_reaction = deterministic.ai_reaction;
+                return merged;
+            }
+        }
+        deterministic
     }
 
     /// Non-blocking background synthesis of Aras AI ambient intelligence across every SBTA screen.
@@ -825,6 +844,7 @@ impl BrainEngine {
                 notifications_action_label: fallback_pulse.notifications_action_label,
                 notifications_action_target: fallback_pulse.notifications_action_target,
                 notifications_priority: fallback_pulse.notifications_priority,
+                ai_reaction: fallback_pulse.ai_reaction,
             };
 
             if let Ok(mut guard) = ambient_pulse.lock() {
@@ -4128,8 +4148,20 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
     } else {
         0
     };
+    let alert_sig = snap.active_important_alerts.join(",");
+    let evt_tag = match snap.reason.as_str() {
+        "ip_monitor_acknowledged"
+        | "notifications_dismissed"
+        | "notification_resolved"
+        | "notifications_read"
+        | "shariah_red_unwind"
+        | "outflow_confirmed"
+        | "hawl_started"
+        | "binance_sync_ip_verified" => snap.reason.as_str(),
+        _ => "steady",
+    };
     format!(
-        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|tred={}|dred={}|ipupd={}|alerts={}|mode={}|paused={}|key={}|env={}|cur={}",
+        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|tred={}|dred={}|ipupd={}|alerts={}|asig={}|evt={}|mode={}|paused={}|key={}|env={}|cur={}",
         eq_bucket,
         cash_bucket,
         snap.positions.len(),
@@ -4141,6 +4173,8 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
         snap.quarantined_or_dust_red_count,
         snap.ip_needs_binance_update,
         snap.unread_important_notifs,
+        alert_sig,
+        evt_tag,
         snap.ai_mode,
         snap.bot_paused,
         snap.has_matching_key,
@@ -4152,7 +4186,7 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
 fn build_ambient_compact_brief(
     snap: &LiveBrainContext,
     fx: &FxRatesSnapshot,
-    _reason: &str,
+    reason: &str,
 ) -> (String, String, bool) {
     let cur = if snap.display_currency.is_empty() {
         "USD"
@@ -4199,7 +4233,23 @@ fn build_ambient_compact_brief(
         "Balance reconciliation review pending".to_string()
     };
 
-    // Compact natural-English state brief (~95 tokens) paired with static 6-slot prompt
+    let recent_event_note = match reason {
+        "ip_monitor_acknowledged" => "User just confirmed updating their Binance API IP whitelist; IP alert cleared.",
+        "binance_sync_ip_verified" => "Authenticated Binance sync just succeeded on the new IP and auto-cleared the IP alert.",
+        "shariah_red_unwind" => "Non-compliant holding unwind just completed and cleared Shariah alerts.",
+        "outflow_confirmed" => "User just confirmed an external outflow review; ledger and P&L stay protected.",
+        "notifications_dismissed" => "User just cleared handled alerts from Notification Center.",
+        "notification_resolved" => "User just classified a balance change alert; Pure Spot P&L stays exact.",
+        "hawl_started" => "User just started a fresh 354-day Lunar Hawl cycle after Zakat review.",
+        _ => "",
+    };
+    let alerts_brief_full = if recent_event_note.is_empty() {
+        alerts_brief
+    } else {
+        format!("{recent_event_note} Current alerts: {alerts_brief}")
+    };
+
+    // Compact natural-English state brief (~105 tokens) paired with static 6-slot prompt
     // so total prefill + 6-sentence executive decode finishes cleanly in <9.5s on CPU with zero truncation.
     let compact_state = format!(
         "Portfolio: {} {} {}, {:.0}% free cash, {} open Spot positions (lead: {}), max coin {:.0}%, reserve floor {:.0}%, 20bp fee hurdle, {} tradable RED.\nIntelligence: {} regime, JEPA Gen {} ({}/{} resolved episodes, {:.0}bp RMSE), CMM tracking {} coins. Last: {}.\nAlerts: {}.",
@@ -4219,7 +4269,7 @@ fn build_ambient_compact_brief(
         snap.jepa_live_rmse_bps,
         snap.cmm_tracked_symbols,
         dec_snip,
-        alerts_brief
+        alerts_brief_full
     );
 
     // Rich numeric grounding envelope supporting exact and nearest-unit formatting in display or USD.
@@ -4431,18 +4481,19 @@ fn build_deterministic_ambient_pulse(
         )
     };
 
+    let ai_reaction = match snap.reason.as_str() {
+        "ip_monitor_acknowledged" => "Confirmed: your Binance IP whitelist update is recorded and the IP alert has been cleared.".to_string(),
+        "binance_sync_ip_verified" => "Verified: Binance accepted your new IP during sync, so I cleared the IP alert automatically.".to_string(),
+        "shariah_red_unwind" => "Unwind recorded: Shariah compliance alerts for cleared holdings have been moved to History.".to_string(),
+        "outflow_confirmed" => "Got it: your outflow classification is synced and Pure Spot P&L remains protected.".to_string(),
+        "notifications_dismissed" => "Cleared: handled alerts have been archived to History so your inbox stays clean.".to_string(),
+        "notification_resolved" => "Resolved: your balance classification is applied and synced across your ledger.".to_string(),
+        "hawl_started" => "Fresh 354-day Lunar Hawl cycle started and synced with your Zakat tracker.".to_string(),
+        _ => String::new(),
+    };
+
     let (notifications_summary, notifications_action_label, notifications_action_target, notifications_priority) =
-        if snap.tradable_held_red_count > 0 {
-            (
-                format!(
-                    "{} non-compliant RED holding requires Shariah review before new buys resume.",
-                    snap.tradable_held_red_count
-                ),
-                "Review Shariah Screening".to_string(),
-                "screening".to_string(),
-                "action_needed".to_string(),
-            )
-        } else if snap.pending_outflow_usd >= 1.0 || snap.pending_inflow_usd >= 1.0 {
+        if snap.pending_outflow_usd >= 1.0 || snap.pending_inflow_usd >= 1.0 {
             (
                 "An external balance change is awaiting classification so Pure Spot P&L stays exact."
                     .to_string(),
@@ -4475,10 +4526,12 @@ fn build_deterministic_ambient_pulse(
             let low = lead.to_ascii_lowercase();
             let (lbl, tgt) = if low.contains("ip") || low.contains("telegram") {
                 ("Open IP & Whitelist", "ip_whitelist")
-            } else if low.contains("shariah") || low.contains("red") {
+            } else if low.contains("shariah") || low.contains("red") || low.contains("non-compliant") {
                 ("Review Shariah Screening", "screening")
             } else if low.contains("balance") || low.contains("fund") || low.contains("gap") {
                 ("Review Balance Alert", "reconciliation")
+            } else if low.contains("hawl") || low.contains("zakat") {
+                ("Review Statement & Zakat", "statement")
             } else if low.contains("update") {
                 ("Open Software Updates", "updates")
             } else {
@@ -4486,13 +4539,31 @@ fn build_deterministic_ambient_pulse(
             };
             (
                 format!(
-                    "{} priority alert active: {}.",
+                    "{} active alert{}: {}.",
                     snap.unread_important_notifs,
+                    if snap.unread_important_notifs == 1 { "" } else { "s" },
                     lead.trim_end_matches('.')
                 ),
                 lbl.to_string(),
                 tgt.to_string(),
                 "action_needed".to_string(),
+            )
+        } else if !ai_reaction.is_empty() {
+            (
+                ai_reaction.clone(),
+                "View Activity".to_string(),
+                "activity".to_string(),
+                "calm".to_string(),
+            )
+        } else if snap.tradable_held_red_count > 0 {
+            (
+                format!(
+                    "{} non-compliant pre-existing holding stays buy-blocked under Shariah guard.",
+                    snap.tradable_held_red_count
+                ),
+                "View Screening".to_string(),
+                "screening".to_string(),
+                "watch".to_string(),
             )
         } else if snap.quarantined_or_dust_red_count > 0 {
             (
@@ -4538,6 +4609,7 @@ fn build_deterministic_ambient_pulse(
         notifications_action_label,
         notifications_action_target,
         notifications_priority,
+        ai_reaction: clean_ambient_prose(&ai_reaction),
     }
 }
 
