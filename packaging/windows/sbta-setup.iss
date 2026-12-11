@@ -3,7 +3,7 @@
 ; and launches straight into SBTA's full-screen guided onboarding experience.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "3.3.0"
+  #define MyAppVersion "3.3.1"
 #endif
 
 [Setup]
@@ -15,9 +15,10 @@ AppPublisherURL=https://shariah.proaras.app
 AppSupportURL=https://github.com/pro-aras/SBTA-App
 AppUpdatesURL=https://shariah.proaras.app/#/download
 DefaultDirName={autopf}\SBTA
+UsePreviousAppDir=yes
 DefaultGroupName=SBTA
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputBaseFilename=SBTA-{#MyAppVersion}-Windows-x64-Setup
 Compression=lzma2/normal
 SolidCompression=no
@@ -27,6 +28,7 @@ UninstallDisplayIcon={app}\sbta-logo.ico
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 
 [Languages]
@@ -52,8 +54,8 @@ Name: "{group}\Uninstall SBTA"; Filename: "{uninstallexe}"; IconFilename: "{app}
 Name: "{autodesktop}\SBTA"; Filename: "{app}\sbta-live.exe"; IconFilename: "{app}\sbta-logo.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\sbta-live.exe"; Description: "Launch SBTA and begin guided setup"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\sbta-live.exe"; Flags: nowait skipifnotsilent
+Filename: "{app}\sbta-live.exe"; Description: "Launch SBTA and begin guided setup"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\sbta-live.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
 var

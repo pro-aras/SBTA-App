@@ -314,11 +314,11 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Introduced unified Aras Core portfolio intelligence with automatic market crash risk protection and exposure scaling",
-    "Added autonomous self-diagnosis and Evolution Journal tracking every verified improvement and honest rejection",
-    "Replaced fragmented entry and exit rules with a single balanced target allocation engine respecting all Shariah and user risk limits",
-    "Preserved Hands-Off Pre-Existing Holdings protection so coins already held in your Binance wallet stay untouched unless you opt in",
-    "Refined Performance intelligence views across Dark and Light themes on desktop and mobile widths"
+    "Fixed automatic in-app Install & Restart across Windows, macOS, and Linux so updates reliably install in-place and reopen SBTA cleanly with clear recovery if interrupted",
+    "Added capital-aware portfolio allocation so accounts of every size from $100 to $100,000+ deploy cleanly into top Halal leaders without dropping small-account orders as dust",
+    "Added persistent live strategy memory so Aras AI remembers what it learned about current market regimes across app restarts and updates",
+    "Added continuous self-checked risk calibration that adapts crash forecasts from real market outcomes and automatically falls back whenever baseline forecasts are stronger",
+    "Preserved Hands-Off Pre-Existing Holdings protection, Shariah compliance filters, and all hard user risk limits across every portfolio size"
   ],
   "artifacts": [
     {

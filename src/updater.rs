@@ -639,33 +639,44 @@ fn parse_semver(v: &str) -> (u64, u64, u64) {
     )
 }
 
+fn normalize_os_label(os: &str) -> &'static str {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => "macos",
+        "windows" | "win32" | "win64" => "windows",
+        _ => "linux",
+    }
+}
+
+fn normalize_arch_label(arch: &str) -> &'static str {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64",
+        "universal" | "all" => "universal",
+        _ => "x64",
+    }
+}
+
 /// Selects the best matching release artifact for a given OS (`linux`, `windows`, `macos`)
-/// and architecture (`x64`, `arm64`).
+/// and architecture (`x64`/`x86_64`/`amd64`, `arm64`/`aarch64`).
 pub fn select_artifact_for_platform<'a>(
     manifest: &'a ReleaseManifestPayload,
     os: &str,
     arch: &str,
 ) -> Option<&'a ReleaseArtifact> {
-    let norm_os = match os {
-        "macos" | "darwin" => "macos",
-        "windows" => "windows",
-        _ => "linux",
-    };
-    let norm_arch = match arch {
-        "aarch64" | "arm64" => "arm64",
-        _ => "x64",
-    };
+    let norm_os = normalize_os_label(os);
+    let norm_arch = normalize_arch_label(arch);
     manifest
         .artifacts
         .iter()
-        .find(|a| a.os.eq_ignore_ascii_case(norm_os) && a.arch.eq_ignore_ascii_case(norm_arch))
+        .find(|a| {
+            normalize_os_label(&a.os) == norm_os && normalize_arch_label(&a.arch) == norm_arch
+        })
         .or_else(|| {
             // Windows ARM64 runs x64 native setup cleanly
             if norm_os == "windows" {
                 manifest
                     .artifacts
                     .iter()
-                    .find(|a| a.os.eq_ignore_ascii_case("windows"))
+                    .find(|a| normalize_os_label(&a.os) == "windows")
             } else {
                 None
             }
@@ -688,19 +699,12 @@ pub fn select_inapp_artifact_for_platform<'a>(
     arch: &str,
     exe_writable: bool,
 ) -> Option<&'a ReleaseArtifact> {
-    let norm_os = match os {
-        "macos" | "darwin" => "macos",
-        "windows" => "windows",
-        _ => "linux",
-    };
-    let norm_arch = match arch {
-        "aarch64" | "arm64" => "arm64",
-        _ => "x64",
-    };
+    let norm_os = normalize_os_label(os);
+    let norm_arch = normalize_arch_label(arch);
     if norm_os == "linux" && exe_writable {
         if let Some(tarball) = manifest.artifacts.iter().find(|a| {
-            a.os.eq_ignore_ascii_case("linux")
-                && a.arch.eq_ignore_ascii_case(norm_arch)
+            normalize_os_label(&a.os) == "linux"
+                && normalize_arch_label(&a.arch) == norm_arch
                 && is_tar_gz_artifact(a)
         }) {
             return Some(tarball);
@@ -720,11 +724,35 @@ pub fn select_inapp_artifact_for_current_platform(
     )
 }
 
+fn update_error_file_path() -> PathBuf {
+    updates_root_dir().join("last-update-error.txt")
+}
+
+fn read_persisted_update_error() -> String {
+    let p = update_error_file_path();
+    fs::read_to_string(&p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+}
+
+fn clear_persisted_update_error() {
+    let p = update_error_file_path();
+    let _ = fs::remove_file(&p);
+}
+
 /// Ensures SQLite `current_version` catches up whenever a newer binary (`APP_VERSION`) is installed.
 pub fn sync_installed_binary_version(ledger: &LedgerDb) {
     let stored = ledger.get_meta("current_version", APP_VERSION);
     if parse_semver(APP_VERSION) > parse_semver(&stored) {
         let _ = ledger.set_meta("current_version", APP_VERSION);
+        clear_persisted_update_error();
+    }
+    let staged = ledger.get_meta("staged_update_version", "");
+    if !staged.trim().is_empty() && crate::ledger::compare_semver_ge(APP_VERSION, &staged) {
+        clear_staged_update_meta(ledger);
+        clear_persisted_update_error();
     }
 }
 
@@ -874,7 +902,11 @@ pub fn get_update_status(ledger: &LedgerDb, vault: &VaultManager) -> Result<Upda
             String::new()
         },
         install_mode,
-        last_error: dl.last_error,
+        last_error: if !dl.last_error.trim().is_empty() {
+            dl.last_error
+        } else {
+            read_persisted_update_error()
+        },
     })
 }
 
@@ -1004,6 +1036,7 @@ struct ExtractedUpdateBundle {
     sbta_infer: Option<PathBuf>,
     aras_cmm: Option<PathBuf>,
     aras_jepa: Option<PathBuf>,
+    aras_core: Option<PathBuf>,
 }
 
 fn validate_tar_entry_paths(listing: &str) -> Result<(), String> {
@@ -1104,6 +1137,7 @@ fn locate_extracted_bundle(extracted_dir: &Path) -> Result<ExtractedUpdateBundle
     let mut sbta_infer: Option<PathBuf> = None;
     let mut aras_cmm: Option<PathBuf> = None;
     let mut aras_jepa: Option<PathBuf> = None;
+    let mut aras_core: Option<PathBuf> = None;
 
     while let Some((dir, depth)) = queue.pop_front() {
         if depth > 4 {
@@ -1145,6 +1179,7 @@ fn locate_extracted_bundle(extracted_dir: &Path) -> Result<ExtractedUpdateBundle
                 "sbta-infer" if sbta_infer.is_none() => sbta_infer = Some(canonical_file),
                 "aras-cmm-v1.bin" if aras_cmm.is_none() => aras_cmm = Some(canonical_file),
                 "aras-jepa-v1.bin" if aras_jepa.is_none() => aras_jepa = Some(canonical_file),
+                "aras-core-v1.bin" if aras_core.is_none() => aras_core = Some(canonical_file),
                 _ => {}
             }
         }
@@ -1168,6 +1203,7 @@ fn locate_extracted_bundle(extracted_dir: &Path) -> Result<ExtractedUpdateBundle
         sbta_infer,
         aras_cmm,
         aras_jepa,
+        aras_core,
     })
 }
 
@@ -1503,6 +1539,9 @@ fn install_optional_sibling_assets(exe_dir: &Path, bundle: &ExtractedUpdateBundl
             if let Some(ref jepa_src) = bundle.aras_jepa {
                 let _ = atomic_replace_file(jepa_src, &dir.join("aras-jepa-v1.bin"), false);
             }
+            if let Some(ref core_src) = bundle.aras_core {
+                let _ = atomic_replace_file(core_src, &dir.join("aras-core-v1.bin"), false);
+            }
         }
     }
 }
@@ -1739,15 +1778,12 @@ pub fn install_staged_update(
             false
         }
     } else if effective_mode == "windows_silent_upgrade" || effective_mode == "linux_deb_pkexec" {
-        // Verified artifact stays on disk so the detached post-exit helper applies it silently
-        // right after SBTA exits and releases port/file locks, then relaunches SBTA cleanly.
+        // Keep staged metadata intact until the upgraded binary actually boots so any cancelled
+        // UAC/pkexec prompt or transient failure can be retried cleanly without re-downloading.
+        clear_persisted_update_error();
         deferred_artifact_for_relaunch = staged_artifact_path.display().to_string();
-        clear_staged_update_meta(ledger);
         update_download_state(|s| {
             s.downloading = false;
-            s.downloaded_bytes = 0;
-            s.total_bytes = 0;
-            s.target_version.clear();
             s.last_error.clear();
         });
         true
@@ -2000,142 +2036,357 @@ fn apply_simulated_update_inner(
     })
 }
 
+#[allow(dead_code)]
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Builds a standalone UTF-8 PowerShell script that waits for `old_pid` (and any sibling
+/// `sbta-infer.exe` inside `install_dir`) to exit, removes Mark-of-the-Web on the verified
+/// installer, runs Inno Setup against the exact `install_dir` (elevating with UAC only when
+/// `needs_elevation == true`), logs every step, guarantees SBTA relaunches on both success
+/// and failure, and records any failure message in `last-update-error.txt`.
+#[allow(dead_code)]
+fn build_windows_update_script(
+    old_pid: u32,
+    setup_exe: Option<&Path>,
+    target_exe: &Path,
+    updates_dir: &Path,
+    needs_elevation: bool,
+) -> String {
+    let install_dir = target_exe
+        .parent()
+        .map(|p| {
+            p.display()
+                .to_string()
+                .trim_end_matches(['\\', '/'])
+                .to_string()
+        })
+        .unwrap_or_default();
+    let target_exe_str = ps_single_quote(&target_exe.display().to_string());
+    let install_dir_str = ps_single_quote(&install_dir);
+    let log_path = ps_single_quote(&updates_dir.join("last-update.log").display().to_string());
+    let inno_log = ps_single_quote(&updates_dir.join("inno-install.log").display().to_string());
+    let err_path = ps_single_quote(&updates_dir.join("last-update-error.txt").display().to_string());
+
+    let mut s = String::new();
+    s.push_str("$ErrorActionPreference = 'Stop'\r\n");
+    s.push_str(&format!("$oldPid = {old_pid}\r\n"));
+    s.push_str(&format!("$targetExe = '{target_exe_str}'\r\n"));
+    s.push_str(&format!("$installDir = '{install_dir_str}'\r\n"));
+    s.push_str(&format!("$logFile = '{log_path}'\r\n"));
+    s.push_str(&format!("$errFile = '{err_path}'\r\n"));
+    s.push_str(
+        "function Write-Log([string]$msg) {\r\n\
+           try { Add-Content -Path $logFile -Value (\"[\" + (Get-Date -Format 'o') + \"] \" + $msg) -Encoding UTF8 } catch {}\r\n\
+         }\r\n\
+         function Ensure-SbtaRunning {\r\n\
+           try {\r\n\
+             $running = @(Get-Process -Name 'sbta-live' -ErrorAction SilentlyContinue)\r\n\
+             if ($running.Count -eq 0 -and (Test-Path -LiteralPath $targetExe)) {\r\n\
+               Write-Log \"Launching $targetExe\"\r\n\
+               Start-Process -FilePath $targetExe -WorkingDirectory $installDir | Out-Null\r\n\
+             }\r\n\
+           } catch {\r\n\
+             Write-Log \"Relaunch fallback warning: $($_.Exception.Message)\"\r\n\
+             try { if (Test-Path -LiteralPath $targetExe) { Start-Process -FilePath $targetExe | Out-Null } } catch {}\r\n\
+           }\r\n\
+         }\r\n\
+         try { if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue } } catch {}\r\n\
+         Write-Log \"Updater helper started for old PID $oldPid (dir=$installDir)\"\r\n\
+         try { Wait-Process -Id $oldPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}\r\n\
+         for ($i = 0; $i -lt 20; $i++) {\r\n\
+           $holders = @(Get-Process -Name 'sbta-live','sbta-infer' -ErrorAction SilentlyContinue | Where-Object {\r\n\
+             try { $_.Path -and $_.Path.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }\r\n\
+           })\r\n\
+           if ($holders.Count -eq 0) { break }\r\n\
+           if ($i -ge 6) {\r\n\
+             foreach ($h in $holders) {\r\n\
+               if ($h.ProcessName -eq 'sbta-infer') { try { Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue } catch {} }\r\n\
+             }\r\n\
+           }\r\n\
+           Start-Sleep -Milliseconds 250\r\n\
+         }\r\n\
+         Start-Sleep -Milliseconds 900\r\n",
+    );
+
+    if let Some(setup) = setup_exe {
+        let setup_str = ps_single_quote(&setup.display().to_string());
+        let scope_flag = if needs_elevation {
+            "/ALLUSERS"
+        } else {
+            "/CURRENTUSER"
+        };
+        let verb_arg = if needs_elevation { " -Verb RunAs" } else { "" };
+        s.push_str(&format!("$setupExe = '{setup_str}'\r\n"));
+        s.push_str(&format!("$innoLog = '{inno_log}'\r\n"));
+        s.push_str(&format!(
+            "try {{ Unblock-File -LiteralPath $setupExe -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+             $innoArgs = @(\r\n\
+               '/SILENT',\r\n\
+               '/NORESTART',\r\n\
+               '/CLOSEAPPLICATIONS',\r\n\
+               '/FORCECLOSEAPPLICATIONS',\r\n\
+               '/SP-',\r\n\
+               '{scope_flag}',\r\n\
+               \"/DIR=`\"$installDir`\"\",\r\n\
+               \"/LOG=`\"$innoLog`\"\"\r\n\
+             )\r\n\
+             Write-Log \"Running verified installer: $setupExe ($($innoArgs -join ' '))\"\r\n\
+             try {{\r\n\
+               $proc = Start-Process -FilePath $setupExe -ArgumentList $innoArgs -PassThru -Wait{verb_arg}\r\n\
+               $code = if ($null -ne $proc) {{ $proc.ExitCode }} else {{ -1 }}\r\n\
+               Write-Log \"Installer finished with exit code $code\"\r\n\
+               if ($code -ne 0) {{\r\n\
+                 $msg = \"The update installer could not finish automatically (code $code). Please retry Install & Restart or run the downloaded installer.\"\r\n\
+                 Set-Content -Path $errFile -Value $msg -Encoding UTF8\r\n\
+               }}\r\n\
+             }} catch {{\r\n\
+               $errMsg = $_.Exception.Message\r\n\
+               Write-Log \"Installer launch failed: $errMsg\"\r\n\
+               $msg = \"The update could not start automatically. Please retry Install & Restart or approve the permission prompt.\"\r\n\
+               try {{ Set-Content -Path $errFile -Value $msg -Encoding UTF8 }} catch {{}}\r\n\
+             }}\r\n\
+             Start-Sleep -Milliseconds 1500\r\n\
+             Ensure-SbtaRunning\r\n"
+        ));
+    } else {
+        s.push_str("Ensure-SbtaRunning\r\n");
+    }
+    s
+}
+
+#[cfg(unix)]
+fn build_unix_relaunch_script(
+    plan: &RelaunchPlan,
+    exe_path: Option<&Path>,
+    updates_dir: &Path,
+) -> Option<String> {
+    let log_file = updates_dir.join("last-update.log");
+    let err_file = updates_dir.join("last-update-error.txt");
+    let log_s = log_file.display().to_string();
+    let err_s = err_file.display().to_string();
+
+    let mut script = String::from("#!/bin/sh\nset -u\n");
+    script.push_str(&format!("LOG_FILE=\"{}\"\n", log_s.replace('"', "\\\"")));
+    script.push_str(&format!("ERR_FILE=\"{}\"\n", err_s.replace('"', "\\\"")));
+    script.push_str("rm -f \"$ERR_FILE\" 2>/dev/null || true\n");
+    script.push_str("pid=$1\nshift\n");
+    script.push_str(
+        "n=0\nwhile kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 150 ]; do\n  sleep 0.1\n  n=$((n+1))\ndone\nsleep 0.2\n",
+    );
+
+    match plan {
+        RelaunchPlan::LinuxDebPkexec(_) => {
+            exe_path?;
+            script.push_str("deb=$1\nshift\n");
+            script.push_str(
+                "if pkexec dpkg -i \"$deb\" >>\"$LOG_FILE\" 2>&1; then\n\
+                   exec \"$@\" >>\"$LOG_FILE\" 2>&1\n\
+                 else\n\
+                   rc=$?\n\
+                   printf 'The system package update did not complete (code %s). Please retry Install & Restart.\\n' \"$rc\" >\"$ERR_FILE\"\n\
+                   exec \"$@\" >>\"$LOG_FILE\" 2>&1\n\
+                 fi\n",
+            );
+            Some(script)
+        }
+        RelaunchPlan::MacosAppBundleRelaunch => {
+            let _ = exe_path?;
+            script.push_str("app=$1\nshift\n");
+            script.push_str(
+                "xattr -dr com.apple.quarantine \"$app\" >>\"$LOG_FILE\" 2>&1 || true\n\
+                 if open -n \"$app\" >>\"$LOG_FILE\" 2>&1; then\n\
+                   exit 0\n\
+                 fi\n\
+                 exec \"$@\" >>\"$LOG_FILE\" 2>&1\n",
+            );
+            Some(script)
+        }
+        _ => {
+            exe_path?;
+            script.push_str("exec \"$@\" >>\"$LOG_FILE\" 2>&1\n");
+            Some(script)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_detached_unix_script(
+    script_path: &Path,
+    script_args: &[std::ffi::OsString],
+) -> Result<(), String> {
+    use std::process::Stdio;
+    let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
+    let systemd_run = ["/usr/bin/systemd-run", "/bin/systemd-run"]
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .copied();
+    if under_systemd {
+        if let Some(sr) = systemd_run {
+            let unit = format!("sbta-relaunch-{}-{}", std::process::id(), rand::random::<u32>());
+            if Command::new(sr)
+                .args(["--user", "--scope", "--quiet", &format!("--unit={unit}"), "--", "/bin/sh"])
+                .arg(script_path)
+                .args(script_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let setsid_bin = ["/usr/bin/setsid", "/bin/setsid"]
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .copied();
+    if let Some(ss) = setsid_bin {
+        if Command::new(ss)
+            .arg("-f")
+            .arg("/bin/sh")
+            .arg(script_path)
+            .args(script_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg("nohup /bin/sh \"$@\" </dev/null >/dev/null 2>&1 &")
+        .arg("_")
+        .arg(script_path)
+        .args(script_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed spawning detached unix relaunch helper: {e}"))?;
+    Ok(())
+}
+
 fn spawn_detached_relaunch_helper(
     plan: &RelaunchPlan,
     exe_path: Option<&Path>,
     args: &[std::ffi::OsString],
-) {
-    use std::process::Stdio;
+) -> Result<(), String> {
     let old_pid = std::process::id();
+    let updates_dir = updates_root_dir();
+    let _ = fs::create_dir_all(&updates_dir);
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let flags = DETACHED_PROCESS | CREATE_NO_WINDOW;
+        let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
 
-        match plan {
-            RelaunchPlan::WindowsSilentInstaller(setup_exe) => {
-                // Wait cleanly for the current SBTA PID to exit, then run Inno Setup silently
-                // (no wizard UI, no reboot) which swaps binaries and auto-relaunches sbta-live.exe.
-                let setup_str = setup_exe.display().to_string().replace('\'', "''");
-                let ps_script = format!(
-                    "try {{ Wait-Process -Id {old_pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
-                     Start-Sleep -Milliseconds 250; \
-                     Start-Process -FilePath '{setup_str}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS','/FORCECLOSEAPPLICATIONS','/SP-'"
-                );
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(flags)
-                    .spawn();
-            }
-            _ => {
-                if let Some(exe) = exe_path {
-                    let exe_str = exe.display().to_string().replace('\'', "''");
-                    let ps_script = format!(
-                        "try {{ Wait-Process -Id {old_pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
-                         Start-Sleep -Milliseconds 250; \
-                         Start-Process -FilePath '{exe_str}'"
-                    );
-                    let _ = Command::new("powershell.exe")
-                        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .creation_flags(flags)
-                        .spawn();
-                }
-            }
-        }
+        let target_exe = exe_path.ok_or_else(|| "current executable path unavailable".to_string())?;
+        let setup_opt = match plan {
+            RelaunchPlan::WindowsSilentInstaller(setup_exe) => Some(setup_exe.as_path()),
+            _ => None,
+        };
+        let needs_elevation = !current_exe_is_user_writable();
+        let script_body = build_windows_update_script(
+            old_pid,
+            setup_opt,
+            target_exe,
+            &updates_dir,
+            needs_elevation,
+        );
+        let script_path = updates_dir.join("apply-update.ps1");
+        // Write UTF-8 with BOM so Windows PowerShell 5.1 preserves non-ASCII user profile paths.
+        let mut bytes = Vec::with_capacity(script_body.len() + 3);
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        bytes.extend_from_slice(script_body.as_bytes());
+        fs::write(&script_path, bytes)
+            .map_err(|e| format!("failed writing Windows updater helper script: {e}"))?;
+
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|r| {
+                PathBuf::from(r)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        Command::new(ps_exe)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+            .map_err(|e| format!("failed spawning Windows updater helper: {e}"))?;
+        let _ = args;
+        return Ok(());
     }
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(script_body) = build_unix_relaunch_script(plan, exe_path, &updates_dir) else {
+            return Err("current executable path unavailable for relaunch".to_string());
+        };
+        let script_path = updates_dir.join("apply-update.sh");
+        fs::write(&script_path, script_body)
+            .map_err(|e| format!("failed writing unix relaunch helper: {e}"))?;
+        let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700));
+
+        let mut script_args: Vec<std::ffi::OsString> = Vec::new();
+        script_args.push(old_pid.to_string().into());
         match plan {
             RelaunchPlan::LinuxDebPkexec(deb_path) => {
+                script_args.push(deb_path.as_os_str().to_os_string());
                 if let Some(exe) = exe_path {
-                    // Wait for old SBTA PID to exit & free TCP port, install verified .deb via
-                    // single pkexec prompt, then exec the freshly installed SBTA binary cleanly.
-                    let script = "pid=$1; deb=$2; shift 2; n=0; \
-                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
-                                  if pkexec dpkg -i \"$deb\"; then exec \"$@\"; fi";
-                    let _ = Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(script)
-                        .arg("_")
-                        .arg(old_pid.to_string())
-                        .arg(deb_path)
-                        .arg(exe)
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                    script_args.push(exe.as_os_str().to_os_string());
+                    script_args.extend(args.iter().cloned());
                 }
             }
             RelaunchPlan::MacosAppBundleRelaunch => {
-                if let Some(bundle) = exe_path.and_then(detect_macos_app_bundle_from_exe) {
-                    let script = "pid=$1; app=$2; n=0; \
-                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
-                                  exec open -n \"$app\"";
-                    let _ = Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(script)
-                        .arg("_")
-                        .arg(old_pid.to_string())
-                        .arg(bundle)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
-                } else if let Some(exe) = exe_path {
-                    let script = "pid=$1; shift; n=0; \
-                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
-                                  exec \"$@\"";
-                    let _ = Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(script)
-                        .arg("_")
-                        .arg(old_pid.to_string())
-                        .arg(exe)
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                let bundle = exe_path
+                    .and_then(detect_macos_app_bundle_from_exe)
+                    .unwrap_or_else(|| PathBuf::from("/Applications/SBTA.app"));
+                script_args.push(bundle.into_os_string());
+                if let Some(exe) = exe_path {
+                    script_args.push(exe.as_os_str().to_os_string());
+                    script_args.extend(args.iter().cloned());
                 }
             }
             _ => {
                 if let Some(exe) = exe_path {
-                    // Wait until old SBTA process exits cleanly (releasing port 8795 and SQLite WAL
-                    // locks) before launching the freshly swapped binary — zero port collision.
-                    let script = "pid=$1; shift; n=0; \
-                                  while kill -0 \"$pid\" 2>/dev/null && [ \"$n\" -lt 120 ]; do sleep 0.1; n=$((n+1)); done; \
-                                  exec \"$@\"";
-                    let _ = Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(script)
-                        .arg("_")
-                        .arg(old_pid.to_string())
-                        .arg(exe)
-                        .args(args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn();
+                    script_args.push(exe.as_os_str().to_os_string());
+                    script_args.extend(args.iter().cloned());
                 }
             }
         }
+        spawn_detached_unix_script(&script_path, &script_args)
     }
 }
 
 /// Spawns a detached task that waits 450ms for the HTTP install response to flush,
 /// stops the owned local AI worker cleanly, spawns a detached PID-watcher helper that waits
-/// for this process to exit (releasing TCP port and file handles), and exits 0.
+/// for this process to exit (releasing TCP port and file handles), and exits 0 only if the
+/// detached helper started cleanly.
 pub fn schedule_self_relaunch_after_install<F>(plan: RelaunchPlan, before_exit: F)
 where
     F: FnOnce() + Send + 'static,
@@ -2145,19 +2396,34 @@ where
         .ok();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
+    let run_relaunch = move || {
+        before_exit();
+        match spawn_detached_relaunch_helper(&plan, exe_path.as_deref(), &args) {
+            Ok(()) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                let _ = fs::create_dir_all(updates_root_dir());
+                let _ = fs::write(
+                    update_error_file_path(),
+                    format!("Could not start the automatic restart helper: {err}"),
+                );
+                update_download_state(|s| {
+                    s.last_error = format!("Could not start the automatic restart helper: {err}");
+                });
+            }
+        }
+    };
+
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-            before_exit();
-            spawn_detached_relaunch_helper(&plan, exe_path.as_deref(), &args);
-            std::process::exit(0);
+            run_relaunch();
         });
     } else {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(450));
-            before_exit();
-            spawn_detached_relaunch_helper(&plan, exe_path.as_deref(), &args);
-            std::process::exit(0);
+            run_relaunch();
         });
     }
 }
@@ -2543,6 +2809,8 @@ mod tests {
             .map_err(|e| e.to_string())?;
         fs::write(stage.join("models/aras-jepa-v1.bin"), b"JEPA_TEST_BYTES")
             .map_err(|e| e.to_string())?;
+        fs::write(stage.join("models/aras-core-v1.bin"), b"ARASCOR1_TEST_BYTES")
+            .map_err(|e| e.to_string())?;
 
         let src_tar = dir.join("source.tar.gz");
         let tar_status = Command::new("tar")
@@ -2608,6 +2876,7 @@ mod tests {
         assert!(bundle.sbta_infer.as_ref().is_some_and(|p| p.is_file()));
         assert!(bundle.aras_cmm.as_ref().is_some_and(|p| p.is_file()));
         assert!(bundle.aras_jepa.as_ref().is_some_and(|p| p.is_file()));
+        assert!(bundle.aras_core.as_ref().is_some_and(|p| p.is_file()));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -2688,5 +2957,153 @@ mod tests {
             relaunch_plan_from_result(&win_res),
             RelaunchPlan::WindowsSilentInstaller(PathBuf::from("C:\\Users\\demo\\Setup.exe"))
         );
+    }
+
+    #[test]
+    fn manifest_arch_aliases_match_linux_macos_and_windows_cleanly() {
+        let payload = ReleaseManifestPayload {
+            app: "sbta-live".into(),
+            version: "3.3.1".into(),
+            published_at_iso: "2026-12-11T15:00:00Z".into(),
+            notes: vec![],
+            artifacts: vec![
+                ReleaseArtifact {
+                    name: "sbta_3.3.1_amd64.deb".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    format: "deb".into(),
+                    size_bytes: 100,
+                    sha256: "a".repeat(64),
+                    url: "/downloads/sbta_3.3.1_amd64.deb".into(),
+                },
+                ReleaseArtifact {
+                    name: "sbta-linux-x64.tar.gz".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    format: "tar.gz".into(),
+                    size_bytes: 100,
+                    sha256: "b".repeat(64),
+                    url: "/downloads/sbta-linux-x64.tar.gz".into(),
+                },
+                ReleaseArtifact {
+                    name: "SBTA-3.3.1-macOS-arm64.dmg".into(),
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    format: "dmg".into(),
+                    size_bytes: 100,
+                    sha256: "c".repeat(64),
+                    url: "/downloads/SBTA-3.3.1-macOS-arm64.dmg".into(),
+                },
+                ReleaseArtifact {
+                    name: "SBTA-3.3.1-Windows-x64-Setup.exe".into(),
+                    os: "windows".into(),
+                    arch: "amd64".into(),
+                    format: "exe".into(),
+                    size_bytes: 100,
+                    sha256: "d".repeat(64),
+                    url: "/downloads/SBTA-3.3.1-Windows-x64-Setup.exe".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            select_inapp_artifact_for_platform(&payload, "linux", "x86_64", true)
+                .map(|a| a.name.as_str()),
+            Some("sbta-linux-x64.tar.gz")
+        );
+        assert_eq!(
+            select_inapp_artifact_for_platform(&payload, "linux", "x86_64", false)
+                .map(|a| a.name.as_str()),
+            Some("sbta_3.3.1_amd64.deb")
+        );
+        assert_eq!(
+            select_inapp_artifact_for_platform(&payload, "macos", "aarch64", true)
+                .map(|a| a.name.as_str()),
+            Some("SBTA-3.3.1-macOS-arm64.dmg")
+        );
+        assert_eq!(
+            select_inapp_artifact_for_platform(&payload, "windows", "x86_64", true)
+                .map(|a| a.name.as_str()),
+            Some("SBTA-3.3.1-Windows-x64-Setup.exe")
+        );
+    }
+
+    #[test]
+    fn windows_update_script_handles_spaces_elevation_logging_and_relaunch() {
+        let setup = Path::new("C:\\Users\\Demo User\\AppData\\Local\\sbta\\updates\\3.3.1\\SBTA-3.3.1-Windows-x64-Setup.exe");
+        let target_admin = Path::new("C:\\Program Files\\SBTA\\sbta-live.exe");
+        let upd_dir = Path::new("C:\\Users\\Demo User\\AppData\\Local\\sbta\\updates");
+
+        let admin_ps = build_windows_update_script(4242, Some(setup), target_admin, upd_dir, true);
+        assert!(admin_ps.contains("$oldPid = 4242"));
+        assert!(admin_ps.contains("Unblock-File"));
+        assert!(admin_ps.contains("'/SILENT'"));
+        assert!(admin_ps.contains("'/ALLUSERS'"));
+        assert!(admin_ps.contains("-Verb RunAs"));
+        assert!(admin_ps.contains("-PassThru -Wait"));
+        assert!(admin_ps.contains("\"/DIR=`\"$installDir`\"\""));
+        assert!(admin_ps.contains("Ensure-SbtaRunning"));
+        assert!(admin_ps.contains("last-update-error.txt"));
+        assert!(admin_ps.contains("C:\\Program Files\\SBTA"));
+
+        let user_ps = build_windows_update_script(
+            4242,
+            Some(setup),
+            Path::new("C:\\Users\\Demo User\\AppData\\Local\\Programs\\SBTA\\sbta-live.exe"),
+            upd_dir,
+            false,
+        );
+        assert!(user_ps.contains("'/CURRENTUSER'"));
+        assert!(!user_ps.contains("-Verb RunAs"));
+        assert!(user_ps.contains("Ensure-SbtaRunning"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_unix_relaunch_helper_survives_parent_exit_and_launches_replacement() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sbta_relaunch_e2e_{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let proof_file = dir.join("relaunched.txt");
+        let target_exe = dir.join("fake-sbta-live.sh");
+        fs::write(
+            &target_exe,
+            format!("#!/bin/sh\necho \"restarted:$1\" > \"{}\"\n", proof_file.display()),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+
+        // Spawn a short-lived dummy parent process whose PID our detached helper waits on.
+        let mut dummy = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.25"])
+            .spawn()
+            .map_err(|e| format!("failed spawning dummy parent: {e}"))?;
+        let dummy_pid = dummy.id();
+
+        let script_body = build_unix_relaunch_script(&RelaunchPlan::SelfRelaunch, Some(&target_exe), &dir)
+            .ok_or_else(|| "missing unix relaunch script".to_string())?;
+        let script_path = dir.join("apply-update.sh");
+        fs::write(&script_path, script_body).map_err(|e| e.to_string())?;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+
+        let sargs: Vec<std::ffi::OsString> = vec![
+            dummy_pid.to_string().into(),
+            target_exe.as_os_str().to_os_string(),
+            "v3.3.1".into(),
+        ];
+        spawn_detached_unix_script(&script_path, &sargs)?;
+
+        let _ = dummy.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !proof_file.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let content = fs::read_to_string(&proof_file)
+            .map_err(|e| format!("detached relaunch helper did not launch target binary: {e}"))?;
+        assert_eq!(content.trim(), "restarted:v3.3.1");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

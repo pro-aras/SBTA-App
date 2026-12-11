@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-const MIN_TRADE_USD: f64 = 20.0;
+const MIN_TRADE_USD: f64 = 11.0;
 const MIN_UNWIND_USD: f64 = 5.0;
 const MAX_NEW_ENTRIES_PER_CYCLE: usize = 3;
 
@@ -1648,7 +1648,7 @@ impl SpotEngine {
                 let val_usd = qty * cur_px;
                 let meta_opt = ledger.get_position_meta(sym).ok().flatten();
                 let managed_ok = !is_red
-                    && val_usd >= 15.0
+                    && val_usd >= MIN_TRADE_USD
                     && should_manage_holding(profile.manage_existing_holdings, meta_opt.as_ref());
                 let sellable_qty = if managed_ok {
                     capped_sellable_qty(qty, profile.manage_existing_holdings, meta_opt.as_ref())
@@ -1663,7 +1663,7 @@ impl SpotEngine {
                     0.0
                 };
                 current_weights.insert(sym.clone(), managed_w);
-                managed_allowed_map.insert(sym.clone(), managed_ok || (val_usd < 15.0 && is_green));
+                managed_allowed_map.insert(sym.clone(), managed_ok || (val_usd < MIN_TRADE_USD && is_green));
             } else {
                 current_weights.insert(sym.clone(), 0.0);
                 managed_allowed_map.insert(sym.clone(), is_green);
@@ -1676,12 +1676,15 @@ impl SpotEngine {
             daily_loss_stop_hit: daily_stop_hit,
             drawdown_pause_hit: dd_pause_hit,
             fee_bps_roundtrip: SPOT_ROUNDTRIP_FEE_BPS as f64,
+            total_equity_usd: total_eq_usd,
+            min_order_usd: MIN_TRADE_USD,
         };
         // Severe bearish news from 3B News Radar lowers target exposure E only; never raises risk or auto-sells.
         let news_caution_cap = compute_news_caution_cap(&news_lookup);
 
-        // Single unified Aras Core portfolio allocation (replaces legacy 4-veto entry / OR-of-5 exit stack).
-        let aras_decision = brain.step_aras_core_allocation(
+        // Single unified Aras Core portfolio allocation (capital-aware + persistent online learning).
+        let aras_decision = brain.step_aras_core_allocation_persisted(
+            ledger,
             &aras_bars,
             &current_weights,
             free_cash_frac,
@@ -3123,6 +3126,7 @@ mod tests {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: SPOT_ROUNDTRIP_FEE_BPS as f64,
+            ..HardRiskConstraints::default()
         };
 
         let base_dec = eng.step_and_allocate_with_eligibility(

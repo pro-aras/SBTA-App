@@ -300,6 +300,7 @@ pub struct BrainEngine {
     harness: Arc<QwenHarness>,
     http: reqwest::Client,
     aras_core: Arc<Mutex<ArasCoreEngine>>,
+    aras_core_online_hydrated: AtomicBool,
     last_aras_core_allocation: Mutex<Option<ArasCoreAllocationDecision>>,
     cmm: Mutex<CmmEngine>,
     cmm_hydrated: AtomicBool,
@@ -334,6 +335,7 @@ impl BrainEngine {
             harness: Arc::new(QwenHarness::new()),
             http,
             aras_core,
+            aras_core_online_hydrated: AtomicBool::new(false),
             last_aras_core_allocation: Mutex::new(None),
             cmm: Mutex::new(CmmEngine::load_default()),
             cmm_hydrated: AtomicBool::new(false),
@@ -374,6 +376,51 @@ impl BrainEngine {
             false,
         )
         .status_view()
+    }
+
+    /// Hydrates persistent online stance weights and self-gated residual calibration from SQLite
+    /// once per process lifetime so restarts and updates preserve everything learned live.
+    pub fn hydrate_aras_core_online_state(&self, ledger: &LedgerDb) {
+        if self.aras_core_online_hydrated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let saved = ledger.get_meta("aras_core_online_state_v1", "");
+        if saved.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.aras_core.lock() {
+            let _ = guard.import_online_state_json(&saved);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_aras_core_allocation_persisted(
+        &self,
+        ledger: &LedgerDb,
+        bars_by_sym: &HashMap<String, Vec<sbta_features::Bar>>,
+        current_weights: &HashMap<String, f64>,
+        free_cash_frac: f64,
+        user_caps: &HardRiskConstraints,
+        news_caution_cap: Option<f64>,
+        shariah_green: Option<&HashMap<String, bool>>,
+        managed_allowed: Option<&HashMap<String, bool>>,
+    ) -> ArasCoreAllocationDecision {
+        self.hydrate_aras_core_online_state(ledger);
+        let decision = self.step_aras_core_allocation(
+            bars_by_sym,
+            current_weights,
+            free_cash_frac,
+            user_caps,
+            news_caution_cap,
+            shariah_green,
+            managed_allowed,
+        );
+        if let Ok(guard) = self.aras_core.lock() {
+            if let Ok(json_state) = guard.export_online_state_json() {
+                let _ = ledger.set_meta("aras_core_online_state_v1", &json_state);
+            }
+        }
+        decision
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -515,6 +562,7 @@ impl BrainEngine {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            ..HardRiskConstraints::default()
         };
 
         // 3. Diagnose loss causes across full-information counterfactual history.
@@ -948,6 +996,7 @@ impl BrainEngine {
 
         let cmm_st = self.cmm_status(ledger);
         let cmm_signals = self.latest_cmm_signals(ledger);
+        self.hydrate_aras_core_online_state(ledger);
         let aras_st = self.aras_core_status();
         let cycle_blocks = self.latest_cycle_block_reasons();
         let recent_decisions: Vec<String> = ledger

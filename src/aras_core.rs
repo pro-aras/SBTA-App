@@ -1721,6 +1721,16 @@ pub struct HardRiskConstraints {
     pub daily_loss_stop_hit: bool,
     pub drawdown_pause_hit: bool,
     pub fee_bps_roundtrip: f64,
+    /// Total synced account equity in USD (`<= 0.0` = scale-invariant / unbounded mode).
+    #[serde(default)]
+    pub total_equity_usd: f64,
+    /// Minimum executable order notional in USD (safely above exchange `MIN_NOTIONAL`).
+    #[serde(default = "default_min_order_usd")]
+    pub min_order_usd: f64,
+}
+
+fn default_min_order_usd() -> f64 {
+    11.0
 }
 
 impl Default for HardRiskConstraints {
@@ -1731,8 +1741,165 @@ impl Default for HardRiskConstraints {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            total_equity_usd: 0.0,
+            min_order_usd: default_min_order_usd(),
         }
     }
+}
+
+/// Minimum meaningful portfolio slot weight (`1%`) so demoted-expert `alpha_share` dust tails
+/// are pruned consistently across `$10k` and `$100k+` accounts (preserving exact scale invariance).
+const MIN_MEANINGFUL_SLOT_WEIGHT: f64 = 0.01;
+
+/// Continuous capital-aware portfolio slot consolidator (zero hardcoded dollar tiers).
+///
+/// Given raw blended target weights `raw_target` across `elig` symbols, account equity
+/// `total_equity_usd`, and exchange minimum ticket `min_order_usd`:
+/// - Computes `w_min_slot = (min_order_usd / total_equity_usd).max(0.01)`.
+/// - When desired total exposure `B * total_equity_usd < min_order_usd` (or `max_coin_pct` cannot
+///   fit one ticket), stays cleanly in cash (`0.0`) rather than forcing bad trades.
+/// - Otherwise consolidates sub-minimum dust tails into the highest-conviction leaders (with
+///   sticky hold-hysteresis for already-held viable coins) using proportional water-filling
+///   strictly bounded by `max_coin_pct` per coin and `min(B, max_invested)` total.
+pub fn project_capital_aware_weights(
+    raw_target: &[f64],
+    cur_weights: &[f64],
+    elig: &[bool],
+    total_equity_usd: f64,
+    min_order_usd: f64,
+    max_coin_pct: f64,
+    max_invested: f64,
+) -> Vec<f64> {
+    let n = raw_target.len();
+    let max_c = max_coin_pct.clamp(0.0, 1.0);
+    let max_inv = max_invested.clamp(0.0, 1.0);
+    let mut tgt = vec![0.0; n];
+    for i in 0..n {
+        if elig.get(i).copied().unwrap_or(false) && raw_target[i].is_finite() {
+            tgt[i] = raw_target[i].clamp(0.0, max_c);
+        }
+    }
+
+    let (w_min_slot, min_ticket_frac) = if total_equity_usd.is_finite()
+        && total_equity_usd > 0.0
+        && min_order_usd.is_finite()
+        && min_order_usd > 0.0
+    {
+        let ticket_f = (min_order_usd / total_equity_usd).clamp(0.0, 1.0);
+        (ticket_f.max(MIN_MEANINGFUL_SLOT_WEIGHT).min(1.0), ticket_f)
+    } else {
+        (MIN_MEANINGFUL_SLOT_WEIGHT, 0.0)
+    };
+
+    let total_budget = tgt.iter().sum::<f64>().min(max_inv);
+    if min_ticket_frac > 0.0 && (total_budget + 1e-12 < min_ticket_frac || max_c + 1e-12 < min_ticket_frac) {
+        return vec![0.0; n];
+    }
+    let pos_idx: Vec<usize> = (0..n).filter(|&i| tgt[i] > 1e-9).collect();
+    if pos_idx.is_empty() {
+        return vec![0.0; n];
+    }
+
+    // Zero-distortion fast path: if every positive coin already clears `w_min_slot`, keep exact weights.
+    if pos_idx.iter().all(|&i| tgt[i] + 1e-12 >= w_min_slot) {
+        let s: f64 = tgt.iter().sum();
+        if s > max_inv && s > 1e-12 {
+            let sc = max_inv / s;
+            for w in &mut tgt {
+                *w *= sc;
+            }
+        }
+        return tgt;
+    }
+
+    // Rank active candidates with sticky hold-hysteresis for already-held viable coins.
+    let mut scored: Vec<(f64, usize)> = pos_idx
+        .into_iter()
+        .map(|i| {
+            let cur_w = cur_weights.get(i).copied().unwrap_or(0.0);
+            let hold_bonus = if cur_w >= w_min_slot { 0.50 * w_min_slot } else { 0.0 };
+            (tgt[i] + hold_bonus, i)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut active: Vec<usize> = scored.into_iter().map(|(_, i)| i).collect();
+
+    if min_ticket_frac > 1e-12 {
+        let k_aff = ((total_budget / min_ticket_frac).floor() as usize).max(1);
+        if active.len() > k_aff {
+            active.truncate(k_aff);
+        }
+    }
+
+    while !active.is_empty() {
+        let k = active.len();
+        let mut alloc = vec![0.0; k];
+        let base_mass: Vec<f64> = active.iter().map(|&i| tgt[i]).collect();
+        let mut rem = total_budget.min((k as f64) * max_c);
+        let mut uncapped = vec![true; k];
+
+        for _ in 0..=k {
+            if rem <= 1e-12 {
+                break;
+            }
+            let msum: f64 = (0..k)
+                .filter(|&j| uncapped[j])
+                .map(|j| base_mass[j])
+                .sum();
+            if msum <= 1e-12 {
+                break;
+            }
+            let mut overflow = 0.0;
+            let mut changed = false;
+            for j in 0..k {
+                if !uncapped[j] {
+                    continue;
+                }
+                let add = rem * (base_mass[j] / msum);
+                if alloc[j] + add > max_c + 1e-12 {
+                    overflow += (alloc[j] + add) - max_c;
+                    alloc[j] = max_c;
+                    uncapped[j] = false;
+                    changed = true;
+                } else {
+                    alloc[j] += add;
+                }
+            }
+            rem = overflow;
+            if !changed {
+                break;
+            }
+        }
+
+        let mut min_j = 0usize;
+        for j in 1..k {
+            if alloc[j] < alloc[min_j] {
+                min_j = j;
+            }
+        }
+        if alloc[min_j] + 1e-12 >= w_min_slot {
+            let mut out = vec![0.0; n];
+            for (j, &idx) in active.iter().enumerate() {
+                out[idx] = alloc[j].clamp(0.0, max_c);
+            }
+            return out;
+        }
+        if k == 1 {
+            if min_ticket_frac > 0.0 && alloc[0] + 1e-12 >= min_ticket_frac {
+                let mut out = vec![0.0; n];
+                out[active[0]] = alloc[0].clamp(0.0, max_c);
+                return out;
+            }
+            return vec![0.0; n];
+        }
+        active.remove(min_j);
+    }
+
+    vec![0.0; n]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4364,6 +4531,14 @@ pub struct ArasCoreStatusView {
     pub demoted_weakness_stance: String,
     #[serde(default)]
     pub latest_step_trace: Vec<StepReasoningEntry>,
+    #[serde(default)]
+    pub online_cal_samples: u64,
+    #[serde(default)]
+    pub online_cal_trust_pct: f64,
+    #[serde(default)]
+    pub online_cal_brier_gain_pct: f64,
+    #[serde(default)]
+    pub active_capital_slots: usize,
 }
 
 fn default_step_depth_f64() -> f64 {
@@ -4382,9 +4557,234 @@ const ONLINE_STANCE_NAMES: [&str; 5] = [
     "Broad Recovery",
 ];
 
+fn logit_clamped(p: f64) -> f64 {
+    let pc = p.clamp(1e-5, 1.0 - 1e-5);
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Strictly causal 24-bar lagged pending observation for `OnlineResidualCalibrator`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalPendingSample {
+    pub bar_seq: u64,
+    pub z_norm: Vec<f32>,
+    pub base_p_dd_24h: f64,
+    pub entry_close: f64,
+    pub min_close: f64,
+    pub vol_24h: f64,
+}
+
+/// Strictly causal, 24h-lagged, self-gated Online Residual Hazard Calibrator.
+///
+/// Learns bounded logistic logit calibration `(bias_dd, w_dd · z_norm)` from realized 24h
+/// drawdowns with L2 prior decay toward `0.0`. Automatically engages (`trust_alpha in [0, 1]`)
+/// ONLY when its causal out-of-sample Brier score beats the frozen base StepJEPA head across
+/// at least 48 realizations — and immediately disengages (`trust = 0`) if it ever degrades.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnlineResidualCalibrator {
+    pub bias_dd: f64,
+    pub w_dd: Vec<f64>,
+    pub base_brier_ema: f64,
+    pub online_brier_ema: f64,
+    pub n_realized: u64,
+    pub bar_seq: u64,
+    #[serde(default)]
+    pub pending_by_sym: HashMap<String, VecDeque<CalPendingSample>>,
+}
+
+impl Default for OnlineResidualCalibrator {
+    fn default() -> Self {
+        Self::new(48)
+    }
+}
+
+impl OnlineResidualCalibrator {
+    pub fn new(d_latent: usize) -> Self {
+        Self {
+            bias_dd: 0.0,
+            w_dd: vec![0.0; d_latent.clamp(1, 512)],
+            base_brier_ema: 0.20,
+            online_brier_ema: 0.20,
+            n_realized: 0,
+            bar_seq: 0,
+            pending_by_sym: HashMap::new(),
+        }
+    }
+
+    pub fn trust_alpha(&self) -> f64 {
+        if self.n_realized < 48 || !self.base_brier_ema.is_finite() || !self.online_brier_ema.is_finite() {
+            return 0.0;
+        }
+        if self.online_brier_ema < self.base_brier_ema {
+            ((self.base_brier_ema - self.online_brier_ema) / 0.015).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn brier_gain_pct(&self) -> f64 {
+        if self.n_realized < 12 || self.base_brier_ema <= 1e-6 {
+            return 0.0;
+        }
+        ((self.base_brier_ema - self.online_brier_ema) / self.base_brier_ema * 100.0)
+            .clamp(-100.0, 100.0)
+    }
+
+    fn normalize_latent(latent: &[f32], dim: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; dim];
+        let mut sq = 0.0f64;
+        let lim = latent.len().min(dim);
+        for i in 0..lim {
+            let v = if latent[i].is_finite() { latent[i] as f64 } else { 0.0 };
+            sq += v * v;
+        }
+        let inv = 1.0 / (sq.sqrt() + 1.0);
+        for i in 0..lim {
+            let v = if latent[i].is_finite() { latent[i] as f64 } else { 0.0 };
+            out[i] = (v * inv) as f32;
+        }
+        out
+    }
+
+    fn delta_logit_from_norm(&self, z_norm: &[f32]) -> f64 {
+        let mut dot = 0.0;
+        for (w, &z) in self.w_dd.iter().zip(z_norm.iter()) {
+            dot += (*w) * (z as f64);
+        }
+        (self.bias_dd + dot).clamp(-0.75, 0.75)
+    }
+
+    /// Advances causal bar clock, realizes any buffered predictions aged `>= 24` bars using
+    /// observed closes/lows, updates online weights, and returns calibrated `(p_dd_24h, p_dd_7d)`.
+    pub fn observe_and_calibrate_symbol(
+        &mut self,
+        sym: &str,
+        latent: &[f32],
+        base_p_dd_24h: f64,
+        base_p_dd_7d: f64,
+        bar_close: f64,
+        bar_low: f64,
+        vol_24h: f64,
+    ) -> (f64, f64) {
+        if !(bar_close.is_finite() && bar_close > 0.0) {
+            return (base_p_dd_24h.clamp(0.0, 1.0), base_p_dd_7d.clamp(0.0, 1.0));
+        }
+        let low_eff = if bar_low.is_finite() && bar_low > 0.0 {
+            bar_low.min(bar_close)
+        } else {
+            bar_close
+        };
+        let dim = self.w_dd.len();
+        let cur_seq = self.bar_seq;
+        let trust = self.trust_alpha();
+
+        let mut realized: Vec<CalPendingSample> = Vec::new();
+        {
+            let q = self
+                .pending_by_sym
+                .entry(sym.to_string())
+                .or_insert_with(|| VecDeque::with_capacity(28));
+            for sample in q.iter_mut() {
+                if low_eff < sample.min_close {
+                    sample.min_close = low_eff;
+                }
+            }
+            while let Some(front) = q.front() {
+                if cur_seq.saturating_sub(front.bar_seq) >= 24 {
+                    if let Some(s) = q.pop_front() {
+                        realized.push(s);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        for s in realized {
+            let dd_real = (1.0 - s.min_close / s.entry_close.max(1e-12)).max(0.0);
+            let thresh = (2.0 * s.vol_24h.max(1e-4) * 24.0_f64.sqrt()).clamp(0.03, 0.15);
+            let y_dd = if dd_real >= thresh { 1.0 } else { 0.0 };
+            let dl = self.delta_logit_from_norm(&s.z_norm);
+            let p_onl = sigmoid_f64(logit_clamped(s.base_p_dd_24h) + dl);
+            let bb = (s.base_p_dd_24h - y_dd).powi(2);
+            let ob = (p_onl - y_dd).powi(2);
+            if self.n_realized == 0 {
+                self.base_brier_ema = bb;
+                self.online_brier_ema = ob;
+            } else {
+                self.base_brier_ema = 0.985 * self.base_brier_ema + 0.015 * bb;
+                self.online_brier_ema = 0.985 * self.online_brier_ema + 0.015 * ob;
+            }
+            self.n_realized = self.n_realized.saturating_add(1);
+            let grad = p_onl - y_dd;
+            self.bias_dd = (self.bias_dd * 0.9985 - 0.015 * grad).clamp(-0.65, 0.65);
+            let mut sq = 0.0;
+            for (w, &zv) in self.w_dd.iter_mut().zip(s.z_norm.iter()) {
+                *w = (*w) * 0.997 - 0.010 * grad * (zv as f64);
+                sq += (*w) * (*w);
+            }
+            let norm = sq.sqrt();
+            if norm > 0.50 && norm.is_finite() {
+                let sc = 0.50 / norm;
+                for w in &mut self.w_dd {
+                    *w *= sc;
+                }
+            }
+        }
+
+        let z_norm = Self::normalize_latent(latent, dim);
+        let (cal24, cal7d) = if trust > 1e-6 {
+            let dl = self.delta_logit_from_norm(&z_norm);
+            (
+                sigmoid_f64(logit_clamped(base_p_dd_24h) + trust * dl),
+                sigmoid_f64(logit_clamped(base_p_dd_7d) + 0.5 * trust * dl),
+            )
+        } else {
+            (base_p_dd_24h.clamp(0.0, 1.0), base_p_dd_7d.clamp(0.0, 1.0))
+        };
+
+        let q = self
+            .pending_by_sym
+            .entry(sym.to_string())
+            .or_insert_with(|| VecDeque::with_capacity(28));
+        q.push_back(CalPendingSample {
+            bar_seq: cur_seq,
+            z_norm,
+            base_p_dd_24h: base_p_dd_24h.clamp(0.0, 1.0),
+            entry_close: bar_close,
+            min_close: low_eff,
+            vol_24h: vol_24h.max(1e-4),
+        });
+        while q.len() > 32 {
+            q.pop_front();
+        }
+
+        (cal24, cal7d)
+    }
+
+    pub fn advance_bar_clock(&mut self) {
+        self.bar_seq = self.bar_seq.saturating_add(1);
+    }
+
+    pub fn validate_and_sanitize(&mut self, expected_dim: usize) -> bool {
+        if !self.bias_dd.is_finite()
+            || !self.base_brier_ema.is_finite()
+            || !self.online_brier_ema.is_finite()
+        {
+            return false;
+        }
+        if self.w_dd.len() != expected_dim || self.w_dd.iter().any(|w| !w.is_finite()) {
+            return false;
+        }
+        self.bias_dd = self.bias_dd.clamp(-0.65, 0.65);
+        self.base_brier_ema = self.base_brier_ema.clamp(0.0, 1.0);
+        self.online_brier_ema = self.online_brier_ema.clamp(0.0, 1.0);
+        true
+    }
+}
+
 /// Strictly causal Online Fixed-Share Discounted Hedge meta-learner over 5 universal orthogonal
 /// stance experts, accelerated dynamically by live StepJEPA Latent Surprise (`||z1_{t-24} - z0_t||`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineStepJepaMetaLearner {
     pub pi: [f64; 5],
     pub expert_equity: [f64; 5],
@@ -4401,6 +4801,8 @@ pub struct OnlineStepJepaMetaLearner {
     pub last_surprise_z: f64,
     pub last_avg_depth: f64,
     pub latest_step_trace: Vec<StepReasoningEntry>,
+    #[serde(default)]
+    pub calibrator: OnlineResidualCalibrator,
 }
 
 impl Default for OnlineStepJepaMetaLearner {
@@ -4439,6 +4841,7 @@ impl OnlineStepJepaMetaLearner {
             last_surprise_z: 0.0,
             last_avg_depth: 1.0,
             latest_step_trace: Vec::new(),
+            calibrator: OnlineResidualCalibrator::new(48),
         }
     }
 
@@ -4734,7 +5137,8 @@ impl ArasCoreEngine {
     ) -> Self {
         let crc_hex = compute_weights_crc32c_hex(&weights);
         let probation = ProbationTracker::new(weights.generation, weights.algorithm);
-        let online_meta = OnlineStepJepaMetaLearner::new();
+        let mut online_meta = OnlineStepJepaMetaLearner::new();
+        online_meta.calibrator = OnlineResidualCalibrator::new(weights.cfg.d_latent);
         let status = Self::build_status_view(
             &weights,
             &DrawdownHazardSmoother::new(),
@@ -4746,6 +5150,7 @@ impl ArasCoreEngine {
             None,
             &crc_hex,
             &online_meta,
+            0,
         );
         Self {
             weights,
@@ -4794,6 +5199,44 @@ impl ArasCoreEngine {
         save_aras_core_atomic(&self.weights, path)
     }
 
+    /// Exports persistent online meta-learner + self-gated residual calibrator state to JSON
+    /// so live stance weights and online calibration survive app restarts and updates.
+    pub fn export_online_state_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.online_meta)
+            .map_err(|e| format!("failed serializing Aras Core online state: {e}"))
+    }
+
+    /// Restores persistent online meta-learner + calibrator state from JSON (fail-closed validation).
+    pub fn import_online_state_json(&mut self, raw: &str) -> Result<(), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut parsed: OnlineStepJepaMetaLearner = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid Aras Core online state JSON: {e}"))?;
+        let sum_pi: f64 = parsed.pi.iter().copied().sum();
+        if parsed.pi.iter().any(|x| !x.is_finite() || *x < 0.0) || !(0.95..=1.05).contains(&sum_pi) {
+            return Err("corrupted online stance simplex pi".to_string());
+        }
+        for p in &mut parsed.pi {
+            *p /= sum_pi;
+        }
+        if !parsed.calibrator.validate_and_sanitize(self.weights.cfg.d_latent) {
+            parsed.calibrator = OnlineResidualCalibrator::new(self.weights.cfg.d_latent);
+        }
+        self.online_meta = parsed;
+        self.latest_status.online_stance_weights = self.online_meta.pi;
+        let (dom, dem) = self.online_meta.dominant_and_demoted();
+        self.latest_status.dominant_stance = dom;
+        self.latest_status.demoted_weakness_stance = dem;
+        self.latest_status.online_cal_samples = self.online_meta.calibrator.n_realized;
+        self.latest_status.online_cal_trust_pct =
+            (self.online_meta.calibrator.trust_alpha() * 100.0 * 10.0).round() / 10.0;
+        self.latest_status.online_cal_brier_gain_pct =
+            (self.online_meta.calibrator.brier_gain_pct() * 10.0).round() / 10.0;
+        Ok(())
+    }
+
     /// Records the latest `WeaknessMap` and evolution summary for UI/status reporting.
     pub fn record_evolution_outcome(&mut self, weakness_map: WeaknessMap, summary: String) {
         self.latest_weakness_map = Some(weakness_map);
@@ -4818,6 +5261,7 @@ impl ArasCoreEngine {
             self.last_evolution_summary.as_deref(),
             &self.weights_crc32c_hex,
             &self.online_meta,
+            self.latest_status.active_capital_slots,
         );
     }
 
@@ -4971,6 +5415,7 @@ impl ArasCoreEngine {
             self.last_step_time_ms = Some(ts);
 
             if let Some(step) = step_out {
+                self.online_meta.calibrator.advance_bar_clock();
                 let mut dd24_sum = 0.0;
                 let mut dd7d_sum = 0.0;
                 let mut dd_cnt = 0usize;
@@ -4983,7 +5428,25 @@ impl ArasCoreEngine {
                             .entry(sym.clone())
                             .or_insert_with(|| ArasCoreRecurrentState::new(&self.weights.cfg));
                         let inp = fr.model_input_sized(self.weights.cfg.d_in);
-                        if let Ok(pred) = self.weights.forward_step(&inp, rec) {
+                        if let Ok(mut pred) = self.weights.forward_step(&inp, rec) {
+                            if self.weights.is_v4() {
+                                if let Some(b) = row[i] {
+                                    let (cal24, cal7d) = self
+                                        .online_meta
+                                        .calibrator
+                                        .observe_and_calibrate_symbol(
+                                            sym,
+                                            &pred.latent,
+                                            pred.drawdown_hazard.p_dd_24h,
+                                            pred.drawdown_hazard.p_dd_7d,
+                                            b.close,
+                                            b.low,
+                                            fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4),
+                                        );
+                                    pred.drawdown_hazard.p_dd_24h = cal24;
+                                    pred.drawdown_hazard.p_dd_7d = cal7d;
+                                }
+                            }
                             dd24_sum += pred.drawdown_hazard.p_dd_24h;
                             dd7d_sum += pred.drawdown_hazard.p_dd_7d;
                             dd_cnt += 1;
@@ -5186,9 +5649,30 @@ impl ArasCoreEngine {
                     eff_constraints.fee_bps_roundtrip * 0.5 / 10_000.0,
                 );
             }
-            let band = algo.rebalance_band;
+            let min_ticket_frac = if eff_constraints.total_equity_usd > 0.0
+                && eff_constraints.min_order_usd > 0.0
+            {
+                (eff_constraints.min_order_usd / eff_constraints.total_equity_usd).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let eff_band = algo.rebalance_band.max(min_ticket_frac);
             let max_c = eff_constraints.max_coin_pct.clamp(0.0, 1.0);
             let max_tot = (1.0 - eff_constraints.user_reserve_floor.clamp(0.0, 0.99)).clamp(0.0, 1.0);
+            let elig_flags: Vec<bool> = inputs
+                .iter()
+                .map(|inp| inp.shariah_green && inp.managed_allowed)
+                .collect();
+            let cur_w_vec: Vec<f64> = inputs.iter().map(|inp| inp.current_weight).collect();
+            let projected_blend = project_capital_aware_weights(
+                &raw_blend,
+                &cur_w_vec,
+                &elig_flags,
+                eff_constraints.total_equity_usd,
+                eff_constraints.min_order_usd,
+                max_c,
+                max_tot,
+            );
             let mut out_w: Vec<f64> = inputs
                 .iter()
                 .enumerate()
@@ -5196,17 +5680,27 @@ impl ArasCoreEngine {
                     if !inp.shariah_green || !inp.managed_allowed {
                         return 0.0;
                     }
-                    let rb = raw_blend[i].clamp(0.0, max_c);
+                    let rb = projected_blend[i].clamp(0.0, max_c);
                     if is_rebalance_bar {
                         if rb <= 1e-6 && inp.current_weight > 1e-6 {
                             0.0
-                        } else if (rb - inp.current_weight).abs() >= band {
-                            rb
+                        } else if (rb - inp.current_weight).abs() >= eff_band {
+                            if rb < inp.current_weight && min_ticket_frac > 0.0 && rb < min_ticket_frac {
+                                0.0
+                            } else {
+                                rb
+                            }
                         } else {
                             inp.current_weight
                         }
-                    } else if rb < inp.current_weight - band * 1.5 {
-                        rb
+                    } else if rb < inp.current_weight - eff_band * 1.5 {
+                        if min_ticket_frac > 0.0 && rb < min_ticket_frac {
+                            0.0
+                        } else {
+                            rb
+                        }
+                    } else if rb <= 1e-6 && inp.current_weight > 1e-6 && raw_dd >= algo.drawdown_exit_thresh {
+                        0.0
                     } else {
                         inp.current_weight
                     }
@@ -5334,6 +5828,10 @@ impl ArasCoreEngine {
         if n_new_bars > 0 && is_rebalance_bar && !executable_trades.is_empty() {
             self.bars_since_rebalance = 0;
         }
+        let active_capital_slots = decisions
+            .iter()
+            .filter(|d| d.executable_weight > 1e-6)
+            .count();
         let cash_weight = (1.0 - total_exec).clamp(0.0, 1.0);
         let status = Self::build_status_view(
             &self.weights,
@@ -5346,6 +5844,7 @@ impl ArasCoreEngine {
             self.last_evolution_summary.as_deref(),
             &self.weights_crc32c_hex,
             &self.online_meta,
+            active_capital_slots,
         );
         self.latest_status = status.clone();
 
@@ -5380,6 +5879,7 @@ impl ArasCoreEngine {
         last_evolution_summary: Option<&str>,
         weights_crc32c_hex: &str,
         online_meta: &OnlineStepJepaMetaLearner,
+        active_capital_slots: usize,
     ) -> ArasCoreStatusView {
         let (probation_active, probation_weight_pct) = match &probation.state {
             ProbationState::ActiveProbation {
@@ -5423,6 +5923,10 @@ impl ArasCoreEngine {
             dominant_stance,
             demoted_weakness_stance,
             latest_step_trace: online_meta.latest_step_trace.clone(),
+            online_cal_samples: online_meta.calibrator.n_realized,
+            online_cal_trust_pct: (online_meta.calibrator.trust_alpha() * 100.0 * 10.0).round() / 10.0,
+            online_cal_brier_gain_pct: (online_meta.calibrator.brier_gain_pct() * 10.0).round() / 10.0,
+            active_capital_slots,
         }
     }
 }
@@ -5553,6 +6057,7 @@ mod tests {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            ..HardRiskConstraints::default()
         };
         let algo = AllocationAlgorithm {
             lambda_dd: 1.0,
@@ -5896,6 +6401,7 @@ mod tests {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            ..HardRiskConstraints::default()
         };
         // Weak incumbent that ignores drawdown hazard (`lambda_dd = 0.0`, high exit threshold)
         let incumbent = AllocationAlgorithm {
@@ -6007,6 +6513,7 @@ mod tests {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            ..HardRiskConstraints::default()
         };
         // Churning incumbent: ultra-tight rebalance band + low edge multiple + hourly cadence
         let incumbent = AllocationAlgorithm {
@@ -6384,6 +6891,7 @@ mod tests {
             daily_loss_stop_hit: false,
             drawdown_pause_hit: false,
             fee_bps_roundtrip: 20.0,
+            ..HardRiskConstraints::default()
         };
         let dec = eng.step_and_allocate(&bars_by_sym, &cur_w, 1.0, &caps, None);
         assert!(dec.trained);
@@ -6478,6 +6986,75 @@ mod tests {
             meta.pi[3],
             meta.pi[0]
         );
+    }
+
+    #[test]
+    fn capital_aware_slot_solver_scales_from_100_to_100k_with_zero_cap_breach() {
+        let raw = vec![0.075, 0.065, 0.050, 0.042, 0.036, 0.0315, 0.0005];
+        let cur = vec![0.0; 7];
+        let elig = vec![true; 7];
+
+        // 1. $100 account ($11 min ticket, 24% coin cap): consolidates 30% ($30) into Top 2 leaders >= $11 each!
+        let w100 = project_capital_aware_weights(&raw, &cur, &elig, 100.0, 11.0, 0.24, 0.88);
+        let active_100: Vec<f64> = w100.iter().copied().filter(|&w| w > 1e-9).collect();
+        assert_eq!(active_100.len(), 2, "expected 2 executable slots on $100: {w100:?}");
+        for &w in &active_100 {
+            assert!(w * 100.0 >= 10.99, "slot must clear $11 min ticket: ${:.2}", w * 100.0);
+            assert!(w <= 0.24 + 1e-9, "slot must never breach 24% cap: {w}");
+        }
+        assert!((w100.iter().sum::<f64>() - 0.30).abs() < 1e-6, "exact 30% risk budget preserved");
+
+        // 2. $100 account during bear/crash (5% = $5 < $11): stays cleanly 100% cash!
+        let bear = vec![0.02, 0.015, 0.015, 0.0, 0.0, 0.0, 0.0];
+        let w_bear = project_capital_aware_weights(&bear, &cur, &elig, 100.0, 11.0, 0.24, 0.88);
+        assert!(w_bear.iter().all(|&w| w == 0.0), "bear < $11 must stay 100% cash");
+
+        // 3. $10,000 vs $100,000 accounts: 100% scale-invariant (both prune the 0.05% ghost tail identically!)
+        let w10k = project_capital_aware_weights(&raw, &cur, &elig, 10_000.0, 11.0, 0.24, 0.88);
+        let w100k = project_capital_aware_weights(&raw, &cur, &elig, 100_000.0, 11.0, 0.24, 0.88);
+        assert_eq!(w10k[6], 0.0, "0.05% demoted-expert dust pruned on $10k");
+        assert_eq!(w100k[6], 0.0, "0.05% demoted-expert dust pruned on $100k");
+        for i in 0..7 {
+            assert!((w10k[i] - w100k[i]).abs() < 1e-9, "$10k and $100k must be scale-invariant at idx {i}");
+        }
+    }
+
+    #[test]
+    fn online_residual_calibrator_improves_brier_self_gates_and_persists_across_restart() {
+        let mut cal = OnlineResidualCalibrator::new(48);
+        let latent = vec![0.5f32; 48];
+        let mut px = 100.0;
+        for step in 0..120 {
+            cal.advance_bar_clock();
+            let (_c24, _c7d) = cal.observe_and_calibrate_symbol("BTCUSDT", &latent, 0.75, 0.75, px, px * 0.995, 0.01);
+            px *= 1.001;
+            if step < 24 {
+                assert_eq!(cal.trust_alpha(), 0.0, "must remain gated at 0 before 48 realizations");
+            }
+        }
+        assert!(cal.n_realized >= 90);
+        assert!(
+            cal.online_brier_ema < cal.base_brier_ema,
+            "online calibrator must beat frozen base Brier ({:.4} < {:.4})",
+            cal.online_brier_ema,
+            cal.base_brier_ema
+        );
+        assert!(cal.trust_alpha() > 0.5, "self-gate must engage when out-of-sample Brier improves");
+        let (adj24, _) = cal.observe_and_calibrate_symbol("BTCUSDT", &latent, 0.75, 0.75, px, px * 0.995, 0.01);
+        assert!(adj24 < 0.70, "calibrated hazard must move downward from over-pessimistic 0.75: {adj24}");
+
+        let w = load_embedded_aras_core().expect("embedded ARASCOR1 v4");
+        let mut eng1 = ArasCoreEngine::from_weights(w.clone(), None, None, false);
+        eng1.online_meta.pi = [0.10, 0.15, 0.25, 0.35, 0.15];
+        eng1.online_meta.calibrator = cal;
+        let saved = eng1.export_online_state_json().expect("serialize online state");
+
+        let mut eng2 = ArasCoreEngine::from_weights(w, None, None, false);
+        eng2.import_online_state_json(&saved).expect("restore online state");
+        assert!((eng2.online_meta.pi[3] - 0.35).abs() < 1e-9);
+        assert_eq!(eng2.online_meta.calibrator.n_realized, eng1.online_meta.calibrator.n_realized);
+        assert!((eng2.online_meta.calibrator.bias_dd - eng1.online_meta.calibrator.bias_dd).abs() < 1e-9);
+        assert!(eng2.import_online_state_json("{\"pi\":[5.0,5.0,5.0,5.0,5.0]}").is_err());
     }
 
     trait OptionExt<T> {
