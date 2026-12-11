@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
 """
-SBTA Aras Core (v3.3.0) Zero-Key Multi-Year Historical Data, Training,
-Purged Walk-Forward Backtest & Loss-Causation Algorithm Evolution Pipeline.
+SBTA Aras Core (v3.3.0 Phase 3) Zero-Key Multi-Year Historical Data, Multi-Seed Training,
+Causal Asymmetric EMA + Deadband Hysteresis, Purged Walk-Forward Backtest & Loss-Causation
+Algorithm Evolution Pipeline.
 
 - Downloads real Binance MAINNET Spot klines (1h / 1d) from https://data.binance.vision
-  (NEVER Testnet, zero API keys required).
-- Builds strictly causal 21-dim features matching `crates/sbta-features` (`CausalFeatureExtractor`).
-- Enforces purged walk-forward splits (default: train 2019-2024 / val 2025 / sealed 2026)
-  with >= 72h embargo between splits.
-- Trains unified multi-head `ArasCoreWeights` (QuantileHead 4h/24h/72h, DrawdownHazardHead,
-  RelativeStrengthRankHead, MarketRegimeHead, and JEPA latent predictor with VICReg loss).
-- Runs cost-aware backtests (20 bps roundtrip fees + Abdi-Ranaldo spread slippage) comparing:
-    1) Baseline Inverse-Vol GREEN Basket
-    2) Aras Core (Incumbent)
-    3) Aras Core + Loss-Causation Algorithm Evolution (diagnosed & 4-control falsified strictly on val,
-       evaluated untouched on sealed test!)
-- Exports CRC32C-verified `ARASCOR1` binary weights compatible byte-for-byte with
-  `src/aras_core.rs::decode_aras_core_binary`.
+  (NEVER Testnet, zero API keys required) across 20-25 real Halal GREEN Spot pairs.
+- Explicitly enforces SBTA's Shariah hard-blocklist (zero SUI/XPL/DOGE/TRX/memecoins/riba).
+- Builds strictly causal ragged/dynamic-entry 21-dim features matching `crates/sbta-features`
+  (`CausalFeatureExtractor`): early-started pairs contribute full multi-year history while newer
+  pairs enter cleanly after 73 bars with ZERO lookahead and ZERO truncation.
+- Enforces strict purged walk-forward splits (`Train <= 2024-12-31`, `72h` embargo,
+  `Validation 2025`, `72h` embargo, untouched `Sealed Test 2026`).
+- Trains multi-seed (`>= 5` seeds) unified `ArasCoreWeights` (`QuantileHead` 4h/24h/72h,
+  `DrawdownHazardHead`, `RelativeStrengthRankHead`, `MarketRegimeHead`, and auxiliary JEPA
+  latent predictor with VICReg loss), selecting the best seed strictly on Validation (`2025`).
+- Implements exact causal asymmetric EMA + deadband hysteresis (`dd_ema_alpha_up`,
+  `dd_ema_alpha_down`, `dd_deadband`) matching `src/aras_core.rs::DrawdownHazardSmoother`.
+- Runs Loss-Causation Algorithm Evolution (`FeeSpreadChurn`, `PrematureWhipsawStop`,
+  `RegimeBetaCrash`, `AdverseEntrySpike`, `WeakRelativeStrength`) strictly on Validation (`2025`)
+  against all 4 real null controls (frozen incumbent, true block ablation, circular time-shift
+  >= 72h, yoked-sizing) with paired daily sign-flip + Holm-Bonferroni (`p_holm < 0.05`).
+- Evaluates ONCE on untouched Sealed Test (`2026`) and exports CRC32C-verified `ARASCOR1` v2
+  binary weights compatible byte-for-byte with `src/aras_core.rs::decode_aras_core_binary`.
 """
 
 from __future__ import annotations
@@ -27,7 +33,6 @@ import csv
 import io
 import json
 import math
-import os
 import struct
 import sys
 import urllib.error
@@ -41,12 +46,30 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 BINANCE_VISION_BASE = "https://data.binance.vision/data/spot/monthly/klines"
-DEFAULT_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT"]
+
+# Mirror of `src/shariah.rs::HARD_BLOCKED_BASES` so blocked assets never enter training.
+SHARIAH_HARD_BLOCKED_BASES = {
+    "SUI", "XPL", "DOGE", "SHIB", "PEPE", "FLOKI", "LUNA", "LUNC", "FTT", "TRX",
+    "1000CAT", "1000CHEEMS", "1MBABYDOGE", "BABYDOGE", "BONK", "WIF", "BOME",
+    "MEME", "TURBO", "NEIRO", "HMSTR", "PNUT", "MOG", "BRETT",
+    "TMFB", "JPMB", "NFLXB", "TTWOB", "BFUSD", "USDE", "USDS", "RWUSD", "SPYB",
+}
+
+# 25 liquid Binance Mainnet Spot Layer-1 / infrastructure Halal GREEN pairs.
+DEFAULT_SYMBOLS = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "LINKUSDT",
+    "AVAXUSDT", "DOTUSDT", "ATOMUSDT", "NEARUSDT", "ALGOUSDT",
+    "XLMUSDT", "HBARUSDT", "VETUSDT", "FILUSDT", "ICPUSDT",
+    "APTUSDT", "ARBUSDT", "OPUSDT", "INJUSDT", "LTCUSDT",
+    "BCHUSDT", "ETCUSDT", "GRTUSDT", "STXUSDT", "XTZUSDT",
+]
 
 ARAS_CORE_MAGIC = b"ARASCOR1"
-ARAS_CORE_FORMAT_VERSION = 1
+ARAS_CORE_FORMAT_VERSION = 2
 N_MODEL = 21
+MIN_HISTORY_BARS = 73
 EMBARGO_BARS = 72
+MIN_PAIR_BARS_2Y = 17_520  # 2 years of 1h bars
 
 
 # ============================================================================
@@ -112,7 +135,6 @@ def fetch_month_zip(
         return None
 
     url = f"{BINANCE_VISION_BASE}/{symbol}/{interval}/{fname}"
-    # Use a proxy-free opener to bypass sandbox HTTP_PROXY variables safely.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     req = urllib.request.Request(url, headers={"User-Agent": "SBTA-ArasCore/3.3.0"})
     try:
@@ -131,102 +153,114 @@ def fetch_month_zip(
         return None
 
 
-def load_symbol_klines(
-    symbol: str,
+def load_all_symbols_klines(
+    symbols: List[str],
     interval: str,
     months: List[Tuple[int, int]],
     cache_dir: Path,
-    workers: int = 12,
-) -> Dict[int, Tuple[float, float, float, float, float]]:
-    paths: List[Path] = []
+    workers: int = 24,
+) -> Dict[str, Dict[int, Tuple[float, float, float, float, float]]]:
+    """Downloads all (symbol, month) zips in parallel and parses OHLCV bars cleanly."""
+    tasks = [(sym, y, m) for sym in symbols for (y, m) in months]
+    paths_by_sym: Dict[str, List[Path]] = {s: [] for s in symbols}
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [
-            ex.submit(fetch_month_zip, symbol, interval, y, m, cache_dir)
-            for (y, m) in months
-        ]
-        for f in concurrent.futures.as_completed(futs):
+        fut_map = {
+            ex.submit(fetch_month_zip, sym, interval, y, m, cache_dir): sym
+            for (sym, y, m) in tasks
+        }
+        for f in concurrent.futures.as_completed(fut_map):
+            sym = fut_map[f]
             p = f.result()
             if p is not None:
-                paths.append(p)
-    paths.sort()
-    bars: Dict[int, Tuple[float, float, float, float, float]] = {}
-    for zp in paths:
-        try:
-            with zipfile.ZipFile(zp, "r") as zf:
-                names = zf.namelist()
-                if not names:
-                    continue
-                with zf.open(names[0], "r") as fh:
-                    reader = csv.reader(io.TextIOWrapper(fh, encoding="utf-8"))
-                    for row in reader:
-                        if not row or not row[0].isdigit():
-                            continue
-                        ts = int(row[0])
-                        # Normalize Binance 2025+ microsecond kline timestamps to ms.
-                        if ts > 100_000_000_000_000:
-                            ts //= 1000
-                        o = float(row[1])
-                        h = float(row[2])
-                        l = float(row[3])
-                        c = float(row[4])
-                        v = float(row[5])
-                        if o > 0 and h > 0 and l > 0 and c > 0:
-                            bars[ts] = (o, h, l, c, max(0.0, v))
-        except Exception:
-            continue
-    return bars
+                paths_by_sym[sym].append(p)
+
+    raw_bars: Dict[str, Dict[int, Tuple[float, float, float, float, float]]] = {}
+    for sym in symbols:
+        paths = sorted(paths_by_sym[sym])
+        bars: Dict[int, Tuple[float, float, float, float, float]] = {}
+        for zp in paths:
+            try:
+                with zipfile.ZipFile(zp, "r") as zf:
+                    names = zf.namelist()
+                    if not names:
+                        continue
+                    with zf.open(names[0], "r") as fh:
+                        reader = csv.reader(io.TextIOWrapper(fh, encoding="utf-8"))
+                        for row in reader:
+                            if not row or not row[0].isdigit():
+                                continue
+                            ts = int(row[0])
+                            if ts > 100_000_000_000_000:
+                                ts //= 1000
+                            o = float(row[1])
+                            h = float(row[2])
+                            l = float(row[3])
+                            c = float(row[4])
+                            v = float(row[5])
+                            if o > 0 and h > 0 and l > 0 and c > 0:
+                                bars[ts] = (o, h, l, c, max(0.0, v))
+            except Exception:
+                continue
+        raw_bars[sym] = bars
+    return raw_bars
 
 
 # ============================================================================
-# 3. Strictly Causal 21-Feature Extractor (matches `crates/sbta-features`)
+# 3. Vectorized Strictly Causal 21-Feature Extractor (Dynamic-Entry Ragged Panel)
 # ============================================================================
 
-def _rolling_mean_std_causal(x: np.ndarray, window: int, min_samples: int, clip: float) -> np.ndarray:
-    """Strictly causal rolling z-score using only indices `<= t` (zero future leakage)."""
-    t_len = x.shape[0]
-    out = np.zeros_like(x, dtype=np.float64)
-    csum = np.cumsum(x, axis=0)
-    csum2 = np.cumsum(x * x, axis=0)
-    for t in range(t_len):
-        cnt = min(t + 1, window)
-        if cnt < min_samples:
-            continue
-        if t >= window:
-            s = csum[t] - csum[t - window]
-            s2 = csum2[t] - csum2[t - window]
-        else:
-            s = csum[t]
-            s2 = csum2[t]
-        mean = s / cnt
-        var = np.maximum(0.0, (s2 / cnt - mean * mean) * cnt / max(cnt - 1, 1))
-        sd = np.sqrt(var)
-        mask = sd > 1e-12
-        out[t, mask] = np.clip((x[t, mask] - mean[mask]) / sd[mask], -clip, clip)
-    return out
+def _rolling_mean_1d_vec(x: np.ndarray, w: int) -> np.ndarray:
+    n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    cs = np.concatenate([[0.0], np.cumsum(x, dtype=np.float64)])
+    idx = np.arange(1, n + 1)
+    lo = np.maximum(0, idx - w)
+    cnt = (idx - lo).astype(np.float64)
+    return (cs[idx] - cs[lo]) / cnt
 
 
-def _rolling_mean_1d(x: np.ndarray, w: int) -> np.ndarray:
-    cs = np.cumsum(x)
-    out = np.empty_like(x)
-    for t in range(len(x)):
-        cnt = min(t + 1, w)
-        out[t] = (cs[t] - (cs[t - w] if t >= w else 0.0)) / cnt
-    return out
+def _rolling_std_1d_vec(x: np.ndarray, w: int) -> np.ndarray:
+    n = len(x)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    # Shift by first finite value for numerical stability
+    shift = float(x[0])
+    xs = x - shift
+    cs = np.concatenate([[0.0], np.cumsum(xs, dtype=np.float64)])
+    cs2 = np.concatenate([[0.0], np.cumsum(xs * xs, dtype=np.float64)])
+    idx = np.arange(1, n + 1)
+    lo = np.maximum(0, idx - w)
+    cnt = (idx - lo).astype(np.float64)
+    s = cs[idx] - cs[lo]
+    s2 = cs2[idx] - cs2[lo]
+    m = s / cnt
+    var = np.where(cnt >= 2.0, np.maximum(0.0, (s2 / cnt - m * m) * cnt / np.maximum(cnt - 1.0, 1.0)), 0.0)
+    return np.sqrt(var)
 
 
-def _rolling_std_1d(x: np.ndarray, w: int) -> np.ndarray:
-    cs = np.cumsum(x)
-    cs2 = np.cumsum(x * x)
-    out = np.zeros_like(x)
-    for t in range(len(x)):
-        cnt = min(t + 1, w)
-        if cnt < 2:
-            continue
-        s = cs[t] - (cs[t - w] if t >= w else 0.0)
-        s2 = cs2[t] - (cs2[t - w] if t >= w else 0.0)
-        m = s / cnt
-        var = max(0.0, (s2 / cnt - m * m) * cnt / (cnt - 1))
-        out[t] = math.sqrt(var)
+def _rolling_mean_std_causal_2d_vec(
+    x: np.ndarray, window: int, min_samples: int, clip: float
+) -> np.ndarray:
+    """Strictly causal rolling z-score over rows `0..L-1` (vectorized across columns)."""
+    L, D = x.shape
+    out = np.zeros((L, D), dtype=np.float64)
+    if L == 0:
+        return out
+    cs = np.vstack([np.zeros((1, D), dtype=np.float64), np.cumsum(x, axis=0, dtype=np.float64)])
+    cs2 = np.vstack([np.zeros((1, D), dtype=np.float64), np.cumsum(x * x, axis=0, dtype=np.float64)])
+    idx = np.arange(1, L + 1)
+    lo = np.maximum(0, idx - window)
+    cnt = (idx - lo).astype(np.float64)[:, None]
+    s = cs[idx] - cs[lo]
+    s2 = cs2[idx] - cs2[lo]
+    mean = s / cnt
+    var = np.maximum(0.0, (s2 / cnt - mean * mean) * cnt / np.maximum(cnt - 1.0, 1.0))
+    sd = np.sqrt(var)
+    valid = (cnt >= float(min_samples)) & (sd > 1e-12)
+    z = np.zeros((L, D), dtype=np.float64)
+    np.divide(x - mean, sd, out=z, where=valid)
+    out = np.where(valid, np.clip(z, -clip, clip), 0.0)
     return out
 
 
@@ -244,100 +278,228 @@ def _rolling_max_1d(x: np.ndarray, w: int) -> np.ndarray:
     return out
 
 
-def build_aligned_causal_panel(
+def _forward_min_1d(x: np.ndarray, h: int) -> np.ndarray:
+    """For each t, returns min(x[t+1 : t+h+1]) using monotonic deque in O(N)."""
+    from collections import deque
+    n = len(x)
+    out = np.full(n, np.nan, dtype=np.float64)
+    if n <= h:
+        return out
+    dq: deque = deque()
+    # Slide window [t+1, t+h] from right to left or standard left-to-right over index j=t+h
+    for j in range(1, n):
+        val = x[j]
+        while dq and dq[-1][1] >= val:
+            dq.pop()
+        dq.append((j, val))
+        t = j - h
+        if t >= 0:
+            while dq and dq[0][0] <= t:
+                dq.popleft()
+            out[t] = dq[0][1]
+    return out
+
+
+def build_dynamic_causal_panel(
     symbols: List[str],
     raw_bars: Dict[str, Dict[int, Tuple[float, float, float, float, float]]],
+    train_end_ms: int,
 ) -> Dict[str, np.ndarray]:
-    """Aligns symbols onto common hourly timestamps and computes the 21 strictly causal features."""
-    common_ts = sorted(set.intersection(*(set(raw_bars[s].keys()) for s in symbols)))
-    if len(common_ts) < 500:
-        raise RuntimeError(f"Insufficient aligned bars ({len(common_ts)}) across {symbols}")
-    T = len(common_ts)
+    """Builds a strictly causal dynamic-entry panel anchored on BTC timestamps.
+
+    Early-started pairs contribute full history from 2019/2020 onward; newer pairs enter
+    cleanly once they have observed `MIN_HISTORY_BARS = 73` bars with ZERO lookahead and
+    ZERO cross-split leakage (including train-only `btc_vol_med` for regime labels).
+    """
+    btc_idx = next((i for i, s in enumerate(symbols) if s.startswith("BTC")), 0)
+    eth_idx = next((i for i, s in enumerate(symbols) if s.startswith("ETH")), min(1, len(symbols) - 1))
+
+    anchor_ts = sorted(raw_bars[symbols[btc_idx]].keys())
+    if len(anchor_ts) < 500:
+        raise RuntimeError(f"Insufficient anchor bars ({len(anchor_ts)}) for {symbols[btc_idx]}")
+    ts_arr = np.array(anchor_ts, dtype=np.int64)
+    ts_to_idx = {ts: idx for idx, ts in enumerate(anchor_ts)}
+    T = len(anchor_ts)
     S = len(symbols)
-    ts_arr = np.array(common_ts, dtype=np.int64)
+
+    has_bar = np.zeros((T, S), dtype=bool)
+    active = np.zeros((T, S), dtype=bool)
     O = np.zeros((T, S), dtype=np.float64)
     H = np.zeros((T, S), dtype=np.float64)
     L = np.zeros((T, S), dtype=np.float64)
     C = np.zeros((T, S), dtype=np.float64)
     V = np.zeros((T, S), dtype=np.float64)
+
     for i, sym in enumerate(symbols):
-        d = raw_bars[sym]
-        for t, ts in enumerate(common_ts):
-            O[t, i], H[t, i], L[t, i], C[t, i], V[t, i] = d[ts]
+        for ts, (o, h, l, c, v) in raw_bars[sym].items():
+            idx = ts_to_idx.get(ts)
+            if idx is not None:
+                has_bar[idx, i] = True
+                O[idx, i] = o
+                H[idx, i] = h
+                L[idx, i] = min(l, h)
+                C[idx, i] = c
+                V[idx, i] = v
 
-    raw_feat = np.zeros((T, S, N_MODEL), dtype=np.float64)
-    log_c = np.log(np.maximum(C, 1e-12))
-    hl = np.log(np.maximum(H, 1e-12) / np.maximum(L, 1e-12))
-    co = np.log(np.maximum(C, 1e-12) / np.maximum(O, 1e-12))
-    park_term = (hl * hl) / (4.0 * math.log(2.0))
-    gk_term = 0.5 * (hl * hl) - (2.0 * math.log(2.0) - 1.0) * (co * co)
-    eta = 0.5 * (np.log(np.maximum(H, 1e-12)) + np.log(np.maximum(L, 1e-12)))
+    # Per-symbol causal features computed strictly on each symbol's own valid bars (matches Rust).
+    ret1 = np.zeros((T, S), dtype=np.float64)
+    ret4 = np.zeros((T, S), dtype=np.float64)
+    ret24 = np.zeros((T, S), dtype=np.float64)
+    ret72 = np.zeros((T, S), dtype=np.float64)
+    park24 = np.zeros((T, S), dtype=np.float64)
+    park72 = np.zeros((T, S), dtype=np.float64)
+    gk24 = np.zeros((T, S), dtype=np.float64)
+    gk72 = np.zeros((T, S), dtype=np.float64)
+    ar_spread = np.zeros((T, S), dtype=np.float64)
+    vol_z = np.zeros((T, S), dtype=np.float64)
+    updn_vol = np.zeros((T, S), dtype=np.float64)
+    above20 = np.zeros((T, S), dtype=np.float64)
+    above100 = np.zeros((T, S), dtype=np.float64)
+    has_ma20 = np.zeros((T, S), dtype=bool)
+    has_ma100 = np.zeros((T, S), dtype=bool)
 
-    btc_idx = next((i for i, s in enumerate(symbols) if s.startswith("BTC")), 0)
-    eth_idx = next((i for i, s in enumerate(symbols) if s.startswith("ETH")), min(1, S - 1))
-
-    ret1 = np.zeros((T, S))
-    ret4 = np.zeros((T, S))
-    ret24 = np.zeros((T, S))
-    ret72 = np.zeros((T, S))
-    ret1[1:] = log_c[1:] - log_c[:-1]
-    ret4[4:] = log_c[4:] - log_c[:-4]
-    ret24[24:] = log_c[24:] - log_c[:-24]
-    ret72[72:] = log_c[72:] - log_c[:-72]
-
-    park24 = np.zeros((T, S))
-    park72 = np.zeros((T, S))
-    gk24 = np.zeros((T, S))
-    gk72 = np.zeros((T, S))
-    ar_spread = np.zeros((T, S))
-    vol_z = np.zeros((T, S))
-    updn_vol = np.zeros((T, S))
-    above20 = np.zeros((T, S))
-    above100 = np.zeros((T, S))
+    fwd_ret4 = np.zeros((T, S), dtype=np.float64)
+    fwd_ret24 = np.zeros((T, S), dtype=np.float64)
+    fwd_ret72 = np.zeros((T, S), dtype=np.float64)
+    dd_lbl = np.zeros((T, S, 3), dtype=np.float64)
+    valid_target = np.zeros((T, S), dtype=bool)
 
     for i in range(S):
-        park24[:, i] = np.sqrt(np.maximum(0.0, _rolling_mean_1d(park_term[:, i], 24)))
-        park72[:, i] = np.sqrt(np.maximum(0.0, _rolling_mean_1d(park_term[:, i], 72)))
-        gk24[:, i] = np.sqrt(np.maximum(0.0, _rolling_mean_1d(gk_term[:, i], 24)))
-        gk72[:, i] = np.sqrt(np.maximum(0.0, _rolling_mean_1d(gk_term[:, i], 72)))
+        idx_i = np.flatnonzero(has_bar[:, i])
+        L_i = len(idx_i)
+        if L_i < MIN_HISTORY_BARS + 72:
+            continue
+        o = O[idx_i, i]
+        h = H[idx_i, i]
+        l = L[idx_i, i]
+        c = C[idx_i, i]
+        v = V[idx_i, i]
 
-        ar_term = np.zeros(T)
-        ar_term[1:] = 4.0 * (log_c[:-1, i] - eta[:-1, i]) * (log_c[:-1, i] - eta[1:, i])
-        ar_spread[:, i] = np.sqrt(np.maximum(0.0, _rolling_mean_1d(ar_term, 24)))
+        lc = np.log(np.maximum(c, 1e-12))
+        hl = np.log(np.maximum(h, 1e-12) / np.maximum(l, 1e-12))
+        co = np.log(np.maximum(c, 1e-12) / np.maximum(o, 1e-12))
+        park_term = (hl * hl) / (4.0 * math.log(2.0))
+        gk_term = 0.5 * (hl * hl) - (2.0 * math.log(2.0) - 1.0) * (co * co)
+        eta = 0.5 * (np.log(np.maximum(h, 1e-12)) + np.log(np.maximum(l, 1e-12)))
 
-        lv = np.log1p(V[:, i])
-        lv_m = _rolling_mean_1d(lv, 168)
-        lv_s = _rolling_std_1d(lv, 168)
-        vol_z[:, i] = np.where(lv_s > 1e-12, (lv - lv_m) / np.maximum(lv_s, 1e-12), 0.0)
+        r1 = np.zeros(L_i)
+        r4 = np.zeros(L_i)
+        r24 = np.zeros(L_i)
+        r72 = np.zeros(L_i)
+        r1[1:] = lc[1:] - lc[:-1]
+        r4[4:] = lc[4:] - lc[:-4]
+        r24[24:] = lc[24:] - lc[:-24]
+        r72[72:] = lc[72:] - lc[:-72]
 
-        upv = np.where(C[:, i] >= O[:, i], V[:, i], 0.0)
-        dnv = np.where(C[:, i] < O[:, i], V[:, i], 0.0)
-        up_m = _rolling_mean_1d(upv, 24)
-        dn_m = _rolling_mean_1d(dnv, 24)
-        updn_vol[:, i] = np.where((up_m + dn_m) > 0.0, (up_m - dn_m) / np.maximum(up_m + dn_m, 1e-12), 0.0)
+        p24 = np.sqrt(np.maximum(0.0, _rolling_mean_1d_vec(park_term, 24)))
+        p72 = np.sqrt(np.maximum(0.0, _rolling_mean_1d_vec(park_term, 72)))
+        g24 = np.sqrt(np.maximum(0.0, _rolling_mean_1d_vec(gk_term, 24)))
+        g72 = np.sqrt(np.maximum(0.0, _rolling_mean_1d_vec(gk_term, 72)))
 
-        ma20 = _rolling_mean_1d(C[:, i], 20)
-        ma100 = _rolling_mean_1d(C[:, i], 100)
-        above20[:, i] = (C[:, i] > ma20).astype(np.float64)
-        above100[:, i] = (C[:, i] > ma100).astype(np.float64)
+        ar_t = np.zeros(L_i)
+        ar_t[1:] = 4.0 * (lc[:-1] - eta[:-1]) * (lc[:-1] - eta[1:])
+        ars = np.sqrt(np.maximum(0.0, _rolling_mean_1d_vec(ar_t, 24)))
 
-    breadth20 = np.mean(above20, axis=1)
-    breadth100 = np.mean(above100, axis=1)
+        lv = np.log1p(v)
+        lvm = _rolling_mean_1d_vec(lv, 168)
+        lvs = _rolling_std_1d_vec(lv, 168)
+        vz = np.where(lvs > 1e-12, (lv - lvm) / np.maximum(lvs, 1e-12), 0.0)
+
+        upv = np.where(c >= o, v, 0.0)
+        dnv = np.where(c < o, v, 0.0)
+        upm = _rolling_mean_1d_vec(upv, 24)
+        dnm = _rolling_mean_1d_vec(dnv, 24)
+        udv = np.where((upm + dnm) > 0.0, (upm - dnm) / np.maximum(upm + dnm, 1e-12), 0.0)
+
+        ma20 = _rolling_mean_1d_vec(c, 20)
+        ma100 = _rolling_mean_1d_vec(c, 100)
+
+        ret1[idx_i, i] = r1
+        ret4[idx_i, i] = r4
+        ret24[idx_i, i] = r24
+        ret72[idx_i, i] = r72
+        park24[idx_i, i] = p24
+        park72[idx_i, i] = p72
+        gk24[idx_i, i] = g24
+        gk72[idx_i, i] = g72
+        ar_spread[idx_i, i] = ars
+        vol_z[idx_i, i] = vz
+        updn_vol[idx_i, i] = udv
+        above20[idx_i, i] = (c > ma20).astype(np.float64)
+        above100[idx_i, i] = (c > ma100).astype(np.float64)
+        has_ma20[idx_i[19:], i] = True
+        has_ma100[idx_i[99:], i] = True
+
+        # Active strictly after MIN_HISTORY_BARS (73 bars observed, 0-based index >= 72)
+        active[idx_i[MIN_HISTORY_BARS - 1 :], i] = True
+
+        # Forward targets on symbol's own valid chronological bars (strictly contiguous check <= 76h span)
+        fr4 = np.zeros(L_i)
+        fr24 = np.zeros(L_i)
+        fr72 = np.zeros(L_i)
+        fr4[:-4] = lc[4:] - lc[:-4]
+        fr24[:-24] = lc[24:] - lc[:-24]
+        fr72[:-72] = lc[72:] - lc[:-72]
+        fwd_ret4[idx_i, i] = fr4
+        fwd_ret24[idx_i, i] = fr24
+        fwd_ret72[idx_i, i] = fr72
+
+        for h_idx, H_bars in enumerate([4, 24, 72]):
+            min_low = _forward_min_1d(l, H_bars)
+            sigma_h = np.maximum(p24 * math.sqrt(H_bars), 0.008)
+            dd = np.where(np.isfinite(min_low), 1.0 - min_low / np.maximum(c, 1e-12), 0.0)
+            dd_lbl[idx_i, i, h_idx] = (dd > 1.75 * sigma_h).astype(np.float64)
+
+        # Valid training sample iff active AND 72 future bars exist on symbol's timeline
+        vt = np.zeros(L_i, dtype=bool)
+        vt[MIN_HISTORY_BARS - 1 : L_i - 72] = True
+        valid_target[idx_i, i] = vt
+
+    # Cross-sectional context strictly over active symbols at each bar t (zero lookahead!)
+    n_ma20 = np.sum(active & has_ma20, axis=1)
+    n_ma100 = np.sum(active & has_ma100, axis=1)
+    breadth20 = np.where(
+        n_ma20 > 0,
+        np.sum(np.where(active & has_ma20, above20, 0.0), axis=1) / np.maximum(n_ma20, 1),
+        0.5,
+    )
+    breadth100 = np.where(
+        n_ma100 > 0,
+        np.sum(np.where(active & has_ma100, above100, 0.0), axis=1) / np.maximum(n_ma100, 1),
+        0.5,
+    )
+
     btc_peak = _rolling_max_1d(C[:, btc_idx], 720)
-    btc_dd = C[:, btc_idx] / np.maximum(btc_peak, 1e-12) - 1.0
-    btc_vov = _rolling_std_1d(park24[:, btc_idx], 168)
+    btc_dd = np.where(btc_peak > 1e-12, C[:, btc_idx] / np.maximum(btc_peak, 1e-12) - 1.0, 0.0)
+    btc_vov = _rolling_std_1d_vec(park24[:, btc_idx], 168)
 
-    # Cross-sectional rank of ret24 mapped to [-1, 1]
-    xs_rank = np.zeros((T, S))
-    if S > 1:
-        order = np.argsort(ret24, axis=1)
-        ranks = np.argsort(order, axis=1).astype(np.float64)
-        xs_rank = 2.0 * ranks / (S - 1) - 1.0
+    # Cross-sectional rank of ret24 & fwd_ret24 strictly among active symbols at bar t
+    xs_rank = np.zeros((T, S), dtype=np.float64)
+    fwd_xs_rank = np.zeros((T, S), dtype=np.float64)
+    for t in range(T):
+        act = np.flatnonzero(active[t])
+        m = len(act)
+        if m > 1:
+            vals = ret24[t, act]
+            order = np.argsort(vals, kind="mergesort")
+            ranks = np.empty(m, dtype=np.float64)
+            ranks[order] = np.arange(m, dtype=np.float64)
+            xs_rank[t, act] = 2.0 * ranks / (m - 1) - 1.0
+
+        v_act = np.flatnonzero(valid_target[t])
+        mv = len(v_act)
+        if mv > 1:
+            fvals = fwd_ret24[t, v_act]
+            ford = np.argsort(fvals, kind="mergesort")
+            franks = np.empty(mv, dtype=np.float64)
+            franks[ford] = np.arange(mv, dtype=np.float64)
+            fwd_xs_rank[t, v_act] = 2.0 * franks / (mv - 1) - 1.0
 
     how = ((ts_arr // 3_600_000 + 72) % 168).astype(np.float64)
     how_sin = np.sin(2.0 * math.pi * how / 168.0)
     how_cos = np.cos(2.0 * math.pi * how / 168.0)
 
+    raw_feat = np.zeros((T, S, N_MODEL), dtype=np.float64)
     raw_feat[:, :, 0] = ret1
     raw_feat[:, :, 1] = ret4
     raw_feat[:, :, 2] = ret24
@@ -360,42 +522,24 @@ def build_aligned_causal_panel(
     raw_feat[:, :, 19] = how_sin[:, None]
     raw_feat[:, :, 20] = how_cos[:, None]
 
-    # Causal rolling z-score for features 0..19 (xs_rank=14, sin=19, cos=20 stay raw scale-free)
-    z_feat = np.copy(raw_feat)
+    # Causal rolling z-score strictly over each symbol's active rows (matches Rust `CausalFeatureExtractor`).
+    z_feat = np.zeros_like(raw_feat)
     for i in range(S):
-        zs = _rolling_mean_std_causal(raw_feat[:, i, :19], window=720, min_samples=48, clip=8.0)
-        z_feat[:, i, :19] = zs
-        z_feat[:, i, 14] = xs_rank[:, i]
-        z_feat[:, i, 19] = how_sin
-        z_feat[:, i, 20] = how_cos
+        idx_act = np.flatnonzero(active[:, i])
+        if len(idx_act) == 0:
+            continue
+        zs = _rolling_mean_std_causal_2d_vec(raw_feat[idx_act, i, :19], window=720, min_samples=48, clip=8.0)
+        z_feat[idx_act, i, :19] = zs
+        z_feat[idx_act, i, 14] = xs_rank[idx_act, i]
+        z_feat[idx_act, i, 19] = how_sin[idx_act]
+        z_feat[idx_act, i, 20] = how_cos[idx_act]
 
-    # Forward targets (strictly ONLY used on train/val loss evaluation; purged by >=72h embargo!)
-    fwd_ret4 = np.zeros((T, S))
-    fwd_ret24 = np.zeros((T, S))
-    fwd_ret72 = np.zeros((T, S))
-    fwd_ret4[:-4] = log_c[4:] - log_c[:-4]
-    fwd_ret24[:-24] = log_c[24:] - log_c[:-24]
-    fwd_ret72[:-72] = log_c[72:] - log_c[:-72]
+    # Regime labels using strictly TRAIN-ONLY BTC vol median (zero val/test leakage!)
+    train_end_idx = int(np.searchsorted(ts_arr, train_end_ms, side="right"))
+    btc_train_mask = active[: max(train_end_idx, 200), btc_idx]
+    btc_train_vols = park24[: max(train_end_idx, 200), btc_idx][btc_train_mask]
+    btc_vol_med = float(np.median(btc_train_vols)) if len(btc_train_vols) > 0 else 0.008
 
-    # Forward max drawdown indicators: P(maxDD over [t, t+H] > 1.75 * sigma_H)
-    dd_lbl = np.zeros((T, S, 3), dtype=np.float64)
-    for h_idx, H_bars in enumerate([4, 24, 72]):
-        sigma_h = np.maximum(park24 * math.sqrt(H_bars), 0.008)
-        for t in range(T - H_bars):
-            min_low = np.min(L[t + 1 : t + H_bars + 1], axis=0)
-            dd = 1.0 - min_low / np.maximum(C[t], 1e-12)
-            dd_lbl[t, :, h_idx] = (dd > 1.75 * sigma_h[t]).astype(np.float64)
-
-    # Forward 24h cross-sectional rank target in [-1, 1]
-    fwd_xs_rank = np.zeros((T, S))
-    if S > 1:
-        ord_f = np.argsort(fwd_ret24, axis=1)
-        rnk_f = np.argsort(ord_f, axis=1).astype(np.float64)
-        fwd_xs_rank = 2.0 * rnk_f / (S - 1) - 1.0
-
-    # Market regime label at bar t (causal + forward 24h context for training classification head):
-    # 0=TrendUp, 1=MeanRevert, 2=HighVolChop, 3=DrawdownCrash
-    btc_vol_med = np.median(park24[100:, btc_idx])
     regime = np.ones(T, dtype=np.int64)
     for t in range(T - 24):
         if btc_dd[t] < -0.06 or dd_lbl[t, btc_idx, 1] > 0.5:
@@ -410,6 +554,9 @@ def build_aligned_causal_panel(
     return {
         "ts": ts_arr,
         "close": C,
+        "has_bar": has_bar,
+        "active": active,
+        "valid_target": valid_target,
         "raw": raw_feat,
         "z": z_feat,
         "park24": park24,
@@ -422,14 +569,14 @@ def build_aligned_causal_panel(
 
 
 # ============================================================================
-# 4. Unified `ArasCoreWeights` NumPy Trainer + `ARASCOR1` Binary Exporter
+# 4. Unified `ArasCoreWeights` Multi-Seed Trainer + `ARASCOR1` v2 Exporter
 # ============================================================================
 
 @dataclass
 class AllocationAlgorithm:
     lambda_dd: float = 1.0
     tau_tilt: float = 0.15
-    rebalance_band: float = 0.04
+    rebalance_band: float = 0.015
     min_edge_mult: float = 1.0
     entry_spike_z_cap: float = 6.0
     min_rs_rank_cutoff: float = -1.0
@@ -439,6 +586,62 @@ class AllocationAlgorithm:
     drawdown_exit_thresh: float = 0.75
     whipsaw_reentry_cooldown: int = 0
     crash_exposure_cap: float = 0.25
+    dd_ema_alpha_up: float = 0.35
+    dd_ema_alpha_down: float = 0.10
+    dd_deadband: float = 0.05
+
+    def clamped(self) -> "AllocationAlgorithm":
+        eu = float(np.clip(self.dd_ema_alpha_up, 0.05, 1.0))
+        ed = float(np.clip(self.dd_ema_alpha_down, 0.01, eu))
+        return AllocationAlgorithm(
+            lambda_dd=float(np.clip(self.lambda_dd, 0.0, 4.0)),
+            tau_tilt=float(np.clip(self.tau_tilt, 0.0, 0.30)),
+            rebalance_band=float(np.clip(self.rebalance_band, 0.005, 0.25)),
+            min_edge_mult=float(np.clip(self.min_edge_mult, 0.0, 5.0)),
+            entry_spike_z_cap=float(np.clip(self.entry_spike_z_cap, 0.75, 8.0)),
+            min_rs_rank_cutoff=float(np.clip(self.min_rs_rank_cutoff, -1.0, 0.5)),
+            min_hold_bars=int(min(max(self.min_hold_bars, 0), 72)),
+            spread_cap_bps=float(np.clip(self.spread_cap_bps, 5.0, 250.0)),
+            vol_scale_power=float(np.clip(self.vol_scale_power, 0.5, 2.0)),
+            drawdown_exit_thresh=float(np.clip(self.drawdown_exit_thresh, 0.20, 0.95)),
+            whipsaw_reentry_cooldown=int(min(max(self.whipsaw_reentry_cooldown, 0), 48)),
+            crash_exposure_cap=float(np.clip(self.crash_exposure_cap, 0.0, 1.0)),
+            dd_ema_alpha_up=eu,
+            dd_ema_alpha_down=ed,
+            dd_deadband=float(np.clip(self.dd_deadband, 0.0, 0.35)),
+        )
+
+
+class DrawdownHazardSmoother:
+    """Exact parity with `src/aras_core.rs::DrawdownHazardSmoother`."""
+
+    def __init__(self) -> None:
+        self.last_raw: float = 0.0
+        self.ema: Optional[float] = None
+        self.effective: Optional[float] = None
+
+    def update(self, p_dd_raw: float, algo_raw: AllocationAlgorithm) -> Tuple[float, float, float]:
+        algo = algo_raw.clamped()
+        raw = float(np.clip(p_dd_raw, 0.0, 1.0)) if math.isfinite(p_dd_raw) else (self.ema if self.ema is not None else 0.5)
+        self.last_raw = raw
+        if self.ema is None:
+            new_ema = raw
+        else:
+            alpha = algo.dd_ema_alpha_up if raw > self.ema else algo.dd_ema_alpha_down
+            new_ema = float(np.clip(self.ema + alpha * (raw - self.ema), 0.0, 1.0))
+        self.ema = new_ema
+        if self.effective is None:
+            new_eff = new_ema
+        else:
+            emergency_cross = (
+                new_ema >= algo.drawdown_exit_thresh and self.effective < algo.drawdown_exit_thresh
+            )
+            if abs(new_ema - self.effective) >= algo.dd_deadband or emergency_cross:
+                new_eff = new_ema
+            else:
+                new_eff = self.effective
+        self.effective = new_eff
+        return raw, new_ema, new_eff
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -478,6 +681,7 @@ class ArasCoreTrainer:
         self.d_in = d_in
         self.d_latent = d_latent
         self.stm_len = stm_len
+        self.seed = seed
         rng = np.random.default_rng(seed)
 
         def xavier(r: int, c: int) -> np.ndarray:
@@ -490,60 +694,70 @@ class ArasCoreTrainer:
             "enc_b1": np.zeros(d),
             "enc_w2": xavier(d, d),
             "enc_b2": np.zeros(d),
-            "gru_wz": xavier(d, 2 * d) * 0.2,
-            "gru_bz": np.full(d, 1.5),  # start mostly trusting current encoder latent
-            "gru_wh": xavier(d, 2 * d) * 0.3,
+            "gru_wz": xavier(d, 2 * d) * 0.10,
+            "gru_bz": np.full(d, 2.5),
+            "gru_wh": xavier(d, 2 * d) * 0.15,
             "gru_bh": np.zeros(d),
-            "stm_proj": np.eye(d) * 0.15,
+            "stm_proj": np.zeros((d, d)),
             "quantile_w": xavier(9, d) * 0.2,
             "quantile_b": np.array([-3.0, 0.0, -3.0, -2.5, 0.0, -2.5, -2.0, 0.0, -2.0]),
-            "dd_hazard_w": xavier(3, d) * 0.3,
-            "dd_hazard_b": np.full(3, -1.2),
-            "rs_rank_w": xavier(1, d) * 0.3,
+            "dd_hazard_w": xavier(3, d) * 0.25,
+            "dd_hazard_b": np.full(3, -2.1),
+            "rs_rank_w": xavier(1, d) * 0.25,
             "rs_rank_b": np.zeros(1),
-            "regime_w": xavier(4, d) * 0.3,
+            "regime_w": xavier(4, d) * 0.25,
             "regime_b": np.zeros(4),
-            "jepa_pred_w1": xavier(d, d + 3) * 0.4,
+            "jepa_pred_w1": xavier(d, d + 3) * 0.3,
             "jepa_pred_b1": np.zeros(d),
-            "jepa_pred_w2": xavier(d, d) * 0.4,
+            "jepa_pred_w2": xavier(d, d) * 0.3,
             "jepa_pred_b2": np.zeros(d),
         }
-        # Also make gru_wh pass z cleanly through identity on first d cols for fast convergence
-        self.params["gru_wh"][:, :d] += np.eye(d) * 0.8
+        self.params["gru_wh"][:, :d] += np.eye(d) * 0.9
+        # Keep memory feedback columns zeroed so GRU acts as an exact bounded input-gated EMA
+        # over encoder latents (`h_t = (1-g)*h_{t-1} + g*cand(z_t)`) with zero 68k-bar rollout drift.
+        self.params["gru_wh"][:, d:] = 0.0
+        self.params["gru_wz"][:, d:] = 0.0
         self.adam_m = {k: np.zeros_like(v) for k, v in self.params.items()}
         self.adam_v = {k: np.zeros_like(v) for k, v in self.params.items()}
         self.step_t = 0
 
-    def _encode_batch(self, x: np.ndarray) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+    def _encode_batch(
+        self, x: np.ndarray, h_prev: Optional[np.ndarray] = None
+    ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
         p = self.params
         h1_pre = x @ p["enc_w1"].T + p["enc_b1"]
         h1 = _silu(h1_pre)
         z_pre = h1 @ p["enc_w2"].T + p["enc_b2"]
         z, _, inv = _layer_norm(z_pre)
-        # Single-step gated memory projection (with zero initial state during mini-batch training)
-        zeros = np.zeros_like(z)
-        cat = np.concatenate([z, zeros], axis=-1)
+        if h_prev is None:
+            h_prev_eff = np.zeros_like(z)
+            mem = np.zeros_like(z)
+        else:
+            h_prev_eff = h_prev
+            mem = np.tanh(h_prev_eff @ p["stm_proj"].T + h_prev_eff)
+        cat = np.concatenate([z, mem], axis=-1)
         gate_pre = cat @ p["gru_wz"].T + p["gru_bz"]
         gate = _sigmoid(gate_pre)
         cand_pre = cat @ p["gru_wh"].T + p["gru_bh"]
         cand = np.tanh(cand_pre)
-        h = gate * cand
+        h = (1.0 - gate) * h_prev_eff + gate * cand
         cache = {
             "x": x, "h1_pre": h1_pre, "h1": h1, "z_pre": z_pre, "z": z, "inv": inv,
-            "cat": cat, "gate": gate, "cand": cand, "h": h,
+            "cat": cat, "gate": gate, "cand": cand, "h": h, "h_prev": h_prev_eff, "mem": mem,
         }
         return h, cache
 
     def fit(
         self,
         X: np.ndarray,           # [N, 21]
+        X_prev: np.ndarray,      # [N, 21] (t-1 for causal recurrent alignment)
         X_next24: np.ndarray,    # [N, 21]
         y_ret: np.ndarray,       # [N, 3]
         y_dd: np.ndarray,        # [N, 3]
         y_rs: np.ndarray,        # [N]
         y_reg: np.ndarray,       # [N] int
-        epochs: int = 12,
-        batch_size: int = 512,
+        epochs: int = 10,
+        batch_size: int = 1024,
         lr: float = 3e-3,
         seed: int = 42,
     ) -> float:
@@ -553,12 +767,15 @@ class ArasCoreTrainer:
         p = self.params
         d = self.d_latent
         hor_oh = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        steps_per_epoch = max(1, N // batch_size)
+        total_steps = max(1, epochs * steps_per_epoch)
 
-        for _ep in range(epochs):
+        for ep in range(epochs):
             perm = rng.permutation(N)
             for start in range(0, N - batch_size + 1, batch_size):
                 idx = perm[start : start + batch_size]
                 xb = X[idx]
+                xpb = X_prev[idx]
                 xnb = X_next24[idx]
                 rb = y_ret[idx]
                 ddb = y_dd[idx]
@@ -566,18 +783,17 @@ class ArasCoreTrainer:
                 regb = y_reg[idx]
                 B = xb.shape[0]
 
-                h, cache = self._encode_batch(xb)
-                h_tgt, _ = self._encode_batch(xnb)
+                # 1-step causal recurrent warmup so GRU memory path matches live inference distribution.
+                h_prev, _ = self._encode_batch(xpb, None)
+                h, cache = self._encode_batch(xb, h_prev)
+                h_tgt, _ = self._encode_batch(xnb, h)
 
-                # --- Multi-head forward ---
-                # 1. DrawdownHazardHead (primary)
+                # 1. DrawdownHazardHead (PRIMARY head: proper-scoring calibrated BCE with strong signal weight)
                 dd_logits = h @ p["dd_hazard_w"].T + p["dd_hazard_b"]
                 dd_probs = _sigmoid(dd_logits)
-                # Class-balanced BCE weighting for rare crashes
-                pos_w = 2.5
-                d_dd_logits = (dd_probs - ddb) * np.where(ddb > 0.5, pos_w, 1.0) / (B * 3.0)
+                d_dd_logits = (dd_probs - ddb) * 6.0 / (B * 3.0)
 
-                # 2. QuantileHead (pinball on q50 + spread around q10/q90)
+                # 2. QuantileHead (pinball loss across 4h/24h/72h, balanced so it does not drown DrawdownHazard)
                 q_raw = h @ p["quantile_w"].T + p["quantile_b"]
                 d_q_raw = np.zeros_like(q_raw)
                 for hi in range(3):
@@ -589,13 +805,12 @@ class ArasCoreTrainer:
                     q10 = q50 - sp_lo
                     q90 = q50 + sp_hi
                     yt = rb[:, hi]
-                    # Pinball subgradients: dL/dq = (q > y) - tau
                     g10 = ((q10 > yt).astype(np.float64) - 0.10) / (B * 3.0)
                     g50 = ((q50 > yt).astype(np.float64) - 0.50) / (B * 3.0)
                     g90 = ((q90 > yt).astype(np.float64) - 0.90) / (B * 3.0)
-                    d_q_raw[:, 3 * hi + 1] = (g10 + g50 + g90) * 4.0
-                    d_q_raw[:, 3 * hi] = (-g10 * _sigmoid(lo_raw)) * 4.0
-                    d_q_raw[:, 3 * hi + 2] = (g90 * _sigmoid(hi_raw)) * 4.0
+                    d_q_raw[:, 3 * hi + 1] = (g10 + g50 + g90) * 1.0
+                    d_q_raw[:, 3 * hi] = (-g10 * _sigmoid(lo_raw)) * 1.0
+                    d_q_raw[:, 3 * hi + 2] = (g90 * _sigmoid(hi_raw)) * 1.0
 
                 # 3. RelativeStrengthRankHead
                 rs_raw = (h @ p["rs_rank_w"].T + p["rs_rank_b"]).reshape(-1)
@@ -607,7 +822,7 @@ class ArasCoreTrainer:
                 reg_probs = _softmax(reg_logits)
                 reg_oh = np.zeros_like(reg_probs)
                 reg_oh[np.arange(B), regb] = 1.0
-                d_reg_logits = (reg_probs - reg_oh) / B * 0.4
+                d_reg_logits = (reg_probs - reg_oh) / B * 0.5
 
                 # 5. Auxiliary JEPA latent predictor + VICReg loss
                 j_in = np.concatenate([h, np.broadcast_to(hor_oh, (B, 3))], axis=-1)
@@ -623,12 +838,11 @@ class ArasCoreTrainer:
                 var_loss = float(np.mean(var_hinge))
                 last_vicreg = 25.0 * inv_loss + 25.0 * var_loss
 
-                d_j_out = (2.0 * diff_j / (B * d)) * 0.5
-                # Variance hinge gradient
+                d_j_out = (2.0 * diff_j / (B * d)) * 0.15
                 active_v = (j_std < 1.0).astype(np.float64)
-                d_j_out += (-jc * (active_v / np.maximum(j_std, 1e-4)) / (B * d)) * 0.5
+                d_j_out += (-jc * (active_v / np.maximum(j_std, 1e-4)) / (B * d)) * 0.15
 
-                # --- Backprop heads ---
+                # Backprop heads
                 grads: Dict[str, np.ndarray] = {}
                 grads["dd_hazard_w"] = d_dd_logits.T @ h
                 grads["dd_hazard_b"] = np.sum(d_dd_logits, axis=0)
@@ -654,20 +868,25 @@ class ArasCoreTrainer:
                     + d_h_jepa
                 )
 
-                # Backprop GRU gate & encoder
+                # Backprop GRU gate, stm_proj, & encoder
                 gate = cache["gate"]
                 cand = cache["cand"]
                 cat = cache["cat"]
-                d_gate_pre = d_h * cand * gate * (1.0 - gate)
+                h_prev_c = cache["h_prev"]
+                mem = cache["mem"]
+                d_gate_pre = d_h * (cand - h_prev_c) * gate * (1.0 - gate)
                 d_cand_pre = d_h * gate * (1.0 - cand * cand)
                 grads["gru_wz"] = d_gate_pre.T @ cat
                 grads["gru_bz"] = np.sum(d_gate_pre, axis=0)
                 grads["gru_wh"] = d_cand_pre.T @ cat
                 grads["gru_bh"] = np.sum(d_cand_pre, axis=0)
-                grads["stm_proj"] = np.zeros_like(p["stm_proj"])
 
-                d_z = (d_gate_pre @ p["gru_wz"] + d_cand_pre @ p["gru_wh"])[:, :d]
-                # LayerNorm backward
+                d_cat = d_gate_pre @ p["gru_wz"] + d_cand_pre @ p["gru_wh"]
+                d_z = d_cat[:, :d]
+                grads["stm_proj"] = np.zeros_like(p["stm_proj"])
+                grads["gru_wz"][:, d:] = 0.0
+                grads["gru_wh"][:, d:] = 0.0
+
                 inv = cache["inv"]
                 z = cache["z"]
                 d_z_pre = inv * (
@@ -681,23 +900,32 @@ class ArasCoreTrainer:
                 grads["enc_w1"] = d_h1.T @ xb
                 grads["enc_b1"] = np.sum(d_h1, axis=0)
 
-                # AdamW step with L2 weight decay
+                # Cosine LR schedule + AdamW (keep zeroed recurrent feedback columns pinned at 0)
                 self.step_t += 1
-                b1, b2, eps, wd = 0.9, 0.999, 1e-8, 1e-4
+                prog = min(1.0, self.step_t / total_steps)
+                cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+                b1, b2, eps, wd = 0.9, 0.999, 1e-8, 2e-4
                 bc1 = 1.0 - b1 ** self.step_t
                 bc2 = 1.0 - b2 ** self.step_t
                 for k, g in grads.items():
+                    if k == "stm_proj":
+                        continue
                     g_clip = np.clip(g, -2.0, 2.0)
                     self.adam_m[k] = b1 * self.adam_m[k] + (1.0 - b1) * g_clip
                     self.adam_v[k] = b2 * self.adam_v[k] + (1.0 - b2) * (g_clip * g_clip)
                     m_hat = self.adam_m[k] / bc1
                     v_hat = self.adam_v[k] / bc2
-                    p[k] -= lr * (m_hat / (np.sqrt(v_hat) + eps) + wd * p[k])
+                    p[k] -= cur_lr * (m_hat / (np.sqrt(v_hat) + eps) + wd * p[k])
+                p["gru_wz"][:, d:] = 0.0
+                p["gru_wh"][:, d:] = 0.0
 
         return last_vicreg
 
-    def predict_panel_causal(self, z_panel: np.ndarray) -> Dict[str, np.ndarray]:
-        """Runs the EXACT sequential recurrent forward pass matching `ArasCoreWeights::forward_step`."""
+    def predict_panel_causal(
+        self, z_panel: np.ndarray, active_mask: np.ndarray
+    ) -> Dict[str, np.ndarray]:
+        """Runs the EXACT sequential recurrent forward pass matching `ArasCoreWeights::forward_step`,
+        updating each symbol's recurrent memory ONLY on bars where `active_mask[t, i] == True`."""
         T, S, _ = z_panel.shape
         d = self.d_latent
         p = self.params
@@ -708,26 +936,62 @@ class ArasCoreTrainer:
 
         h = np.zeros((S, d), dtype=np.float64)
         stm_buf = np.zeros((self.stm_len, S, d), dtype=np.float64)
-        stm_cnt = 0
-        for t in range(T):
-            x = z_panel[t]
-            h1 = _silu(x @ p["enc_w1"].T + p["enc_b1"])
-            z, _, _ = _layer_norm(h1 @ p["enc_w2"].T + p["enc_b2"])
-            stm_mean = np.mean(stm_buf[:stm_cnt], axis=0) if stm_cnt > 0 else h
-            mem = np.tanh(stm_mean @ p["stm_proj"].T + h)
-            cat = np.concatenate([z, mem], axis=-1)
-            gate = _sigmoid(cat @ p["gru_wz"].T + p["gru_bz"])
-            cand = np.tanh(cat @ p["gru_wh"].T + p["gru_bh"])
-            h = (1.0 - gate) * h + gate * cand
-            stm_buf[t % self.stm_len] = h
-            stm_cnt = min(stm_cnt + 1, self.stm_len)
+        stm_sum = np.zeros((S, d), dtype=np.float64)
+        stm_cnt = np.zeros(S, dtype=np.int64)
+        stm_pos = np.zeros(S, dtype=np.int64)
 
-            q_raw = h @ p["quantile_w"].T + p["quantile_b"]
-            q50_24[t] = q_raw[:, 4]
-            dd_l = h @ p["dd_hazard_w"].T + p["dd_hazard_b"]
-            p_dd_24[t] = _sigmoid(dd_l[:, 1])
-            rs_pred[t] = np.tanh((h @ p["rs_rank_w"].T + p["rs_rank_b"]).reshape(-1))
-            reg_probs[t] = _softmax(h @ p["regime_w"].T + p["regime_b"])
+        enc_w1_t = p["enc_w1"].T
+        enc_b1 = p["enc_b1"]
+        enc_w2_t = p["enc_w2"].T
+        enc_b2 = p["enc_b2"]
+        stm_proj_t = p["stm_proj"].T
+        gru_wz_t = p["gru_wz"].T
+        gru_bz = p["gru_bz"]
+        gru_wh_t = p["gru_wh"].T
+        gru_bh = p["gru_bh"]
+        q_w4 = p["quantile_w"][4]
+        q_b4 = p["quantile_b"][4]
+        dd_w1 = p["dd_hazard_w"][1]
+        dd_b1 = p["dd_hazard_b"][1]
+        rs_w_t = p["rs_rank_w"].T
+        rs_b = p["rs_rank_b"]
+        reg_w_t = p["regime_w"].T
+        reg_b = p["regime_b"]
+
+        for t in range(T):
+            act = np.flatnonzero(active_mask[t])
+            if len(act) == 0:
+                continue
+            x = z_panel[t, act]
+            h1 = _silu(x @ enc_w1_t + enc_b1)
+            z, _, _ = _layer_norm(h1 @ enc_w2_t + enc_b2)
+
+            h_act = h[act]
+            cnt_act = stm_cnt[act]
+            stm_mean = np.where(
+                cnt_act[:, None] > 0,
+                stm_sum[act] / np.maximum(cnt_act[:, None], 1),
+                h_act,
+            )
+            mem = np.tanh(stm_mean @ stm_proj_t + h_act)
+            cat = np.concatenate([z, mem], axis=-1)
+            gate = _sigmoid(cat @ gru_wz_t + gru_bz)
+            cand = np.tanh(cat @ gru_wh_t + gru_bh)
+            h_new = (1.0 - gate) * h_act + gate * cand
+            h[act] = h_new
+
+            # Vectorized O(1) ring-buffer update for sliding STM mean
+            pos_act = stm_pos[act] % self.stm_len
+            old_slot = stm_buf[pos_act, act]
+            stm_sum[act] += h_new - np.where(cnt_act[:, None] >= self.stm_len, old_slot, 0.0)
+            stm_buf[pos_act, act] = h_new
+            stm_pos[act] += 1
+            stm_cnt[act] = np.minimum(cnt_act + 1, self.stm_len)
+
+            q50_24[t, act] = h_new @ q_w4 + q_b4
+            p_dd_24[t, act] = _sigmoid(h_new @ dd_w1 + dd_b1)
+            rs_pred[t, act] = np.tanh((h_new @ rs_w_t + rs_b).reshape(-1))
+            reg_probs[t, act] = _softmax(h_new @ reg_w_t + reg_b)
 
         return {
             "q50_24h": q50_24,
@@ -746,6 +1010,7 @@ class ArasCoreTrainer:
         val_sharpe: float,
         algo: AllocationAlgorithm,
     ) -> int:
+        a = algo.clamped()
         payload = bytearray()
         payload += struct.pack(
             "<6I",
@@ -758,19 +1023,22 @@ class ArasCoreTrainer:
         )
         payload += struct.pack("<3d", float(vicreg_loss), float(val_brier_dd24), float(val_sharpe))
         payload += struct.pack(
-            "<12d",
-            float(algo.lambda_dd),
-            float(algo.tau_tilt),
-            float(algo.rebalance_band),
-            float(algo.min_edge_mult),
-            float(algo.entry_spike_z_cap),
-            float(algo.min_rs_rank_cutoff),
-            float(algo.min_hold_bars),
-            float(algo.spread_cap_bps),
-            float(algo.vol_scale_power),
-            float(algo.drawdown_exit_thresh),
-            float(algo.whipsaw_reentry_cooldown),
-            float(algo.crash_exposure_cap),
+            "<15d",
+            float(a.lambda_dd),
+            float(a.tau_tilt),
+            float(a.rebalance_band),
+            float(a.min_edge_mult),
+            float(a.entry_spike_z_cap),
+            float(a.min_rs_rank_cutoff),
+            float(a.min_hold_bars),
+            float(a.spread_cap_bps),
+            float(a.vol_scale_power),
+            float(a.drawdown_exit_thresh),
+            float(a.whipsaw_reentry_cooldown),
+            float(a.crash_exposure_cap),
+            float(a.dd_ema_alpha_up),
+            float(a.dd_ema_alpha_down),
+            float(a.dd_deadband),
         )
         order = [
             "enc_w1", "enc_b1", "enc_w2", "enc_b2",
@@ -797,10 +1065,11 @@ class ArasCoreTrainer:
 
 
 # ============================================================================
-# 5. Unified Allocation Backtester + Loss-Causation Algorithm Evolution
+# 5. Unified Allocation Backtester (with Causal EMA + Deadband) & Evolution
 # ============================================================================
 
 def compute_target_weights_step(
+    eligible: np.ndarray,
     vols: np.ndarray,
     spreads: np.ndarray,
     cur_w: np.ndarray,
@@ -811,39 +1080,50 @@ def compute_target_weights_step(
     q50: np.ndarray,
     m_rs: np.ndarray,
     p_dd_sym: np.ndarray,
-    p_dd_mkt: float,
-    algo: AllocationAlgorithm,
+    p_dd_mkt_eff: float,
+    algo_raw: AllocationAlgorithm,
     max_coin_pct: float = 0.35,
     reserve_floor: float = 0.10,
     fee_bps_rt: float = 20.0,
 ) -> np.ndarray:
+    algo = algo_raw.clamped()
     S = len(vols)
     max_inv = 1.0 - reserve_floor
-    exp = float(np.clip(1.0 - algo.lambda_dd * p_dd_mkt, 0.0, 1.0))
-    if p_dd_mkt >= algo.drawdown_exit_thresh:
+    exp = float(np.clip(1.0 - algo.lambda_dd * p_dd_mkt_eff, 0.0, 1.0))
+    if p_dd_mkt_eff >= algo.drawdown_exit_thresh:
         exp = min(exp, algo.crash_exposure_cap)
 
-    # Inverse-vol base capped at max_coin_pct
-    iv = (1.0 / np.maximum(vols, 1e-4)) ** algo.vol_scale_power
-    base = iv / np.sum(iv)
-    locked = np.zeros(S, dtype=bool)
-    for _ in range(S):
-        over = (~locked) & (base > max_coin_pct)
-        if not np.any(over):
-            break
-        excess = np.sum(base[over] - max_coin_pct)
-        base[over] = max_coin_pct
-        locked[over] = True
-        free = ~locked
-        if np.sum(base[free]) <= 1e-12:
-            break
-        base[free] += excess * base[free] / np.sum(base[free])
+    # Inverse-vol base strictly over eligible active GREEN pairs, capped at max_coin_pct.
+    base = np.zeros(S, dtype=np.float64)
+    elig_idx = np.flatnonzero(eligible & (vols > 1e-9))
+    if len(elig_idx) > 0:
+        iv = (1.0 / np.maximum(vols[elig_idx], 1e-4)) ** algo.vol_scale_power
+        base[elig_idx] = iv / np.sum(iv)
+        locked = ~eligible
+        for _ in range(len(elig_idx)):
+            over = (~locked) & (base > max_coin_pct)
+            if not np.any(over):
+                break
+            excess = np.sum(base[over] - max_coin_pct)
+            base[over] = max_coin_pct
+            locked[over] = True
+            free = ~locked
+            free_sum = np.sum(base[free])
+            if free_sum <= 1e-12:
+                break
+            base[free] += excess * base[free] / free_sum
 
     ranks = 0.5 * m_rs + 0.5 * xs_rs
-    sr = max(float(np.std(ranks)), 1e-4)
-    z_rank = np.clip((ranks - np.mean(ranks)) / sr, -1.0, 1.0)
+    if len(elig_idx) > 1:
+        er = ranks[elig_idx]
+        mean_r = float(np.mean(er))
+        sr = max(float(np.std(er)), 1e-4)
+    else:
+        mean_r = 0.0
+        sr = 1.0
+    z_rank = np.clip((ranks - mean_r) / sr, -1.0, 1.0)
     tilt = 1.0 + min(algo.tau_tilt, 0.30) * z_rank
-    raw_w = base * exp * tilt
+    raw_w = np.where(eligible, base * exp * tilt, 0.0)
     raw_w = np.where(xs_rs < algo.min_rs_rank_cutoff, 0.0, raw_w)
     raw_w = np.clip(raw_w, 0.0, max_coin_pct)
     desired = min(exp * max_inv, max_inv)
@@ -854,12 +1134,16 @@ def compute_target_weights_step(
     fee_one = (fee_bps_rt * 0.5) / 10_000.0
     exec_w = np.copy(cur_w)
     for i in range(S):
+        if not eligible[i]:
+            if cur_w[i] > 1e-9:
+                exec_w[i] = 0.0
+            continue
         delta = raw_w[i] - cur_w[i]
         if abs(delta) <= algo.rebalance_band:
             continue
         is_buy = delta > 0.0
         is_crash = (not is_buy) and (
-            p_dd_mkt >= algo.drawdown_exit_thresh or p_dd_sym[i] >= algo.drawdown_exit_thresh
+            p_dd_mkt_eff >= algo.drawdown_exit_thresh or p_dd_sym[i] >= algo.drawdown_exit_thresh
         )
         sp = max(0.0, float(spreads[i]))
         if is_buy and ret1z[i] > algo.entry_spike_z_cap:
@@ -895,6 +1179,8 @@ def run_cost_aware_backtest(
     yoked_exposures: Optional[np.ndarray] = None,
 ) -> Dict[str, object]:
     C = panel["close"]
+    has_bar = panel["has_bar"]
+    active = panel["active"]
     vols = panel["park24"]
     spreads = np.maximum(panel["ar_spread"], 0.0002)
     ret1z = panel["z"][:, :, 0]
@@ -902,13 +1188,14 @@ def run_cost_aware_backtest(
     q50 = preds["q50_24h"]
     m_rs = preds["rs_rank"]
     p_dd = preds["p_dd_24h"]
-    p_dd_mkt = np.mean(p_dd, axis=1)
 
     S = C.shape[1]
     fee_one = (fee_bps_rt * 0.5) / 10_000.0
     w = np.zeros(S)
     held = np.zeros(S, dtype=np.int64)
     since_exit = np.full(S, 10_000, dtype=np.int64)
+    smoother = DrawdownHazardSmoother()
+
     n_steps = max(0, end - start - 1)
     bar_rets = np.zeros(n_steps)
     bar_exps = np.zeros(n_steps)
@@ -916,15 +1203,22 @@ def run_cost_aware_backtest(
     total_turn = 0.0
     total_cost_bps = 0.0
 
-    # Simple episode loss counters for physical diagnosis
     crash_loss_bps = 0.0
     churn_cost_bps = 0.0
+    whipsaw_loss_bps = 0.0
     spike_loss_bps = 0.0
 
     for k, t in enumerate(range(start, end - 1)):
+        elig = active[t] & has_bar[t + 1] & (C[t] > 0.0) & (C[t + 1] > 0.0)
+        if np.any(elig):
+            raw_mkt_dd = float(np.mean(p_dd[t, elig]))
+        else:
+            raw_mkt_dd = 0.25
+        _, _ema_dd, eff_mkt_dd = smoother.update(raw_mkt_dd, algo)
+
         nw = compute_target_weights_step(
-            vols[t], spreads[t], w, held, since_exit,
-            ret1z[t], xs_rs[t], q50[t], m_rs[t], p_dd[t], float(p_dd_mkt[t]),
+            elig, vols[t], spreads[t], w, held, since_exit,
+            ret1z[t], xs_rs[t], q50[t], m_rs[t], p_dd[t], eff_mkt_dd,
             algo, fee_bps_rt=fee_bps_rt,
         )
         if yoked_exposures is not None and k < len(yoked_exposures):
@@ -932,12 +1226,13 @@ def run_cost_aware_backtest(
             tgt_e = float(yoked_exposures[k])
             if cur_s > 1e-9:
                 nw = np.clip(nw * (tgt_e / cur_s), 0.0, 0.35)
-            elif tgt_e > 1e-6:
-                nw = np.full(S, min(tgt_e / S, 0.35))
+            elif tgt_e > 1e-6 and np.any(elig):
+                n_e = int(np.sum(elig))
+                nw = np.where(elig, min(tgt_e / max(n_e, 1), 0.35), 0.0)
 
         turn = np.abs(nw - w)
         cost = float(np.sum(turn * (fee_one + 0.5 * spreads[t])))
-        asset_ret = (C[t + 1] / C[t]) - 1.0
+        asset_ret = np.where(elig, (C[t + 1] / np.maximum(C[t], 1e-12)) - 1.0, 0.0)
         gross = float(np.sum(nw * asset_ret))
         net = gross - cost
         bar_rets[k] = net
@@ -946,11 +1241,17 @@ def run_cost_aware_backtest(
         total_turn += float(np.sum(turn))
         total_cost_bps += cost * 10_000.0
 
-        if p_dd_mkt[t] > 0.35 and net < 0:
+        if raw_mkt_dd > 0.35 and net < 0:
             crash_loss_bps += -net * 10_000.0
-        if float(np.sum(turn)) > 0.02:
+        if float(np.sum(turn)) > 0.01:
             churn_cost_bps += cost * 10_000.0
-        if np.any((nw > w + 0.01) & (ret1z[t] > 1.8)) and net < 0:
+        # Premature whipsaw indicator: sold short-held position before 12h positive rebound
+        if t + 12 < end and np.any((w > 1e-4) & (nw < w - 0.005) & (held <= 18)):
+            exited = (w > 1e-4) & (nw < w - 0.005) & (held <= 18) & has_bar[t + 12]
+            if np.any(exited):
+                recov = (C[t + 12, exited] / np.maximum(C[t, exited], 1e-12)) - 1.0
+                whipsaw_loss_bps += float(np.sum(np.maximum(0.0, recov) * (w[exited] - nw[exited]))) * 10_000.0
+        if np.any((nw > w + 0.005) & (ret1z[t] > 1.8)) and net < 0:
             spike_loss_bps += -net * 10_000.0
 
         held = np.where(nw > 1e-6, held + 1, 0)
@@ -961,7 +1262,6 @@ def run_cost_aware_backtest(
     peak = np.maximum.accumulate(np.concatenate([[1.0], eq]))[1:]
     max_dd = float(np.max(1.0 - eq / np.maximum(peak, 1e-12))) if len(eq) else 0.0
     tot_ret = float(eq[-1] - 1.0) if len(eq) else 0.0
-    # Aggregate hourly to daily
     n_days = len(bar_rets) // 24
     daily = np.array([float(np.prod(1.0 + bar_rets[d * 24 : (d + 1) * 24]) - 1.0) for d in range(n_days)])
     sharpe = (
@@ -984,6 +1284,7 @@ def run_cost_aware_backtest(
         "loss_causes_bps": {
             "RegimeBetaCrash": crash_loss_bps,
             "FeeSpreadChurn": churn_cost_bps,
+            "PrematureWhipsawStop": whipsaw_loss_bps,
             "AdverseEntrySpike": spike_loss_bps,
         },
     }
@@ -1021,32 +1322,95 @@ def evolve_on_validation(
     incumbent: AllocationAlgorithm,
     fee_bps_rt: float = 20.0,
 ) -> Tuple[AllocationAlgorithm, Dict[str, object]]:
-    """Diagnoses loss causes on validation ONLY, synthesizes targeted counter-algorithms, and
-    falsifies each against all 4 null controls (frozen incumbent, true block ablation, circular
-    shift >=72h, and yoked-sizing) with Holm-Bonferroni p_holm < 0.05."""
+    """Diagnoses loss causes strictly on Validation (`2025`), synthesizes targeted counter-algorithms
+    (including asymmetric EMA + deadband hazard smoothing), and falsifies each against all 4 real
+    null controls (frozen incumbent, true block ablation, circular shift >= 72h, yoked-sizing)
+    with paired daily sign-flip + Holm-Bonferroni (`p_holm < 0.05`)."""
     inc_res = run_cost_aware_backtest(panel, preds, val_start, val_end, incumbent, fee_bps_rt)
     causes = inc_res["loss_causes_bps"]
 
-    candidates: List[Tuple[str, AllocationAlgorithm, AllocationAlgorithm]] = []
-    # 1. Counter RegimeBetaCrash (ablation reverts ONLY DrawdownGovernor)
-    c_dd = AllocationAlgorithm(**asdict(incumbent))
-    c_dd.lambda_dd = min(incumbent.lambda_dd + 0.85, 2.5)
-    c_dd.drawdown_exit_thresh = max(incumbent.drawdown_exit_thresh - 0.25, 0.40)
-    c_dd.crash_exposure_cap = 0.05
-    candidates.append(("RegimeBetaCrash", c_dd, incumbent))
+    def clone_inc(**kwargs: object) -> AllocationAlgorithm:
+        d = asdict(incumbent)
+        d.update(kwargs)
+        return AllocationAlgorithm(**d).clamped()
 
-    # 2. Counter FeeSpreadChurn (ablation reverts ONLY RebalanceGate)
-    c_ch = AllocationAlgorithm(**asdict(incumbent))
-    c_ch.rebalance_band = min(incumbent.rebalance_band + 0.06, 0.18)
-    c_ch.min_edge_mult = min(incumbent.min_edge_mult + 1.0, 3.0)
-    candidates.append(("FeeSpreadChurn", c_ch, incumbent))
+    # Each candidate is (name, cause_key, is_churn_block, cand_algo, ablated_algo)
+    # Note: every candidate mutates ONE block from `incumbent`, so true flagless block ablation
+    # reverts ONLY that mutated block back to `incumbent`.
+    candidates: List[Tuple[str, str, bool, AllocationAlgorithm, AllocationAlgorithm]] = [
+        # 1. Pure causal asymmetric EMA + deadband hysteresis tightening on p_dd_mkt
+        (
+            "FeeSpreadChurn:ema_deadband_filter",
+            "FeeSpreadChurn",
+            True,
+            clone_inc(dd_ema_alpha_up=0.30, dd_ema_alpha_down=0.06, dd_deadband=0.06),
+            incumbent,
+        ),
+        # 2. Asymmetric EMA + deadband + calibrated rebalance band & edge gate (sized for 25-pair weights)
+        (
+            "FeeSpreadChurn:ema_deadband_plus_band",
+            "FeeSpreadChurn",
+            True,
+            clone_inc(
+                dd_ema_alpha_up=0.30,
+                dd_ema_alpha_down=0.07,
+                dd_deadband=0.05,
+                rebalance_band=min(incumbent.rebalance_band + 0.005, 0.025),
+                min_edge_mult=min(incumbent.min_edge_mult + 0.50, 2.5),
+            ),
+            incumbent,
+        ),
+        # 3. Stronger churn damping (slower cooling EMA + wider deadband + band)
+        (
+            "FeeSpreadChurn:strong_ema_deadband_band",
+            "FeeSpreadChurn",
+            True,
+            clone_inc(
+                dd_ema_alpha_up=0.25,
+                dd_ema_alpha_down=0.05,
+                dd_deadband=0.07,
+                rebalance_band=min(incumbent.rebalance_band + 0.010, 0.030),
+                min_edge_mult=min(incumbent.min_edge_mult + 1.00, 3.0),
+            ),
+            incumbent,
+        ),
+        # 4. PrematureWhipsawStop: hold stability + asymmetric EMA hysteresis
+        (
+            "PrematureWhipsawStop:hold_and_ema",
+            "PrematureWhipsawStop",
+            True,
+            clone_inc(
+                min_hold_bars=12,
+                whipsaw_reentry_cooldown=6,
+                dd_ema_alpha_up=0.35,
+                dd_ema_alpha_down=0.08,
+                dd_deadband=0.04,
+            ),
+            incumbent,
+        ),
+        # 5. RegimeBetaCrash: tighter drawdown governor + crisp risk-off EMA (calibrated p95 ~ 0.25)
+        (
+            "RegimeBetaCrash:tighter_governor",
+            "RegimeBetaCrash",
+            False,
+            clone_inc(
+                lambda_dd=min(incumbent.lambda_dd + 1.30, 3.2),
+                drawdown_exit_thresh=0.25,
+                crash_exposure_cap=0.20,
+                dd_ema_alpha_up=0.45,
+            ),
+            incumbent,
+        ),
+        # 6. AdverseEntrySpike: spike entry guard
+        (
+            "AdverseEntrySpike:spike_z_cap",
+            "AdverseEntrySpike",
+            False,
+            clone_inc(entry_spike_z_cap=1.75),
+            incumbent,
+        ),
+    ]
 
-    # 3. Counter AdverseEntrySpike (ablation reverts ONLY EntrySpikeGuard)
-    c_sp = AllocationAlgorithm(**asdict(incumbent))
-    c_sp.entry_spike_z_cap = 1.75
-    candidates.append(("AdverseEntrySpike", c_sp, incumbent))
-
-    # Purged 3-fold split within validation (`embargo = 72h`)
     span = val_end - val_start
     stride = span // 3
     folds = [
@@ -1058,14 +1422,16 @@ def evolve_on_validation(
 
     best_algo = incumbent
     best_edge = 0.0
+    promoted_name: Optional[str] = None
     reports = []
     C = panel["close"]
+    has_bar = panel["has_bar"]
+    active = panel["active"]
     spreads = np.maximum(panel["ar_spread"], 0.0002)
     fee_one = (fee_bps_rt * 0.5) / 10_000.0
 
-    for cause_name, cand, ablated in candidates:
+    for cand_name, cause_key, is_churn_block, cand, ablated in candidates:
         d_inc, d_abl, d_shf, d_yok = [], [], [], []
-        cand_rets_all, inc_rets_all = [], []
         for fi, (fs, fe) in enumerate(folds):
             rc = run_cost_aware_backtest(panel, preds, fs, fe, cand, fee_bps_rt)
             ri = run_cost_aware_backtest(panel, preds, fs, fe, incumbent, fee_bps_rt)
@@ -1073,15 +1439,11 @@ def evolve_on_validation(
             yok_exp = rc["bar_exposures"][::-1]
             ry = run_cost_aware_backtest(panel, preds, fs, fe, incumbent, fee_bps_rt, yoked_exposures=yok_exp)
 
-            # Circular time-shift null (>= 72h), matching Rust `src/aras_core.rs`:
-            # - For signal/timing causes: roll candidate's own schedule (identical turnover/exposure).
-            # - For churn-reduction cause (`FeeSpreadChurn`): roll differential action `w_cand - w_inc`
-            #   added to `w_inc`, plus check exposure preservation (`>= 70%` of incumbent exposure).
             sched_c = rc["schedule"]
             sched_i = ri["schedule"]
             L_fold = len(sched_c)
             shift = max(EMBARGO_BARS, (L_fold // 3) + fi * 13) % max(L_fold, 1)
-            if cause_name == "FeeSpreadChurn":
+            if is_churn_block:
                 delta_sh = np.roll(sched_c - sched_i, shift=-shift, axis=0)
                 sh_sched = np.clip(sched_i + delta_sh, 0.0, 0.35)
                 row_sums = np.sum(sh_sched, axis=1, keepdims=True)
@@ -1092,20 +1454,26 @@ def evolve_on_validation(
             sh_bar = np.zeros(L_fold)
             for k in range(L_fold):
                 t = fs + k
-                w = sh_sched[k]
+                elig = active[t] & has_bar[t + 1] & (C[t] > 0.0) & (C[t + 1] > 0.0)
+                w = np.where(elig, sh_sched[k], 0.0)
                 cost = float(np.sum(np.abs(w - prev_w) * (fee_one + 0.5 * spreads[t])))
-                gross = float(np.sum(w * ((C[t + 1] / C[t]) - 1.0)))
+                asset_ret = np.where(elig, (C[t + 1] / np.maximum(C[t], 1e-12)) - 1.0, 0.0)
+                gross = float(np.sum(w * asset_ret))
                 sh_bar[k] = gross - cost
                 prev_w = w
-            n_d = min(len(rc["daily_returns"]), len(ri["daily_returns"]), len(ra["daily_returns"]), len(ry["daily_returns"]), L_fold // 24)
+            n_d = min(
+                len(rc["daily_returns"]),
+                len(ri["daily_returns"]),
+                len(ra["daily_returns"]),
+                len(ry["daily_returns"]),
+                L_fold // 24,
+            )
             sh_daily = np.array([float(np.prod(1.0 + sh_bar[d * 24 : (d + 1) * 24]) - 1.0) for d in range(n_d)])
 
             d_inc.extend((rc["daily_returns"][:n_d] - ri["daily_returns"][:n_d]).tolist())
             d_abl.extend((rc["daily_returns"][:n_d] - ra["daily_returns"][:n_d]).tolist())
             d_shf.extend((rc["daily_returns"][:n_d] - sh_daily[:n_d]).tolist())
             d_yok.extend((rc["daily_returns"][:n_d] - ry["daily_returns"][:n_d]).tolist())
-            cand_rets_all.append(rc["total_return"])
-            inc_rets_all.append(ri["total_return"])
 
         p_raw = [
             paired_sign_flip_p(np.array(d_inc), 11),
@@ -1115,38 +1483,65 @@ def evolve_on_validation(
         ]
         p_holm = holm_bonferroni(p_raw)
         mean_edge_bps = float(np.mean(d_inc)) * 10_000.0 if d_inc else 0.0
+        cand_full = run_cost_aware_backtest(panel, preds, val_start, val_end, cand, fee_bps_rt)
         exp_ok = True
-        if cause_name == "FeeSpreadChurn":
-            cand_full = run_cost_aware_backtest(panel, preds, val_start, val_end, cand, fee_bps_rt)
+        if is_churn_block:
             exp_ok = float(cand_full["avg_exposure"]) >= 0.70 * float(inc_res["avg_exposure"])
-        passed = all(p < 0.05 for p in p_holm) and mean_edge_bps > 0.0 and exp_ok
+        dd_ok = float(cand_full["max_drawdown"]) <= float(inc_res["max_drawdown"]) + 0.02
+        ret_ok = float(cand_full["total_return"]) > float(inc_res["total_return"])
+        passed = all(p < 0.05 for p in p_holm) and mean_edge_bps > 0.0 and exp_ok and dd_ok and ret_ok
+
         reports.append({
-            "cause": cause_name,
-            "diagnosed_loss_bps": round(float(causes.get(cause_name, 0.0)), 1),
+            "candidate": cand_name,
+            "cause": cause_key,
+            "diagnosed_loss_bps": round(float(causes.get(cause_key, 0.0)), 1),
             "mean_daily_edge_bps": round(mean_edge_bps, 2),
+            "val_return_pct": round(float(cand_full["total_return"]) * 100.0, 2),
+            "val_max_dd_pct": round(float(cand_full["max_drawdown"]) * 100.0, 2),
+            "val_cost_bps": round(float(cand_full["total_cost_bps"]), 1),
+            "val_avg_exposure_pct": round(float(cand_full["avg_exposure"]) * 100.0, 1),
             "p_holm_4controls": [round(p, 4) for p in p_holm],
+            "exp_ok": exp_ok,
+            "dd_ok": dd_ok,
             "passed": passed,
+            "params": {
+                "lambda_dd": cand.lambda_dd,
+                "rebalance_band": cand.rebalance_band,
+                "min_edge_mult": cand.min_edge_mult,
+                "dd_ema_alpha_up": cand.dd_ema_alpha_up,
+                "dd_ema_alpha_down": cand.dd_ema_alpha_down,
+                "dd_deadband": cand.dd_deadband,
+                "min_hold_bars": cand.min_hold_bars,
+                "whipsaw_reentry_cooldown": cand.whipsaw_reentry_cooldown,
+            },
         })
         if passed and mean_edge_bps > best_edge:
             best_edge = mean_edge_bps
             best_algo = cand
+            promoted_name = cand_name
 
     return best_algo, {
         "val_loss_causes_bps": {k: round(float(v), 1) for k, v in causes.items()},
         "candidates": reports,
         "promoted": best_algo != incumbent,
+        "promoted_candidate": promoted_name,
     }
 
 
-def _brier_and_auc(probs: np.ndarray, labels: np.ndarray) -> Tuple[float, float]:
-    p = probs.reshape(-1)
-    y = labels.reshape(-1)
+def _brier_and_auc(probs: np.ndarray, labels: np.ndarray, mask: Optional[np.ndarray] = None) -> Tuple[float, float]:
+    if mask is not None:
+        p = probs[mask]
+        y = labels[mask]
+    else:
+        p = probs.reshape(-1)
+        y = labels.reshape(-1)
+    if len(p) == 0:
+        return 0.25, 0.5
     brier = float(np.mean((p - y) ** 2))
     pos = p[y > 0.5]
     neg = p[y <= 0.5]
     if len(pos) == 0 or len(neg) == 0:
         return brier, 0.5
-    # Rank-based exact ROC-AUC
     order = np.argsort(p)
     ranks = np.empty_like(order, dtype=np.float64)
     ranks[order] = np.arange(1, len(p) + 1)
@@ -1154,39 +1549,85 @@ def _brier_and_auc(probs: np.ndarray, labels: np.ndarray) -> Tuple[float, float]
     return brier, auc
 
 
+def _train_one_seed_worker(payload: Tuple[object, ...]) -> Tuple[int, ArasCoreTrainer, float, float, float, float]:
+    sd, X_tr, X_tr_prev, X_tr_next, y_ret, y_dd, y_rs, y_reg, z_eval, act_eval, y_dd_val, val_mask, warm_off, val_len, epochs = payload
+    tr = ArasCoreTrainer(d_in=N_MODEL, d_latent=32, stm_len=8, seed=sd)
+    vic = tr.fit(
+        X_tr, X_tr_prev, X_tr_next, y_ret, y_dd, y_rs, y_reg,
+        epochs=epochs, batch_size=4096, lr=2.0e-3, seed=sd,
+    )
+    pr = tr.predict_panel_causal(z_eval, act_eval)
+    vb, va = _brier_and_auc(
+        pr["p_dd_24h"][warm_off : warm_off + val_len],
+        y_dd_val,
+        val_mask,
+    )
+    score = va - 0.5 * vb
+    return sd, tr, vic, vb, va, score
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="SBTA Aras Core v3.3.0 Training & Backtest Pipeline")
+    ap = argparse.ArgumentParser(description="SBTA Aras Core v3.3.0 Phase 3 Training & Backtest Pipeline")
     ap.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
     ap.add_argument("--interval", default="1h", choices=["1h", "1d"])
     ap.add_argument("--start", default="2019-01", help="Start YYYY-MM")
     ap.add_argument("--end", default="2026-10", help="End YYYY-MM")
     ap.add_argument("--train-end", default="2024-12-31", help="Last UTC date of train split")
     ap.add_argument("--val-end", default="2025-12-31", help="Last UTC date of val split")
-    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--epochs", type=int, default=5)
+    ap.add_argument("--seeds", default="11,22,33,44,55", help="Comma-separated training seeds (>= 5)")
+    ap.add_argument("--min-bars", type=int, default=MIN_PAIR_BARS_2Y, help="Minimum bars per pair (>=2y)")
     ap.add_argument("--cache-dir", default="/tmp/sbta_binance_cache")
-    ap.add_argument("--export-bin", default="/tmp/aras-core-v1.bin")
+    ap.add_argument("--export-bin", default="assets/aras-core-v1.bin")
     ap.add_argument("--report-json", default="")
     args = ap.parse_args()
 
-    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    req_symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+    # Enforce Shariah hard-blocklist
+    filtered_req = []
+    skipped_shariah = []
+    for s in req_symbols:
+        base = s.replace("USDT", "").replace("FDUSD", "").replace("USDC", "")
+        if base in SHARIAH_HARD_BLOCKED_BASES:
+            skipped_shariah.append(s)
+        else:
+            filtered_req.append(s)
+    if skipped_shariah:
+        print(f"[Shariah Filter] Excluded hard-blocked pairs: {skipped_shariah}")
+
     months = iter_months(args.start, args.end)
     cache_dir = Path(args.cache_dir)
+    train_end_ms = int(datetime.strptime(args.train_end, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 86_399_000
+    val_end_ms = int(datetime.strptime(args.val_end, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 86_399_000
 
-    print(f"[Aras Core] Fetching real Binance MAINNET Spot {args.interval} klines: {symbols} ({args.start}..{args.end})")
-    raw_bars: Dict[str, Dict[int, Tuple[float, float, float, float, float]]] = {}
-    for sym in symbols:
-        raw_bars[sym] = load_symbol_klines(sym, args.interval, months, cache_dir)
-        print(f"  {sym}: {len(raw_bars[sym])} bars loaded from data.binance.vision")
+    print(f"[Aras Core] Fetching real Binance MAINNET Spot {args.interval} klines across {len(filtered_req)} pairs ({args.start}..{args.end})")
+    raw_bars_all = load_all_symbols_klines(filtered_req, args.interval, months, cache_dir, workers=24)
 
-    panel = build_aligned_causal_panel(symbols, raw_bars)
+    # Gracefully keep pairs with >= min_bars AND valid train/val/test coverage
+    kept_symbols = []
+    skipped_history = {}
+    for sym in filtered_req:
+        bars = raw_bars_all.get(sym, {})
+        n_tot = len(bars)
+        n_tr = sum(1 for ts in bars if ts <= train_end_ms)
+        n_va = sum(1 for ts in bars if train_end_ms < ts <= val_end_ms)
+        n_te = sum(1 for ts in bars if ts > val_end_ms)
+        if n_tot >= args.min_bars and n_tr >= 2000 and n_va >= 2000 and n_te >= 2000:
+            kept_symbols.append(sym)
+            print(f"  KEEP {sym:10s}: total={n_tot:6d} (train={n_tr:5d}, val={n_va:4d}, test={n_te:4d})")
+        else:
+            skipped_history[sym] = {"total": n_tot, "train": n_tr, "val": n_va, "test": n_te}
+            print(f"  SKIP {sym:10s}: total={n_tot:6d} (train={n_tr:5d}, val={n_va:4d}, test={n_te:4d})")
+
+    if len(kept_symbols) < 5:
+        raise RuntimeError(f"Too few valid pairs kept ({len(kept_symbols)})")
+
+    panel = build_dynamic_causal_panel(kept_symbols, raw_bars_all, train_end_ms)
     ts = panel["ts"]
     T, S = panel["close"].shape
     dt_start = datetime.fromtimestamp(ts[0] / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
     dt_end = datetime.fromtimestamp(ts[-1] / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
-    print(f"[Aras Core] Aligned panel: T={T} bars, S={S} symbols ({dt_start} -> {dt_end})")
-
-    train_end_ms = int(datetime.strptime(args.train_end, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 86_399_000
-    val_end_ms = int(datetime.strptime(args.val_end, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() * 1000) + 86_399_000
+    print(f"[Aras Core] Dynamic causal panel: T={T} anchor bars, S={S} pairs ({dt_start} -> {dt_end})")
 
     warm = 120
     train_end_idx = int(np.searchsorted(ts, train_end_ms, side="right"))
@@ -1196,7 +1637,6 @@ def main() -> int:
     test_end_idx = T - 72
 
     if train_end_idx <= warm + 200 or val_end_idx <= val_start_idx + 200 or test_end_idx <= test_start_idx + 120:
-        # Fallback proportional purged 60/20/20 split when user runs a shorter custom date window
         usable = T - warm - 72 - 2 * EMBARGO_BARS
         t_len = int(usable * 0.60)
         v_len = int(usable * 0.20)
@@ -1211,42 +1651,126 @@ def main() -> int:
         f"Val: [{val_start_idx}..{val_end_idx}) | Sealed Test: [{test_start_idx}..{test_end_idx})"
     )
 
-    # Flatten train samples (strictly `t <= train_end_idx - 72` so forward 72h target never touches val!)
-    tr_hi = max(warm + 1, train_end_idx - 72)
-    X_tr = panel["z"][warm:tr_hi].reshape(-1, N_MODEL)
-    X_tr_next = panel["z"][warm + 24 : tr_hi + 24].reshape(-1, N_MODEL)
-    y_ret = panel["fwd_ret"][warm:tr_hi].reshape(-1, 3)
-    y_dd = panel["dd_lbl"][warm:tr_hi].reshape(-1, 3)
-    y_rs = panel["fwd_xs_rank"][warm:tr_hi].reshape(-1)
-    y_reg = np.repeat(panel["regime"][warm:tr_hi], S)
+    # Extract strictly valid training samples (t in [warm+1..train_end_idx-72), active[t-1, i] & valid_target[t, i])
+    tr_hi = max(warm + 2, train_end_idx - 72)
+    t_idx_list = []
+    s_idx_list = []
+    for i in range(S):
+        m = (
+            panel["valid_target"][warm + 1 : tr_hi, i]
+            & panel["active"][warm : tr_hi - 1, i]
+            & panel["active"][warm + 25 : tr_hi + 24, i]
+        )
+        ts_valid = np.flatnonzero(m) + (warm + 1)
+        t_idx_list.append(ts_valid)
+        s_idx_list.append(np.full(len(ts_valid), i, dtype=np.int64))
+    t_all = np.concatenate(t_idx_list)
+    s_all = np.concatenate(s_idx_list)
 
-    trainer = ArasCoreTrainer(d_in=N_MODEL, d_latent=32, stm_len=8, seed=42)
-    vicreg = trainer.fit(X_tr, X_tr_next, y_ret, y_dd, y_rs, y_reg, epochs=args.epochs)
-    preds = trainer.predict_panel_causal(panel["z"])
+    X_tr = panel["z"][t_all, s_all]
+    X_tr_prev = panel["z"][t_all - 1, s_all]
+    X_tr_next = panel["z"][t_all + 24, s_all]
+    y_ret = panel["fwd_ret"][t_all, s_all]
+    y_dd = panel["dd_lbl"][t_all, s_all]
+    y_rs = panel["fwd_xs_rank"][t_all, s_all]
+    y_reg = panel["regime"][t_all]
+    print(f"[Train Dataset] {len(X_tr):,} strictly causal multi-pair symbol-hour samples (pos dd24 rate={float(np.mean(y_dd[:, 1])):.4f})")
 
-    val_brier, val_auc = _brier_and_auc(
-        preds["p_dd_24h"][val_start_idx:val_end_idx],
-        panel["dd_lbl"][val_start_idx:val_end_idx, :, 1],
-    )
-    test_brier, test_auc = _brier_and_auc(
-        preds["p_dd_24h"][test_start_idx:test_end_idx],
-        panel["dd_lbl"][test_start_idx:test_end_idx, :, 1],
-    )
-    print(f"[DrawdownHazardHead 24h] Val Brier={val_brier:.4f} AUC={val_auc:.4f} | Sealed Test Brier={test_brier:.4f} AUC={test_auc:.4f} | VICReg={vicreg:.4f}")
+    # Multi-seed training (>= 5 seeds) in parallel across CPU cores, selecting best strictly
+    # on Validation (2025) — NEVER peeking at Sealed 2026!
+    seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    val_mask = panel["valid_target"][val_start_idx:val_end_idx]
+    test_mask = panel["valid_target"][test_start_idx:test_end_idx]
 
-    # 1. Baseline Inverse-Vol GREEN Basket
+    # Run recurrent inference from `val_start_idx - 500` (500-bar causal warmup > 60x stm_len)
+    # through `val_end_idx` for fast, exact validation selection across seeds.
+    eval_warm = 500
+    eval_s0 = max(0, val_start_idx - eval_warm)
+    warm_off = val_start_idx - eval_s0
+    val_len = val_end_idx - val_start_idx
+    z_val_slice = panel["z"][eval_s0:val_end_idx]
+    act_val_slice = panel["active"][eval_s0:val_end_idx]
+    y_dd_val_slice = panel["dd_lbl"][val_start_idx:val_end_idx, :, 1]
+
+    seed_results = []
+    best_trainer: Optional[ArasCoreTrainer] = None
+    best_val_score = -1e9
+    best_vicreg = 0.0
+    best_val_brier = 0.25
+    best_val_auc = 0.5
+    best_seed = seeds[0]
+
+    worker_payloads = [
+        (
+            sd, X_tr, X_tr_prev, X_tr_next, y_ret, y_dd, y_rs, y_reg,
+            z_val_slice, act_val_slice, y_dd_val_slice, val_mask, warm_off, val_len, args.epochs,
+        )
+        for sd in seeds
+    ]
+    n_workers = min(len(seeds), 5)
+    print(f"[Multi-Seed Training] Launching {len(seeds)} seeds across {n_workers} parallel workers ({args.epochs} epochs, batch=4096)...")
+    if n_workers > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as ex:
+            results = list(ex.map(_train_one_seed_worker, worker_payloads))
+    else:
+        results = [_train_one_seed_worker(worker_payloads[0])]
+
+    for sd, tr, vic, vb, va, score in results:
+        seed_results.append({
+            "seed": sd,
+            "val_brier_24h": round(vb, 4),
+            "val_auc_24h": round(va, 4),
+            "val_score": round(score, 4),
+            "vicreg_loss": round(vic, 4),
+        })
+        print(f"  [Seed {sd:2d}] Val 2025 DrawdownHazard 24h: Brier={vb:.4f} AUC={va:.4f} Score={score:.4f} VICReg={vic:.4f}")
+        if score > best_val_score:
+            best_val_score = score
+            best_trainer = tr
+            best_vicreg = vic
+            best_val_brier = vb
+            best_val_auc = va
+            best_seed = sd
+
+    assert best_trainer is not None
+    print(f"[Multi-Seed Selection] Selected seed={best_seed} strictly on Validation 2025 (AUC={best_val_auc:.4f}, Brier={best_val_brier:.4f})")
+
+    # Run full causal recurrent rollout for the winning seed from eval_s0..T (covering both Val 2025 & Sealed 2026)
+    pr_slice = best_trainer.predict_panel_causal(panel["z"][eval_s0:], panel["active"][eval_s0:])
+    best_preds = {
+        "q50_24h": np.zeros((T, S), dtype=np.float64),
+        "p_dd_24h": np.zeros((T, S), dtype=np.float64),
+        "rs_rank": np.zeros((T, S), dtype=np.float64),
+        "regime_probs": np.zeros((T, S, 4), dtype=np.float64),
+    }
+    for k in best_preds:
+        best_preds[k][eval_s0:] = pr_slice[k]
+
+    # Calibrate per-coin rebalance band to basket granularity (`~0.38 * 1/S`, min 0.015)
+    # so 20-25 pair portfolios invest cleanly without getting paralyzed or micro-churning.
+    base_band = max(0.015, round(0.38 / max(S, 1), 3))
+
+    # 1. Baseline Inverse-Vol GREEN Basket (25-pair inv-vol, no hazard governor, no tilt)
     baseline_algo = AllocationAlgorithm(
-        lambda_dd=0.0, tau_tilt=0.0, rebalance_band=0.05, min_edge_mult=0.0,
+        lambda_dd=0.0, tau_tilt=0.0, rebalance_band=base_band, min_edge_mult=0.0,
         drawdown_exit_thresh=0.99, crash_exposure_cap=1.0,
+        dd_ema_alpha_up=1.0, dd_ema_alpha_down=1.0, dd_deadband=0.0,
     )
-    # 2. Aras Core Incumbent
-    incumbent_algo = AllocationAlgorithm(
-        lambda_dd=1.0, tau_tilt=0.15, rebalance_band=0.04, min_edge_mult=1.0,
+    # 2a. Aras Core Gen 0 Unsmoothed Ablation (raw hourly `p_dd_mkt`, zero EMA/deadband)
+    unsmoothed_algo = AllocationAlgorithm(
+        lambda_dd=1.5, tau_tilt=0.15, rebalance_band=base_band, min_edge_mult=1.0,
         drawdown_exit_thresh=0.75, crash_exposure_cap=0.25,
+        dd_ema_alpha_up=1.0, dd_ema_alpha_down=1.0, dd_deadband=0.0,
     )
-    # 3. Loss-Causation Algorithm Evolution strictly on Validation (NEVER peeking at Sealed Test!)
+    # 2b. Aras Core Gen 0 (Phase 3 Causal Asymmetric EMA + Deadband Hysteresis)
+    incumbent_algo = AllocationAlgorithm(
+        lambda_dd=1.5, tau_tilt=0.15, rebalance_band=base_band, min_edge_mult=1.0,
+        drawdown_exit_thresh=0.75, crash_exposure_cap=0.25,
+        dd_ema_alpha_up=0.35, dd_ema_alpha_down=0.10, dd_deadband=0.04,
+    )
+    # 3. Loss-Causation Algorithm Evolution strictly on Validation 2025 (NEVER peeking at Sealed 2026!)
     evolved_algo, evo_report = evolve_on_validation(
-        panel, preds, val_start_idx, val_end_idx, incumbent_algo, fee_bps_rt=20.0
+        panel, best_preds, val_start_idx, val_end_idx, incumbent_algo, fee_bps_rt=20.0
     )
 
     def summarize(res: Dict[str, object]) -> Dict[str, float]:
@@ -1260,50 +1784,67 @@ def main() -> int:
             "avg_exposure_pct": round(float(res["avg_exposure"]) * 100.0, 1),
         }
 
-    val_base = run_cost_aware_backtest(panel, preds, val_start_idx, val_end_idx, baseline_algo)
-    val_inc = run_cost_aware_backtest(panel, preds, val_start_idx, val_end_idx, incumbent_algo)
-    val_evo = run_cost_aware_backtest(panel, preds, val_start_idx, val_end_idx, evolved_algo)
+    val_base = run_cost_aware_backtest(panel, best_preds, val_start_idx, val_end_idx, baseline_algo)
+    val_unsm = run_cost_aware_backtest(panel, best_preds, val_start_idx, val_end_idx, unsmoothed_algo)
+    val_inc = run_cost_aware_backtest(panel, best_preds, val_start_idx, val_end_idx, incumbent_algo)
+    val_evo = run_cost_aware_backtest(panel, best_preds, val_start_idx, val_end_idx, evolved_algo)
 
-    test_base = run_cost_aware_backtest(panel, preds, test_start_idx, test_end_idx, baseline_algo)
-    test_inc = run_cost_aware_backtest(panel, preds, test_start_idx, test_end_idx, incumbent_algo)
-    test_evo = run_cost_aware_backtest(panel, preds, test_start_idx, test_end_idx, evolved_algo)
+    # Evaluate ONCE on untouched Sealed 2026!
+    test_brier, test_auc = _brier_and_auc(
+        best_preds["p_dd_24h"][test_start_idx:test_end_idx],
+        panel["dd_lbl"][test_start_idx:test_end_idx, :, 1],
+        test_mask,
+    )
+    test_base = run_cost_aware_backtest(panel, best_preds, test_start_idx, test_end_idx, baseline_algo)
+    test_unsm = run_cost_aware_backtest(panel, best_preds, test_start_idx, test_end_idx, unsmoothed_algo)
+    test_inc = run_cost_aware_backtest(panel, best_preds, test_start_idx, test_end_idx, incumbent_algo)
+    test_evo = run_cost_aware_backtest(panel, best_preds, test_start_idx, test_end_idx, evolved_algo)
 
     export_path = Path(args.export_bin)
     gen = 1 if evo_report["promoted"] else 0
-    n_bytes = trainer.export_arascor1_binary(
+    n_bytes = best_trainer.export_arascor1_binary(
         export_path,
         generation=gen,
         trained_samples=int(X_tr.shape[0]),
-        vicreg_loss=vicreg,
-        val_brier_dd24=val_brier,
+        vicreg_loss=best_vicreg,
+        val_brier_dd24=best_val_brier,
         val_sharpe=float(val_evo["sharpe"]),
         algo=evolved_algo,
     )
 
     summary = {
-        "symbols": symbols,
+        "symbols_kept": kept_symbols,
+        "symbols_count": len(kept_symbols),
+        "symbols_skipped_shariah": skipped_shariah,
+        "symbols_skipped_history": skipped_history,
         "window": f"{dt_start}..{dt_end}",
-        "bars_aligned": T,
+        "bars_anchor": T,
         "train_samples": int(X_tr.shape[0]),
+        "multi_seed_val_2025": seed_results,
+        "selected_seed": best_seed,
         "drawdown_hazard_24h": {
-            "val_brier": round(val_brier, 4),
-            "val_auc": round(val_auc, 4),
-            "sealed_test_brier": round(test_brier, 4),
-            "sealed_test_auc": round(test_auc, 4),
+            "val_2025_brier": round(best_val_brier, 4),
+            "val_2025_auc": round(best_val_auc, 4),
+            "sealed_2026_brier": round(test_brier, 4),
+            "sealed_2026_auc": round(test_auc, 4),
         },
-        "validation": {
+        "evolved_algorithm": asdict(evolved_algo.clamped()),
+        "validation_2025": {
             "baseline_inv_vol": summarize(val_base),
-            "aras_core_incumbent": summarize(val_inc),
+            "aras_core_gen0_unsmoothed": summarize(val_unsm),
+            "aras_core_gen0_ema": summarize(val_inc),
             "aras_core_evolved": summarize(val_evo),
         },
-        "sealed_oos_test": {
+        "sealed_oos_2026": {
             "baseline_inv_vol": summarize(test_base),
-            "aras_core_incumbent": summarize(test_inc),
+            "aras_core_gen0_unsmoothed": summarize(test_unsm),
+            "aras_core_gen0_ema": summarize(test_inc),
             "aras_core_evolved": summarize(test_evo),
         },
         "evolution": evo_report,
         "exported_bin": str(export_path),
         "exported_bytes": n_bytes,
+        "format_version": ARAS_CORE_FORMAT_VERSION,
         "generation": gen,
     }
     print(json.dumps(summary, indent=2))

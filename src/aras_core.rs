@@ -34,10 +34,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const ARAS_CORE_MAGIC: &[u8; 8] = b"ARASCOR1";
-pub const ARAS_CORE_FORMAT_VERSION: u32 = 1;
+pub const ARAS_CORE_FORMAT_VERSION: u32 = 2;
+pub const ARAS_CORE_MIN_COMPAT_VERSION: u32 = 1;
 pub const MAX_ARAS_CORE_BYTES: usize = 64 * 1024 * 1024;
 pub const ARAS_CORE_MAX_TAU: f64 = 0.30;
 pub const MIN_EMBARGO_BARS: usize = 72;
+/// Compiled-in CRC32C-verified trained `Aras Core` seed weights (`assets/aras-core-v1.bin`)
+/// for clean-room first-run installs when no live evolved checkpoint exists yet.
+pub const EMBEDDED_ARAS_CORE_BIN: &[u8] = include_bytes!("../assets/aras-core-v1.bin");
 
 // ============================================================================
 // 1. Deterministic PRNG & Statistical Primitives
@@ -332,6 +336,12 @@ pub struct AllocationAlgorithm {
     pub whipsaw_reentry_cooldown: usize,
     /// Exposure floor applied when drawdown hazard exceeds `drawdown_exit_thresh`.
     pub crash_exposure_cap: f64,
+    /// Causal EMA alpha when raw `p_dd_mkt` rises (faster risk-off reaction, `0.05..=1.0`).
+    pub dd_ema_alpha_up: f64,
+    /// Causal EMA alpha when raw `p_dd_mkt` cools (slower recovery to damp hourly whipsaw, `0.01..=dd_ema_alpha_up`).
+    pub dd_ema_alpha_down: f64,
+    /// Deadband hysteresis: minimum change in smoothed `p_dd_mkt_ema` before updating exposure `E` (`0.0..=0.35`).
+    pub dd_deadband: f64,
 }
 
 impl Default for AllocationAlgorithm {
@@ -349,6 +359,9 @@ impl Default for AllocationAlgorithm {
             drawdown_exit_thresh: 0.75,
             whipsaw_reentry_cooldown: 0,
             crash_exposure_cap: 0.25,
+            dd_ema_alpha_up: 0.35,
+            dd_ema_alpha_down: 0.10,
+            dd_deadband: 0.05,
         }
     }
 }
@@ -367,13 +380,16 @@ impl AllocationAlgorithm {
         self.drawdown_exit_thresh = self.drawdown_exit_thresh.clamp(0.20, 0.95);
         self.whipsaw_reentry_cooldown = self.whipsaw_reentry_cooldown.min(48);
         self.crash_exposure_cap = self.crash_exposure_cap.clamp(0.0, 1.0);
+        self.dd_ema_alpha_up = self.dd_ema_alpha_up.clamp(0.05, 1.0);
+        self.dd_ema_alpha_down = self.dd_ema_alpha_down.clamp(0.01, self.dd_ema_alpha_up);
+        self.dd_deadband = self.dd_deadband.clamp(0.0, 0.35);
         self
     }
 
     pub fn signature_hash(&self) -> String {
         let s = self.clamped();
         let canonical = format!(
-            "ld={:.3}|tau={:.3}|rb={:.4}|em={:.3}|ez={:.3}|rs={:.3}|mh={}|sc={:.1}|vp={:.3}|dt={:.3}|wc={}|cc={:.3}",
+            "ld={:.3}|tau={:.3}|rb={:.4}|em={:.3}|ez={:.3}|rs={:.3}|mh={}|sc={:.1}|vp={:.3}|dt={:.3}|wc={}|cc={:.3}|eu={:.3}|ed={:.3}|db={:.3}",
             s.lambda_dd,
             s.tau_tilt,
             s.rebalance_band,
@@ -385,9 +401,80 @@ impl AllocationAlgorithm {
             s.vol_scale_power,
             s.drawdown_exit_thresh,
             s.whipsaw_reentry_cooldown,
-            s.crash_exposure_cap
+            s.crash_exposure_cap,
+            s.dd_ema_alpha_up,
+            s.dd_ema_alpha_down,
+            s.dd_deadband
         );
         format!("{:016x}", fnv1a_hash(canonical.as_bytes()))
+    }
+}
+
+/// Strictly causal asymmetric EMA + deadband hysteresis smoother for market drawdown hazard `p_dd_mkt`.
+/// Reacts faster when crash hazard rises (`dd_ema_alpha_up`), cools slowly when hazard drops
+/// (`dd_ema_alpha_down`), and holds the exposure hazard steady until `|ema - effective| >= dd_deadband`
+/// (while never delaying emergency `drawdown_exit_thresh` crossings).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct DrawdownHazardSmoother {
+    pub last_raw: f64,
+    pub ema: Option<f64>,
+    pub effective: Option<f64>,
+}
+
+impl DrawdownHazardSmoother {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.last_raw = 0.0;
+        self.ema = None;
+        self.effective = None;
+    }
+
+    /// Advances the filter by one causal step and returns `(raw_clamped, ema, effective_hazard)`.
+    pub fn update(&mut self, p_dd_raw: f64, algo_raw: &AllocationAlgorithm) -> (f64, f64, f64) {
+        let algo = algo_raw.clamped();
+        let raw = if p_dd_raw.is_finite() {
+            p_dd_raw.clamp(0.0, 1.0)
+        } else {
+            self.ema.unwrap_or(0.5)
+        };
+        self.last_raw = raw;
+        let new_ema = match self.ema {
+            None => raw,
+            Some(prev) => {
+                let alpha = if raw > prev {
+                    algo.dd_ema_alpha_up
+                } else {
+                    algo.dd_ema_alpha_down
+                };
+                (prev + alpha * (raw - prev)).clamp(0.0, 1.0)
+            }
+        };
+        self.ema = Some(new_ema);
+        let new_eff = match self.effective {
+            None => new_ema,
+            Some(prev_eff) => {
+                let emergency_cross =
+                    new_ema >= algo.drawdown_exit_thresh && prev_eff < algo.drawdown_exit_thresh;
+                if (new_ema - prev_eff).abs() >= algo.dd_deadband || emergency_cross {
+                    new_ema
+                } else {
+                    prev_eff
+                }
+            }
+        };
+        self.effective = Some(new_eff);
+        (raw, new_ema, new_eff)
+    }
+
+    pub fn current_ema(&self) -> f64 {
+        self.ema.unwrap_or(self.last_raw)
+    }
+
+    pub fn current_effective(&self) -> f64 {
+        self.effective.unwrap_or_else(|| self.current_ema())
     }
 }
 
@@ -944,6 +1031,9 @@ pub fn encode_aras_core_binary(w: &ArasCoreWeights) -> Result<Vec<u8>, String> {
     push_f64(&mut payload, a.drawdown_exit_thresh);
     push_f64(&mut payload, a.whipsaw_reentry_cooldown as f64);
     push_f64(&mut payload, a.crash_exposure_cap);
+    push_f64(&mut payload, a.dd_ema_alpha_up);
+    push_f64(&mut payload, a.dd_ema_alpha_down);
+    push_f64(&mut payload, a.dd_deadband);
 
     push_f32_vec(&mut payload, &w.enc_w1);
     push_f32_vec(&mut payload, &w.enc_b1);
@@ -991,7 +1081,7 @@ pub fn decode_aras_core_binary(bytes: &[u8]) -> Result<ArasCoreWeights, String> 
     }
     let mut hdr = Cursor::new(&bytes[8..20]);
     let version = hdr.read_u32()?;
-    if version != ARAS_CORE_FORMAT_VERSION {
+    if !(ARAS_CORE_MIN_COMPAT_VERSION..=ARAS_CORE_FORMAT_VERSION).contains(&version) {
         return Err(format!("unsupported ARASCOR1 format version {version}"));
     }
     let payload_len = hdr.read_u32()? as usize;
@@ -1030,19 +1120,41 @@ pub fn decode_aras_core_binary(bytes: &[u8]) -> Result<ArasCoreWeights, String> 
     let val_brier_dd24 = cur.read_f64()?;
     let val_sharpe = cur.read_f64()?;
 
+    let lambda_dd = cur.read_f64()?;
+    let tau_tilt = cur.read_f64()?;
+    let rebalance_band = cur.read_f64()?;
+    let min_edge_mult = cur.read_f64()?;
+    let entry_spike_z_cap = cur.read_f64()?;
+    let min_rs_rank_cutoff = cur.read_f64()?;
+    let min_hold_bars = cur.read_f64()?.max(0.0).round() as usize;
+    let spread_cap_bps = cur.read_f64()?;
+    let vol_scale_power = cur.read_f64()?;
+    let drawdown_exit_thresh = cur.read_f64()?;
+    let whipsaw_reentry_cooldown = cur.read_f64()?.max(0.0).round() as usize;
+    let crash_exposure_cap = cur.read_f64()?;
+    // Backward-compatible lossless migration: v1 checkpoints had unsmoothed raw `p_dd_mkt`
+    // (`alpha_up = 1.0`, `alpha_down = 1.0`, `dd_deadband = 0.0`); v2 encodes them explicitly.
+    let (dd_ema_alpha_up, dd_ema_alpha_down, dd_deadband) = if version >= 2 {
+        (cur.read_f64()?, cur.read_f64()?, cur.read_f64()?)
+    } else {
+        (1.0, 1.0, 0.0)
+    };
     let algorithm = AllocationAlgorithm {
-        lambda_dd: cur.read_f64()?,
-        tau_tilt: cur.read_f64()?,
-        rebalance_band: cur.read_f64()?,
-        min_edge_mult: cur.read_f64()?,
-        entry_spike_z_cap: cur.read_f64()?,
-        min_rs_rank_cutoff: cur.read_f64()?,
-        min_hold_bars: cur.read_f64()?.max(0.0).round() as usize,
-        spread_cap_bps: cur.read_f64()?,
-        vol_scale_power: cur.read_f64()?,
-        drawdown_exit_thresh: cur.read_f64()?,
-        whipsaw_reentry_cooldown: cur.read_f64()?.max(0.0).round() as usize,
-        crash_exposure_cap: cur.read_f64()?,
+        lambda_dd,
+        tau_tilt,
+        rebalance_band,
+        min_edge_mult,
+        entry_spike_z_cap,
+        min_rs_rank_cutoff,
+        min_hold_bars,
+        spread_cap_bps,
+        vol_scale_power,
+        drawdown_exit_thresh,
+        whipsaw_reentry_cooldown,
+        crash_exposure_cap,
+        dd_ema_alpha_up,
+        dd_ema_alpha_down,
+        dd_deadband,
     }
     .clamped();
 
@@ -1137,6 +1249,23 @@ pub fn load_aras_core_with_fallback(path: &Path) -> Result<(ArasCoreWeights, boo
             "ARASCOR1 fail-closed: primary ({primary_err}); .prev ({e_prev})"
         )),
     }
+}
+
+/// Computes the deterministic 8-hex-char CRC32C digest of the canonical `ARASCOR1` payload.
+pub fn compute_weights_crc32c_hex(weights: &ArasCoreWeights) -> String {
+    match encode_aras_core_binary(weights) {
+        Ok(bytes) if bytes.len() >= 20 => {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&bytes[16..20]);
+            format!("{:08x}", u32::from_le_bytes(b))
+        }
+        _ => "00000000".to_string(),
+    }
+}
+
+/// Shadow-decodes the compiled-in `EMBEDDED_ARAS_CORE_BIN` seed weights with full CRC32C check.
+pub fn load_embedded_aras_core() -> Result<ArasCoreWeights, String> {
+    decode_aras_core_binary(EMBEDDED_ARAS_CORE_BIN)
 }
 
 // ============================================================================
@@ -1749,10 +1878,14 @@ impl AlgorithmCandidate {
                 ablated.lambda_dd = p.lambda_dd;
                 ablated.drawdown_exit_thresh = p.drawdown_exit_thresh;
                 ablated.crash_exposure_cap = p.crash_exposure_cap;
+                ablated.dd_ema_alpha_up = p.dd_ema_alpha_up;
             }
             MutatedBlock::RebalanceGate => {
                 ablated.rebalance_band = p.rebalance_band;
                 ablated.min_edge_mult = p.min_edge_mult;
+                ablated.dd_ema_alpha_up = p.dd_ema_alpha_up;
+                ablated.dd_ema_alpha_down = p.dd_ema_alpha_down;
+                ablated.dd_deadband = p.dd_deadband;
             }
             MutatedBlock::EntrySpikeGuard => {
                 ablated.entry_spike_z_cap = p.entry_spike_z_cap;
@@ -1760,6 +1893,8 @@ impl AlgorithmCandidate {
             MutatedBlock::HoldStabilityGuard => {
                 ablated.min_hold_bars = p.min_hold_bars;
                 ablated.whipsaw_reentry_cooldown = p.whipsaw_reentry_cooldown;
+                ablated.dd_ema_alpha_down = p.dd_ema_alpha_down;
+                ablated.dd_deadband = p.dd_deadband;
             }
             MutatedBlock::RelativeStrengthTilt => {
                 ablated.tau_tilt = p.tau_tilt;
@@ -2115,25 +2250,27 @@ impl LossCausationEngine {
                     a1.lambda_dd = (inc.lambda_dd + 0.65).min(2.6);
                     a1.drawdown_exit_thresh = (inc.drawdown_exit_thresh - 0.22).max(0.35);
                     a1.crash_exposure_cap = (inc.crash_exposure_cap * 0.25).min(0.05);
+                    a1.dd_ema_alpha_up = (inc.dd_ema_alpha_up + 0.15).clamp(0.30, 0.65);
                     let mut a2 = inc;
                     a2.lambda_dd = (inc.lambda_dd + 1.10).min(3.0);
                     a2.drawdown_exit_thresh = (inc.drawdown_exit_thresh - 0.30).max(0.30);
                     a2.crash_exposure_cap = 0.0;
+                    a2.dd_ema_alpha_up = (inc.dd_ema_alpha_up + 0.20).clamp(0.35, 0.70);
                     vec![
                         (
                             MutatedBlock::DrawdownGovernor,
                             a1.clamped(),
                             format!(
-                                "Counter RegimeBetaCrash ({:.0} bps, p_holm={:.4}): tighten drawdown governor lambda_dd={:.2}, exit_thresh={:.2}, crash_cap={:.2}",
-                                attr.attributed_loss_bps, attr.p_holm, a1.lambda_dd, a1.drawdown_exit_thresh, a1.crash_exposure_cap
+                                "Counter RegimeBetaCrash ({:.0} bps, p_holm={:.4}): tighten drawdown governor lambda_dd={:.2}, exit_thresh={:.2}, crash_cap={:.2}, ema_up={:.2}",
+                                attr.attributed_loss_bps, attr.p_holm, a1.lambda_dd, a1.drawdown_exit_thresh, a1.crash_exposure_cap, a1.dd_ema_alpha_up
                             ),
                         ),
                         (
                             MutatedBlock::DrawdownGovernor,
                             a2.clamped(),
                             format!(
-                                "Counter RegimeBetaCrash strong ({:.0} bps, p_holm={:.4}): lambda_dd={:.2}, exit_thresh={:.2}, crash_cap=0.00",
-                                attr.attributed_loss_bps, attr.p_holm, a2.lambda_dd, a2.drawdown_exit_thresh
+                                "Counter RegimeBetaCrash strong ({:.0} bps, p_holm={:.4}): lambda_dd={:.2}, exit_thresh={:.2}, crash_cap=0.00, ema_up={:.2}",
+                                attr.attributed_loss_bps, attr.p_holm, a2.lambda_dd, a2.drawdown_exit_thresh, a2.dd_ema_alpha_up
                             ),
                         ),
                     ]
@@ -2142,24 +2279,40 @@ impl LossCausationEngine {
                     let mut a1 = inc;
                     a1.rebalance_band = (inc.rebalance_band + 0.05).min(0.16);
                     a1.min_edge_mult = (inc.min_edge_mult + 0.75).min(3.0);
+                    a1.dd_ema_alpha_down = (inc.dd_ema_alpha_down * 0.65).clamp(0.05, 0.14);
+                    a1.dd_deadband = (inc.dd_deadband + 0.04).clamp(0.05, 0.16);
                     let mut a2 = inc;
                     a2.rebalance_band = (inc.rebalance_band + 0.09).min(0.22);
                     a2.min_edge_mult = (inc.min_edge_mult + 1.50).min(4.0);
+                    a2.dd_ema_alpha_down = (inc.dd_ema_alpha_down * 0.50).clamp(0.04, 0.10);
+                    a2.dd_deadband = (inc.dd_deadband + 0.07).clamp(0.08, 0.20);
+                    let mut a3 = inc;
+                    a3.dd_ema_alpha_up = inc.dd_ema_alpha_up.min(0.35);
+                    a3.dd_ema_alpha_down = (inc.dd_ema_alpha_down * 0.55).clamp(0.05, 0.12);
+                    a3.dd_deadband = (inc.dd_deadband + 0.06).clamp(0.06, 0.18);
                     vec![
                         (
                             MutatedBlock::RebalanceGate,
                             a1.clamped(),
                             format!(
-                                "Counter FeeSpreadChurn ({:.0} bps, p_holm={:.4}): widen rebalance_band={:.3}, min_edge_mult={:.2}",
-                                attr.attributed_loss_bps, attr.p_holm, a1.rebalance_band, a1.min_edge_mult
+                                "Counter FeeSpreadChurn ({:.0} bps, p_holm={:.4}): widen rebalance_band={:.3}, min_edge_mult={:.2}, ema_dn={:.2}, dd_deadband={:.3}",
+                                attr.attributed_loss_bps, attr.p_holm, a1.rebalance_band, a1.min_edge_mult, a1.dd_ema_alpha_down, a1.dd_deadband
                             ),
                         ),
                         (
                             MutatedBlock::RebalanceGate,
                             a2.clamped(),
                             format!(
-                                "Counter FeeSpreadChurn strong ({:.0} bps, p_holm={:.4}): widen rebalance_band={:.3}, min_edge_mult={:.2}",
-                                attr.attributed_loss_bps, attr.p_holm, a2.rebalance_band, a2.min_edge_mult
+                                "Counter FeeSpreadChurn strong ({:.0} bps, p_holm={:.4}): widen rebalance_band={:.3}, min_edge_mult={:.2}, ema_dn={:.2}, dd_deadband={:.3}",
+                                attr.attributed_loss_bps, attr.p_holm, a2.rebalance_band, a2.min_edge_mult, a2.dd_ema_alpha_down, a2.dd_deadband
+                            ),
+                        ),
+                        (
+                            MutatedBlock::RebalanceGate,
+                            a3.clamped(),
+                            format!(
+                                "Counter FeeSpreadChurn hazard-filter ({:.0} bps, p_holm={:.4}): smooth ema_up={:.2}, ema_dn={:.2}, dd_deadband={:.3}",
+                                attr.attributed_loss_bps, attr.p_holm, a3.dd_ema_alpha_up, a3.dd_ema_alpha_down, a3.dd_deadband
                             ),
                         ),
                     ]
@@ -2183,12 +2336,14 @@ impl LossCausationEngine {
                     let mut a1 = inc;
                     a1.min_hold_bars = (inc.min_hold_bars + 12).min(36);
                     a1.whipsaw_reentry_cooldown = (inc.whipsaw_reentry_cooldown + 6).min(24);
+                    a1.dd_ema_alpha_down = (inc.dd_ema_alpha_down * 0.60).clamp(0.05, 0.12);
+                    a1.dd_deadband = (inc.dd_deadband + 0.05).clamp(0.06, 0.16);
                     vec![(
                         MutatedBlock::HoldStabilityGuard,
                         a1.clamped(),
                         format!(
-                            "Counter PrematureWhipsawStop ({:.0} bps, p_holm={:.4}): min_hold_bars={}, cooldown={}",
-                            attr.attributed_loss_bps, attr.p_holm, a1.min_hold_bars, a1.whipsaw_reentry_cooldown
+                            "Counter PrematureWhipsawStop ({:.0} bps, p_holm={:.4}): min_hold_bars={}, cooldown={}, ema_dn={:.2}, dd_deadband={:.3}",
+                            attr.attributed_loss_bps, attr.p_holm, a1.min_hold_bars, a1.whipsaw_reentry_cooldown, a1.dd_ema_alpha_down, a1.dd_deadband
                         ),
                     )]
                 }
@@ -2603,6 +2758,7 @@ fn evaluate_full_info_counterfactuals_inner(
     let mut weights = vec![0.0; n_sym];
     let mut bars_held = vec![0usize; n_sym];
     let mut bars_since_exit = vec![usize::MAX / 2; n_sym];
+    let mut hazard_smoother = DrawdownHazardSmoother::new();
 
     // Open position attribution state per symbol
     #[derive(Clone, Default)]
@@ -2651,7 +2807,8 @@ fn evaluate_full_info_counterfactuals_inner(
             })
             .collect();
 
-        let mut plan = compute_target_weights(&inputs, s.p_dd_market_24h, constraints, algo);
+        let (_raw_dd, _ema_dd, eff_p_dd_mkt) = hazard_smoother.update(s.p_dd_market_24h, algo);
+        let mut plan = compute_target_weights(&inputs, eff_p_dd_mkt, constraints, algo);
 
         // If running a yoked-sizing null control, rescale executable weights to match the yoked
         // donor's exact total exposure at this step while preserving relative weights.
@@ -2893,6 +3050,7 @@ fn evaluate_circular_shift_null_daily(
         let mut weights = vec![0.0; n_sym];
         let mut bars_held = vec![0usize; n_sym];
         let mut bars_since_exit = vec![usize::MAX / 2; n_sym];
+        let mut smoother = DrawdownHazardSmoother::new();
         let mut schedule: Vec<Vec<f64>> = Vec::with_capacity(len);
         for t in start..(end - 1) {
             let s = &panel[t];
@@ -2913,7 +3071,8 @@ fn evaluate_circular_shift_null_daily(
                     p_dd_24h: s.p_dd_24h[i],
                 })
                 .collect();
-            let plan = compute_target_weights(&inputs, s.p_dd_market_24h, constraints, algo);
+            let (_raw_dd, _ema_dd, eff_p_dd_mkt) = smoother.update(s.p_dd_market_24h, algo);
+            let plan = compute_target_weights(&inputs, eff_p_dd_mkt, constraints, algo);
             for i in 0..n_sym {
                 let nw = plan.decisions[i].executable_weight;
                 if nw > 1e-6 {
@@ -3338,6 +3497,675 @@ pub fn build_sim_panel_from_bars(
         });
     }
     Ok((slices, bar_paths))
+}
+
+// ============================================================================
+// 5B. Live Runtime Integration Engine (`ArasCoreEngine` & `ArasCoreStatusView`)
+// ============================================================================
+
+/// Serializable live telemetry snapshot of `ArasCoreEngine` for `BrainEngine`, `SpotEngine`, and UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArasCoreStatusView {
+    pub generation: u32,
+    pub trained: bool,
+    pub params_count: usize,
+    pub samples_seen: u32,
+    pub market_dd_hazard_raw: f64,
+    pub market_dd_hazard_ema: f64,
+    pub exposure_governor_pct: f64,
+    pub regime_label: String,
+    pub regime_probs: [f64; 4],
+    pub active_rebalance_band_bps: f64,
+    pub probation_active: bool,
+    pub probation_weight_pct: f64,
+    pub last_weakness_top: Option<String>,
+    pub last_evolution_summary: Option<String>,
+    pub weights_crc32c_hex: String,
+}
+
+/// Per-symbol allocation decision with forecast diagnostics and human-readable rationale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArasCoreSymbolDecision {
+    pub symbol: String,
+    pub current_weight: f64,
+    pub raw_target_weight: f64,
+    pub executable_weight: f64,
+    pub trade_delta: f64,
+    pub should_trade: bool,
+    pub blocked_reason: Option<String>,
+    pub q50_24h: f64,
+    pub q10_24h: f64,
+    pub q90_24h: f64,
+    pub p_dd_24h: f64,
+    pub relative_strength_rank: f64,
+    pub realized_vol_24h: f64,
+    pub spread_bps: f64,
+    pub rationale: String,
+}
+
+/// Complete portfolio allocation output of one `ArasCoreEngine::step_and_allocate` call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArasCoreAllocationDecision {
+    pub trained: bool,
+    pub generation: u32,
+    pub exposure_governor: f64,
+    pub cash_weight: f64,
+    pub free_cash_frac: f64,
+    pub market_dd_hazard_raw: f64,
+    pub market_dd_hazard_ema: f64,
+    pub market_dd_hazard_effective: f64,
+    pub predicted_regime: MarketRegime,
+    pub regime_probs: [f64; 4],
+    pub target_weights: HashMap<String, f64>,
+    pub rationales: HashMap<String, String>,
+    pub decisions: Vec<ArasCoreSymbolDecision>,
+    pub executable_trades: Vec<ArasCoreSymbolDecision>,
+    pub status: ArasCoreStatusView,
+}
+
+/// Stateful runtime engine wrapping unified `ArasCoreWeights`, per-symbol causal features,
+/// asymmetric EMA hazard smoothing, probation tracking, falsified ledger, and live telemetry.
+#[derive(Debug, Clone)]
+pub struct ArasCoreEngine {
+    pub weights: ArasCoreWeights,
+    pub live_path: Option<PathBuf>,
+    pub seed_path: Option<PathBuf>,
+    pub used_fallback: bool,
+    pub weights_crc32c_hex: String,
+    pub hazard_smoother: DrawdownHazardSmoother,
+    pub probation: ProbationTracker,
+    pub falsified_ledger: FalsifiedLedger,
+    pub latest_weakness_map: Option<WeaknessMap>,
+    pub last_evolution_summary: Option<String>,
+    pub latest_status: ArasCoreStatusView,
+    extractor: Option<CausalFeatureExtractor>,
+    extractor_symbols: Vec<String>,
+    bar_history: HashMap<String, Vec<Bar>>,
+    last_step_time_ms: Option<i64>,
+    rec_states: HashMap<String, ArasCoreRecurrentState>,
+    latest_features: HashMap<String, sbta_features::SymbolFeatureRow>,
+    latest_predictions: HashMap<String, ArasCorePrediction>,
+    bars_held: HashMap<String, usize>,
+    bars_since_exit: HashMap<String, usize>,
+    candidate_smoother: DrawdownHazardSmoother,
+}
+
+impl ArasCoreEngine {
+    /// Losslessly loads verified `ARASCOR1` weights from `live_path` (with `.prev` CRC32C fallback),
+    /// falling back to `seed_path` (with `.prev` fallback) and finally to an explicitly marked
+    /// untrained state (`trained = false`) if neither file is valid.
+    pub fn load_or_init(live_path: &Path, seed_path: Option<&Path>) -> Self {
+        let (weights, used_fallback) = match load_aras_core_with_fallback(live_path) {
+            Ok((w, fb)) => (w, fb),
+            Err(_) => {
+                let from_seed = seed_path.and_then(|sp| load_aras_core_with_fallback(sp).ok());
+                match from_seed {
+                    Some((w, fb)) => (w, fb),
+                    None => (
+                        ArasCoreWeights::new_untrained(ArasCoreConfig::default(), 42),
+                        false,
+                    ),
+                }
+            }
+        };
+        Self::from_weights(
+            weights,
+            Some(live_path.to_path_buf()),
+            seed_path.map(Path::to_path_buf),
+            used_fallback,
+        )
+    }
+
+    /// Constructs an `ArasCoreEngine` directly from in-memory `ArasCoreWeights`.
+    pub fn from_weights(
+        weights: ArasCoreWeights,
+        live_path: Option<PathBuf>,
+        seed_path: Option<PathBuf>,
+        used_fallback: bool,
+    ) -> Self {
+        let crc_hex = compute_weights_crc32c_hex(&weights);
+        let probation = ProbationTracker::new(weights.generation, weights.algorithm);
+        let status = Self::build_status_view(
+            &weights,
+            &DrawdownHazardSmoother::new(),
+            1.0,
+            MarketRegime::MeanRevert,
+            [0.25; 4],
+            &probation,
+            None,
+            None,
+            &crc_hex,
+        );
+        Self {
+            weights,
+            live_path,
+            seed_path,
+            used_fallback,
+            weights_crc32c_hex: crc_hex,
+            hazard_smoother: DrawdownHazardSmoother::new(),
+            probation,
+            falsified_ledger: FalsifiedLedger::default(),
+            latest_weakness_map: None,
+            last_evolution_summary: None,
+            latest_status: status,
+            extractor: None,
+            extractor_symbols: Vec::new(),
+            bar_history: HashMap::new(),
+            last_step_time_ms: None,
+            rec_states: HashMap::new(),
+            latest_features: HashMap::new(),
+            latest_predictions: HashMap::new(),
+            bars_held: HashMap::new(),
+            bars_since_exit: HashMap::new(),
+            candidate_smoother: DrawdownHazardSmoother::new(),
+        }
+    }
+
+    pub fn is_trained(&self) -> bool {
+        self.weights.is_trained
+    }
+
+    pub fn status_view(&self) -> ArasCoreStatusView {
+        self.latest_status.clone()
+    }
+
+    /// Atomically persists current weights to `self.live_path` with `.prev` generation rotation.
+    pub fn save_live(&self) -> Result<usize, String> {
+        let path = self
+            .live_path
+            .as_deref()
+            .ok_or_else(|| "ArasCoreEngine has no configured live_path".to_string())?;
+        save_aras_core_atomic(&self.weights, path)
+    }
+
+    /// Records the latest `WeaknessMap` and evolution summary for UI/status reporting.
+    pub fn record_evolution_outcome(&mut self, weakness_map: WeaknessMap, summary: String) {
+        self.latest_weakness_map = Some(weakness_map);
+        self.last_evolution_summary = Some(summary);
+        self.weights_crc32c_hex = compute_weights_crc32c_hex(&self.weights);
+        self.latest_status = Self::build_status_view(
+            &self.weights,
+            &self.hazard_smoother,
+            self.latest_status.exposure_governor_pct / 100.0,
+            MarketRegime::from_index(
+                self.latest_status
+                    .regime_probs
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(i, _)| i)
+                    .unwrap_or(1),
+            ),
+            self.latest_status.regime_probs,
+            &self.probation,
+            self.latest_weakness_map.as_ref(),
+            self.last_evolution_summary.as_deref(),
+            &self.weights_crc32c_hex,
+        );
+    }
+
+    /// Advances causal features & recurrent memory on any newly arrived bars, updates asymmetric
+    /// EMA hazard smoothing, and computes the unified target allocation plan respecting `user_caps`
+    /// and optional `news_caution_cap`.
+    pub fn step_and_allocate(
+        &mut self,
+        bars_by_sym: &HashMap<String, Vec<Bar>>,
+        current_weights: &HashMap<String, f64>,
+        free_cash_frac: f64,
+        user_caps: &HardRiskConstraints,
+        news_caution_cap: Option<f64>,
+    ) -> ArasCoreAllocationDecision {
+        self.step_and_allocate_with_eligibility(
+            bars_by_sym,
+            current_weights,
+            free_cash_frac,
+            user_caps,
+            news_caution_cap,
+            None,
+            None,
+        )
+    }
+
+    /// Same as `step_and_allocate`, with optional per-symbol `shariah_green` and `managed_allowed`
+    /// hard filter maps (defaults to `true` when omitted).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_and_allocate_with_eligibility(
+        &mut self,
+        bars_by_sym: &HashMap<String, Vec<Bar>>,
+        current_weights: &HashMap<String, f64>,
+        free_cash_frac: f64,
+        user_caps: &HardRiskConstraints,
+        news_caution_cap: Option<f64>,
+        shariah_green: Option<&HashMap<String, bool>>,
+        managed_allowed: Option<&HashMap<String, bool>>,
+    ) -> ArasCoreAllocationDecision {
+        // 1. Merge new bars per symbol cleanly (deduplicated & chronological, capped at 1000 bars).
+        let mut sym_set: HashSet<String> = HashSet::new();
+        for k in bars_by_sym.keys() {
+            sym_set.insert(k.clone());
+        }
+        for k in current_weights.keys() {
+            sym_set.insert(k.clone());
+        }
+        let mut symbols: Vec<String> = sym_set.into_iter().collect();
+        symbols.sort();
+
+        for (sym, incoming) in bars_by_sym {
+            if incoming.is_empty() {
+                continue;
+            }
+            let hist = self.bar_history.entry(sym.clone()).or_default();
+            let mut by_ts: HashMap<i64, Bar> = hist.iter().map(|b| (b.open_time_ms, *b)).collect();
+            for &b in incoming {
+                if b.open > 0.0 && b.high > 0.0 && b.low > 0.0 && b.close > 0.0 {
+                    by_ts.insert(b.open_time_ms, b);
+                }
+            }
+            let mut merged: Vec<Bar> = by_ts.into_values().collect();
+            merged.sort_by_key(|b| b.open_time_ms);
+            if merged.len() > 1000 {
+                let drop_n = merged.len() - 1000;
+                merged.drain(0..drop_n);
+            }
+            *hist = merged;
+        }
+
+        // 2. If universe changed, rebuild extractor and replay merged history causally.
+        if symbols != self.extractor_symbols {
+            self.extractor = Some(CausalFeatureExtractor::new(&symbols, FeatureConfig::default()));
+            self.extractor_symbols = symbols.clone();
+            self.last_step_time_ms = None;
+            self.rec_states.clear();
+            self.latest_features.clear();
+            self.latest_predictions.clear();
+            self.hazard_smoother.reset();
+            self.candidate_smoother.reset();
+        }
+
+        // 3. Collect strictly new timestamps across the merged bar history and advance causally.
+        let last_ts = self.last_step_time_ms.unwrap_or(i64::MIN);
+        let mut new_ts_set: HashSet<i64> = HashSet::new();
+        for sym in &symbols {
+            if let Some(hist) = self.bar_history.get(sym) {
+                for b in hist {
+                    if b.open_time_ms > last_ts {
+                        new_ts_set.insert(b.open_time_ms);
+                    }
+                }
+            }
+        }
+        let mut new_timestamps: Vec<i64> = new_ts_set.into_iter().collect();
+        new_timestamps.sort_unstable();
+
+        // Build per-symbol timestamp lookup maps only for the new timestamps.
+        let mut sym_lookup: Vec<HashMap<i64, Bar>> = Vec::with_capacity(symbols.len());
+        if !new_timestamps.is_empty() {
+            for sym in &symbols {
+                let mut m = HashMap::new();
+                if let Some(hist) = self.bar_history.get(sym) {
+                    for &b in hist {
+                        if b.open_time_ms > last_ts {
+                            m.insert(b.open_time_ms, b);
+                        }
+                    }
+                }
+                sym_lookup.push(m);
+            }
+        }
+
+        let algo = self.weights.algorithm.clamped();
+        let active_cand_algo = match &self.probation.state {
+            ProbationState::ActiveProbation { candidate, .. } => Some(candidate.candidate_algo.clamped()),
+            _ => None,
+        };
+
+        let mut latest_regime_probs = self.latest_status.regime_probs;
+        let mut latest_regime = MarketRegime::from_index(
+            latest_regime_probs
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(1),
+        );
+
+        for ts in new_timestamps {
+            let mut row: Vec<Option<Bar>> = Vec::with_capacity(symbols.len());
+            let mut holding: Vec<HoldingContext> = Vec::with_capacity(symbols.len());
+            for (i, sym) in symbols.iter().enumerate() {
+                row.push(sym_lookup[i].get(&ts).copied());
+                let cur_w = current_weights.get(sym).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                let held_bars = self.bars_held.get(sym).copied().unwrap_or(0);
+                holding.push(HoldingContext {
+                    managed_weight: cur_w,
+                    bars_held: held_bars as f64,
+                    unrealized_pnl_sigma: 0.0,
+                });
+            }
+
+            let step_out = match self.extractor.as_mut() {
+                Some(ext) => ext.step(ts, &row, &holding).ok(),
+                None => None,
+            };
+            self.last_step_time_ms = Some(ts);
+
+            if let Some(step) = step_out {
+                let mut dd_sum = 0.0;
+                let mut dd_cnt = 0usize;
+                let mut reg_votes = [0.0f64; 4];
+
+                for (i, sym) in symbols.iter().enumerate() {
+                    if let Some(fr) = step.rows[i] {
+                        let rec = self
+                            .rec_states
+                            .entry(sym.clone())
+                            .or_insert_with(|| ArasCoreRecurrentState::new(&self.weights.cfg));
+                        if let Ok(pred) = self.weights.forward_step(&fr.model_input(), rec) {
+                            dd_sum += pred.drawdown_hazard.p_dd_24h;
+                            dd_cnt += 1;
+                            for r in 0..4 {
+                                reg_votes[r] += pred.regime_probs[r];
+                            }
+                            self.latest_features.insert(sym.clone(), fr);
+                            self.latest_predictions.insert(sym.clone(), pred);
+                        }
+                    }
+                    // Track hold duration / cooldown counts causally across bar steps.
+                    let cur_w = current_weights.get(sym).copied().unwrap_or(0.0);
+                    if cur_w > 1e-6 {
+                        let e = self.bars_held.entry(sym.clone()).or_insert(0);
+                        *e = e.saturating_add(1);
+                        self.bars_since_exit.insert(sym.clone(), usize::MAX / 2);
+                    } else {
+                        self.bars_held.insert(sym.clone(), 0);
+                        let e = self
+                            .bars_since_exit
+                            .entry(sym.clone())
+                            .or_insert(usize::MAX / 2);
+                        *e = e.saturating_add(1);
+                    }
+                }
+
+                if dd_cnt > 0 {
+                    let raw_p_dd_mkt = (dd_sum / dd_cnt as f64).clamp(0.0, 1.0);
+                    let _ = self.hazard_smoother.update(raw_p_dd_mkt, &algo);
+                    if let Some(ref cand_algo) = active_cand_algo {
+                        let _ = self.candidate_smoother.update(raw_p_dd_mkt, cand_algo);
+                    }
+                    let inv = 1.0 / dd_cnt as f64;
+                    let mut best_r = 0usize;
+                    for r in 0..4 {
+                        latest_regime_probs[r] = reg_votes[r] * inv;
+                        if latest_regime_probs[r] > latest_regime_probs[best_r] {
+                            best_r = r;
+                        }
+                    }
+                    latest_regime = MarketRegime::from_index(best_r);
+                }
+            }
+        }
+
+        // 4. Build effective constraints with optional news caution exposure cap.
+        let mut eff_constraints = *user_caps;
+        let news_cap_clamped = news_caution_cap.map(|c| c.clamp(0.0, 1.0));
+        if let Some(cap) = news_cap_clamped {
+            eff_constraints.user_reserve_floor = eff_constraints
+                .user_reserve_floor
+                .clamp(0.0, 0.99)
+                .max(1.0 - cap);
+        }
+
+        let raw_dd = self.hazard_smoother.last_raw;
+        let ema_dd = self.hazard_smoother.current_ema();
+        let eff_dd = self.hazard_smoother.current_effective();
+
+        // 5. Build SymbolAllocationInput rows for all symbols.
+        let mut inputs = Vec::with_capacity(symbols.len());
+        let mut ready_flags = Vec::with_capacity(symbols.len());
+        for sym in &symbols {
+            let cur_w = current_weights.get(sym).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let is_green = shariah_green
+                .and_then(|m| m.get(sym).copied())
+                .unwrap_or(true);
+            let is_managed = managed_allowed
+                .and_then(|m| m.get(sym).copied())
+                .unwrap_or(true);
+            let held = self.bars_held.get(sym).copied().unwrap_or(0);
+            let since_exit = self
+                .bars_since_exit
+                .get(sym)
+                .copied()
+                .unwrap_or(usize::MAX / 2);
+
+            if let (Some(fr), Some(pred)) = (
+                self.latest_features.get(sym),
+                self.latest_predictions.get(sym),
+            ) {
+                ready_flags.push(true);
+                inputs.push(SymbolAllocationInput {
+                    symbol: sym.clone(),
+                    shariah_green: is_green,
+                    managed_allowed: is_managed,
+                    realized_vol_24h: fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4),
+                    spread_est: fr.raw[sbta_features::F_AR_SPREAD].max(0.0002),
+                    current_weight: cur_w,
+                    bars_held: held,
+                    bars_since_exit: since_exit,
+                    ret_1h_z: fr.z[sbta_features::F_RET_1H],
+                    xs_rs_rank_24h: fr.raw[sbta_features::F_XS_RANK_24H],
+                    q50_expected_ret: pred.quantiles.q50_24h,
+                    model_rs_rank: pred.relative_strength_rank,
+                    p_dd_24h: pred.drawdown_hazard.p_dd_24h,
+                });
+            } else {
+                ready_flags.push(false);
+                inputs.push(SymbolAllocationInput {
+                    symbol: sym.clone(),
+                    shariah_green: is_green,
+                    managed_allowed: is_managed,
+                    realized_vol_24h: 0.015,
+                    spread_est: 0.0005,
+                    current_weight: cur_w,
+                    bars_held: held,
+                    bars_since_exit: since_exit,
+                    ret_1h_z: 0.0,
+                    xs_rs_rank_24h: 0.0,
+                    q50_expected_ret: 0.0,
+                    model_rs_rank: 0.0,
+                    p_dd_24h: ema_dd,
+                });
+            }
+        }
+
+        // 6. Compute unified target weights (blending 25% probation candidate if active).
+        let inc_plan = compute_target_weights(&inputs, eff_dd, &eff_constraints, &algo);
+        let blended_exec_weights: Vec<f64> = if let Some(ref cand_algo) = active_cand_algo {
+            let cand_eff_dd = self.candidate_smoother.current_effective();
+            let cand_plan = compute_target_weights(&inputs, cand_eff_dd, &eff_constraints, cand_algo);
+            let iw: Vec<f64> = inc_plan.decisions.iter().map(|d| d.executable_weight).collect();
+            let cw: Vec<f64> = cand_plan.decisions.iter().map(|d| d.executable_weight).collect();
+            self.probation.blended_weights(&iw, &cw)
+        } else {
+            inc_plan.decisions.iter().map(|d| d.executable_weight).collect()
+        };
+
+        let mut exposure_governor = inc_plan.market_exposure;
+        if let Some(cap) = news_cap_clamped {
+            exposure_governor = exposure_governor.min(cap);
+        }
+
+        let hard_stop = eff_constraints.daily_loss_stop_hit || eff_constraints.drawdown_pause_hit;
+        let mut target_weights = HashMap::with_capacity(symbols.len());
+        let mut rationales = HashMap::with_capacity(symbols.len());
+        let mut decisions = Vec::with_capacity(symbols.len());
+        let mut executable_trades = Vec::new();
+        let mut total_exec = 0.0;
+
+        for (i, sym) in symbols.iter().enumerate() {
+            let inp = &inputs[i];
+            let base_dec = &inc_plan.decisions[i];
+            let pred = self.latest_predictions.get(sym);
+            let forced_exit = (!inp.shariah_green || !inp.managed_allowed || hard_stop) && inp.current_weight > 1e-9;
+
+            let (exec_w, should_trade, blocked_reason) = if forced_exit {
+                (0.0, true, None)
+            } else if !self.weights.is_trained {
+                (inp.current_weight, false, Some("aras_core_untrained".to_string()))
+            } else if !ready_flags[i] {
+                (inp.current_weight, false, Some("warming_up_causal_features".to_string()))
+            } else {
+                let bw = blended_exec_weights[i].clamp(0.0, eff_constraints.max_coin_pct.clamp(0.0, 1.0));
+                let delta = bw - inp.current_weight;
+                if delta.abs() > 1e-9 {
+                    (bw, true, None)
+                } else {
+                    (inp.current_weight, false, base_dec.blocked_reason.clone())
+                }
+            };
+
+            let trade_delta = exec_w - inp.current_weight;
+            total_exec += exec_w;
+
+            let (q10, q50, q90) = pred
+                .map(|p| (p.quantiles.q10_24h, p.quantiles.q50_24h, p.quantiles.q90_24h))
+                .unwrap_or((0.0, 0.0, 0.0));
+            let spread_bps = inp.spread_est * 10_000.0;
+
+            let rationale = if forced_exit {
+                if !inp.shariah_green {
+                    format!("Exit {:.1}%: Shariah compliance filter", inp.current_weight * 100.0)
+                } else if hard_stop {
+                    format!("Exit {:.1}%: hard risk stop active", inp.current_weight * 100.0)
+                } else {
+                    format!("Exit {:.1}%: symbol unmanaged", inp.current_weight * 100.0)
+                }
+            } else if should_trade {
+                let verb = if trade_delta > 0.0 { "Increase" } else { "Reduce" };
+                format!(
+                    "{verb} {:.1}% -> {:.1}% (24h q50 {:+.2}%, hazard {:.0}%, RS {:+.2}, spread {:.1} bps)",
+                    inp.current_weight * 100.0,
+                    exec_w * 100.0,
+                    q50 * 100.0,
+                    inp.p_dd_24h * 100.0,
+                    inp.xs_rs_rank_24h,
+                    spread_bps
+                )
+            } else {
+                let reason = blocked_reason.as_deref().unwrap_or("target_matched");
+                format!(
+                    "Hold {:.1}% (target {:.1}%, {reason})",
+                    inp.current_weight * 100.0,
+                    base_dec.raw_target_weight * 100.0
+                )
+            };
+
+            let sym_dec = ArasCoreSymbolDecision {
+                symbol: sym.clone(),
+                current_weight: inp.current_weight,
+                raw_target_weight: base_dec.raw_target_weight,
+                executable_weight: exec_w,
+                trade_delta,
+                should_trade,
+                blocked_reason,
+                q50_24h: q50,
+                q10_24h: q10,
+                q90_24h: q90,
+                p_dd_24h: inp.p_dd_24h,
+                relative_strength_rank: inp.model_rs_rank,
+                realized_vol_24h: inp.realized_vol_24h,
+                spread_bps,
+                rationale: rationale.clone(),
+            };
+            target_weights.insert(sym.clone(), exec_w);
+            rationales.insert(sym.clone(), rationale);
+            if sym_dec.should_trade {
+                executable_trades.push(sym_dec.clone());
+            }
+            decisions.push(sym_dec);
+        }
+
+        let cash_weight = (1.0 - total_exec).clamp(0.0, 1.0);
+        let status = Self::build_status_view(
+            &self.weights,
+            &self.hazard_smoother,
+            exposure_governor,
+            latest_regime,
+            latest_regime_probs,
+            &self.probation,
+            self.latest_weakness_map.as_ref(),
+            self.last_evolution_summary.as_deref(),
+            &self.weights_crc32c_hex,
+        );
+        self.latest_status = status.clone();
+
+        ArasCoreAllocationDecision {
+            trained: self.weights.is_trained,
+            generation: self.weights.generation,
+            exposure_governor,
+            cash_weight,
+            free_cash_frac: free_cash_frac.clamp(0.0, 1.0),
+            market_dd_hazard_raw: raw_dd,
+            market_dd_hazard_ema: ema_dd,
+            market_dd_hazard_effective: eff_dd,
+            predicted_regime: latest_regime,
+            regime_probs: latest_regime_probs,
+            target_weights,
+            rationales,
+            decisions,
+            executable_trades,
+            status,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_status_view(
+        weights: &ArasCoreWeights,
+        smoother: &DrawdownHazardSmoother,
+        exposure_governor: f64,
+        regime: MarketRegime,
+        regime_probs: [f64; 4],
+        probation: &ProbationTracker,
+        weakness_map: Option<&WeaknessMap>,
+        last_evolution_summary: Option<&str>,
+        weights_crc32c_hex: &str,
+    ) -> ArasCoreStatusView {
+        let (probation_active, probation_weight_pct) = match &probation.state {
+            ProbationState::ActiveProbation {
+                capital_fraction, ..
+            } => (true, capital_fraction * 100.0),
+            _ => (false, 0.0),
+        };
+        let last_weakness_top = weakness_map.and_then(|wm| {
+            wm.cause_attributions
+                .first()
+                .filter(|c| c.attributed_loss_bps > 0.0)
+                .map(|c| {
+                    format!(
+                        "{} ({:.0} bps, p_holm={:.4})",
+                        c.cause.label(),
+                        c.attributed_loss_bps,
+                        c.p_holm
+                    )
+                })
+        });
+        ArasCoreStatusView {
+            generation: weights.generation,
+            trained: weights.is_trained,
+            params_count: weights.param_count(),
+            samples_seen: weights.trained_samples,
+            market_dd_hazard_raw: smoother.last_raw,
+            market_dd_hazard_ema: smoother.current_ema(),
+            exposure_governor_pct: (exposure_governor.clamp(0.0, 1.0)) * 100.0,
+            regime_label: regime.label().to_string(),
+            regime_probs,
+            active_rebalance_band_bps: weights.algorithm.clamped().rebalance_band * 10_000.0,
+            probation_active,
+            probation_weight_pct,
+            last_weakness_top,
+            last_evolution_summary: last_evolution_summary.map(ToString::to_string),
+            weights_crc32c_hex: weights_crc32c_hex.to_string(),
+        }
+    }
 }
 
 // ============================================================================
@@ -4025,6 +4853,197 @@ mod tests {
         assert!(matches!(tracker.state, ProbationState::RolledBack { .. }));
         assert_eq!(tracker.current_generation, 0);
         assert!(ledger.contains(&cand.signature_hash));
+    }
+
+    #[test]
+    fn arascor1_v1_backward_compatible_decode_and_v2_roundtrip() {
+        let mut w = ArasCoreWeights::new_untrained(ArasCoreConfig::default(), 77);
+        w.generation = 2;
+        w.trained_samples = 50_000;
+        w.is_trained = true;
+        w.algorithm.dd_ema_alpha_up = 0.42;
+        w.algorithm.dd_ema_alpha_down = 0.09;
+        w.algorithm.dd_deadband = 0.07;
+
+        let enc_v2 = match encode_aras_core_binary(&w) {
+            Ok(b) => b,
+            Err(e) => panic!("v2 encode failed: {e}"),
+        };
+        let dec_v2 = match decode_aras_core_binary(&enc_v2) {
+            Ok(d) => d,
+            Err(e) => panic!("v2 decode failed: {e}"),
+        };
+        assert_eq!(w, dec_v2);
+        assert!((dec_v2.algorithm.dd_ema_alpha_up - 0.42).abs() < 1e-12);
+        assert!((dec_v2.algorithm.dd_ema_alpha_down - 0.09).abs() < 1e-12);
+        assert!((dec_v2.algorithm.dd_deadband - 0.07).abs() < 1e-12);
+
+        // Synthesize an exact v1 payload (12 algorithm f64s, no EMA/deadband fields) and verify
+        // lossless backward-compatible decode (`alpha_up=1.0, alpha_down=1.0, deadband=0.0`).
+        let v2_payload = &enc_v2[20..];
+        let header_and_12_algos = 6 * 4 + 3 * 8 + 12 * 8; // 144 bytes before the 3 new v2 f64s
+        let mut v1_payload = Vec::with_capacity(v2_payload.len() - 24);
+        v1_payload.extend_from_slice(&v2_payload[..header_and_12_algos]);
+        v1_payload.extend_from_slice(&v2_payload[header_and_12_algos + 24..]);
+        let crc = crc32c::crc32c(&v1_payload);
+        let mut v1_blob = Vec::with_capacity(20 + v1_payload.len());
+        v1_blob.extend_from_slice(ARAS_CORE_MAGIC);
+        push_u32(&mut v1_blob, 1);
+        push_u32(&mut v1_blob, v1_payload.len() as u32);
+        push_u32(&mut v1_blob, crc);
+        v1_blob.extend_from_slice(&v1_payload);
+
+        let dec_v1 = match decode_aras_core_binary(&v1_blob) {
+            Ok(d) => d,
+            Err(e) => panic!("v1 backward-compat decode failed: {e}"),
+        };
+        assert_eq!(dec_v1.generation, 2);
+        assert!((dec_v1.algorithm.dd_ema_alpha_up - 1.0).abs() < 1e-12);
+        assert!((dec_v1.algorithm.dd_ema_alpha_down - 1.0).abs() < 1e-12);
+        assert!((dec_v1.algorithm.dd_deadband - 0.0).abs() < 1e-12);
+        assert_eq!(dec_v1.enc_w1, w.enc_w1);
+    }
+
+    #[test]
+    fn drawdown_hazard_smoother_asymmetric_ema_and_deadband_suppress_jitter() {
+        let algo = AllocationAlgorithm {
+            dd_ema_alpha_up: 0.40,
+            dd_ema_alpha_down: 0.08,
+            dd_deadband: 0.06,
+            drawdown_exit_thresh: 0.70,
+            ..AllocationAlgorithm::default()
+        };
+        let mut sm = DrawdownHazardSmoother::new();
+        let (_, ema0, eff0) = sm.update(0.20, &algo);
+        assert!((ema0 - 0.20).abs() < 1e-12);
+        assert!((eff0 - 0.20).abs() < 1e-12);
+
+        // Small jitter +/- 0.08 around 0.20 stays inside deadband -> effective does NOT flap!
+        let mut eff_changes = 0usize;
+        let mut last_eff = eff0;
+        for step in 0..10 {
+            let raw = if step % 2 == 0 { 0.26 } else { 0.14 };
+            let (_, _ema, eff) = sm.update(raw, &algo);
+            if (eff - last_eff).abs() > 1e-12 {
+                eff_changes += 1;
+                last_eff = eff;
+            }
+        }
+        assert_eq!(eff_changes, 0, "deadband must damp hourly hazard jitter");
+
+        // Sharp crash spike -> rises rapidly via alpha_up (0.40) and crosses emergency threshold immediately.
+        let mut crossed_step = None;
+        for step in 0..8 {
+            let (_, ema, eff) = sm.update(0.90, &algo);
+            if eff >= 0.70 {
+                assert!((eff - ema).abs() < 1e-12);
+                crossed_step = Some(step);
+                break;
+            }
+        }
+        assert!(
+            crossed_step.is_some_and(|s| s <= 4),
+            "crash spike must trigger fast risk-off, crossed at {:?}",
+            crossed_step
+        );
+
+        // Sudden 1-bar dip after crash -> decays slowly via alpha_down (0.08), preventing whipsaw re-entry!
+        let ema_peak = sm.current_ema();
+        let (_, ema_after_dip, _) = sm.update(0.10, &algo);
+        let expected_drop = 0.08 * (ema_peak - 0.10);
+        assert!(((ema_peak - ema_after_dip) - expected_drop).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aras_core_engine_load_or_init_and_step_and_allocate_end_to_end() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aras_core_engine_test_{}",
+            fnv1a_hash(b"engine_e2e") ^ std::process::id() as u64
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let live_path = tmp_dir.join("live.bin");
+        let seed_path = tmp_dir.join("seed.bin");
+
+        // 1. Neither live nor seed exists -> honest untrained fallback.
+        let untrained_eng = ArasCoreEngine::load_or_init(&live_path, Some(&seed_path));
+        assert!(!untrained_eng.is_trained());
+        assert!(!untrained_eng.status_view().trained);
+
+        // 2. Save trained seed weights -> load_or_init picks up seed seamlessly.
+        let mut w = ArasCoreWeights::new_untrained(ArasCoreConfig::default(), 55);
+        w.generation = 1;
+        w.trained_samples = 250_000;
+        w.is_trained = true;
+        // Ensure positive q50_24h so edge gate clears on test bars.
+        w.quantile_b[4] = 0.03;
+        w.dd_hazard_b[1] = -2.0; // low hazard (~12%)
+        assert!(save_aras_core_atomic(&w, &seed_path).is_ok());
+
+        let mut eng = ArasCoreEngine::load_or_init(&live_path, Some(&seed_path));
+        assert!(eng.is_trained());
+        assert_eq!(eng.status_view().generation, 1);
+        assert_eq!(eng.status_view().weights_crc32c_hex.len(), 8);
+
+        // 3. Build 90 chronological hourly bars for BTC/ETH/SOL and run step_and_allocate.
+        let mut bars_by_sym: HashMap<String, Vec<Bar>> = HashMap::new();
+        let t0 = 1_700_000_000_000i64;
+        for (idx, sym) in ["BTCUSDT", "ETHUSDT", "SOLUSDT"].iter().enumerate() {
+            let mut v = Vec::with_capacity(90);
+            let mut px = 100.0 * (idx as f64 + 1.0);
+            for t in 0..90 {
+                let open = px;
+                let close = px * (1.0 + 0.001 * ((t + idx) as f64 * 0.2).sin() + 0.0005);
+                let high = open.max(close) * 1.003;
+                let low = open.min(close) * 0.997;
+                v.push(Bar {
+                    open_time_ms: t0 + t as i64 * 3_600_000,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: 1000.0 + (t as f64 * 10.0),
+                });
+                px = close;
+            }
+            bars_by_sym.insert((*sym).to_string(), v);
+        }
+
+        let cur_w: HashMap<String, f64> = HashMap::new();
+        let caps = HardRiskConstraints {
+            max_coin_pct: 0.40,
+            user_reserve_floor: 0.15,
+            daily_loss_stop_hit: false,
+            drawdown_pause_hit: false,
+            fee_bps_roundtrip: 20.0,
+        };
+        let dec = eng.step_and_allocate(&bars_by_sym, &cur_w, 1.0, &caps, None);
+        assert!(dec.trained);
+        assert_eq!(dec.decisions.len(), 3);
+        assert!(dec.cash_weight >= caps.user_reserve_floor - 1e-9);
+        assert!(!dec.executable_trades.is_empty());
+        assert!((0.0..=1.0).contains(&dec.market_dd_hazard_ema));
+
+        // 4. Calling again with identical overlapping window is idempotent and enforces news_caution_cap.
+        let dec_capped = eng.step_and_allocate(&bars_by_sym, &cur_w, 1.0, &caps, Some(0.25));
+        let sum_capped: f64 = dec_capped.target_weights.values().sum();
+        assert!(sum_capped <= 0.25 + 1e-9, "news_caution_cap must cap invested sum, got {sum_capped}");
+        assert!(dec_capped.exposure_governor <= 0.25 + 1e-9);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn embedded_trained_aras_core_asset_decodes_cleanly() {
+        let w = match load_embedded_aras_core() {
+            Ok(w) => w,
+            Err(e) => panic!("embedded assets/aras-core-v1.bin failed CRC32C decode: {e}"),
+        };
+        assert!(w.is_trained);
+        assert!(w.trained_samples >= 500_000);
+        assert_eq!(w.cfg.d_in, N_MODEL);
+        assert!(w.algorithm.dd_ema_alpha_up < 1.0);
+        assert!(w.algorithm.dd_ema_alpha_down < w.algorithm.dd_ema_alpha_up);
+        assert!(w.algorithm.dd_deadband > 0.0);
     }
 
     trait OptionExt<T> {
