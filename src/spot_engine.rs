@@ -1420,7 +1420,7 @@ impl SpotEngine {
             let mut news_sig = aggregate_news_for_symbol(sym, &news.items);
             if news_sig.intensity >= 6 && headline_mentions_symbol(sym, &news_sig.headline) {
                 let cache_key = format!(
-                    "news_cls_v1:{}:{}",
+                    "news_cls_v2:{}:{}",
                     sym,
                     headline_hash_prefix(&news_sig.headline)
                 );

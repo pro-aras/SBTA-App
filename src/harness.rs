@@ -2221,7 +2221,11 @@ impl QwenHarness {
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are Aras AI. Classify the crypto headline for Halal 1x Spot risk and Shariah impact in strict JSON."
+                    "content": "You are Aras AI classifying live crypto headlines for Halal 1x Spot risk in strict JSON.\n\
+Rubric:\n\
+- news_type: 'exchange_hack' for hacks/breaches/exploits/outages; 'shariah_riba_shift' ONLY for confirmed interest-bearing lending, gambling, or haram business pivots (NEVER data breaches or geopolitics); 'regulatory_legal' for laws/SEC/court actions; 'macro_rates' for Fed/CPI/rates; 'coin_catalyst' for upgrades/ETFs/adoption; 'market_noise' for routine price chatter or opinion.\n\
+- intensity: 0-3 routine noise, 4-6 moderate event, 7-8 major shock, 9-10 existential hack/insolvency/delisting.\n\
+- action_bias: 'trade_with_plan' for any intensity <= 4 non-Shariah news; 'widen_stop_reduce_size' for intensity 5-6 bearish; 'stay_in_cash' ONLY for intensity >= 7 bearish shocks; 'block_coin_shariah' ONLY for confirmed shariah_riba_shift with intensity >= 6."
                 },
                 {
                     "role": "user",
@@ -2233,6 +2237,7 @@ impl QwenHarness {
         let comp = self.execute_completion(&url, pid, &model_label, &payload).await?;
         let parsed: NewsClassificationJson = serde_json::from_str(comp.text.trim())
             .map_err(|e| format!("NewsClassification JSON parse error: {e} | raw={}", comp.text))?;
+        let parsed = normalize_news_classification(parsed, headline);
         Ok((parsed, comp))
     }
 
@@ -3101,6 +3106,64 @@ fn looks_truncated_tail(val: &str) -> bool {
         || t.ends_with(" of")
 }
 
+/// Enforces logical consistency on 3B news classifications so low-intensity routine news
+/// never emits spurious `stay_in_cash` biases and non-Shariah breach/war headlines are never
+/// misfiled under `shariah_riba_shift`.
+pub fn normalize_news_classification(
+    mut cls: NewsClassificationJson,
+    headline: &str,
+) -> NewsClassificationJson {
+    let low = headline.to_ascii_lowercase();
+    let has_shariah_kw = [
+        "riba",
+        "interest-bearing",
+        "interest yield",
+        "usury",
+        "gambling",
+        "casino",
+        "betting",
+        "margin lending",
+        "perpetual futures",
+        "shariah",
+        "haram",
+        "liquor",
+        "alcohol",
+        "pork",
+        "weapons",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    let has_hack_kw = ["hack", "breach", "exploit", "drained", "stolen", "vulnerability", "cyberattack"]
+        .iter()
+        .any(|kw| low.contains(kw));
+
+    if cls.news_type == "shariah_riba_shift" && !has_shariah_kw {
+        if has_hack_kw {
+            cls.news_type = "exchange_hack".to_string();
+        } else {
+            cls.news_type = "market_noise".to_string();
+        }
+        if cls.action_bias == "block_coin_shariah" {
+            cls.action_bias = if cls.intensity >= 7 && cls.direction == "bearish" {
+                "stay_in_cash".to_string()
+            } else {
+                "trade_with_plan".to_string()
+            };
+        }
+    }
+
+    if cls.intensity <= 3 && cls.news_type != "shariah_riba_shift" {
+        cls.action_bias = "trade_with_plan".to_string();
+    } else if cls.intensity <= 6 && cls.action_bias == "stay_in_cash" {
+        cls.action_bias = if cls.direction == "bearish" && cls.intensity >= 5 {
+            "widen_stop_reduce_size".to_string()
+        } else {
+            "trade_with_plan".to_string()
+        };
+    }
+    cls
+}
+
 fn parse_ambient_pulse_output(raw: &str, hit_token_cap: bool) -> Result<AmbientPulseJson, String> {
     let cleaned = strip_think_tags(raw);
     let trimmed = cleaned.trim();
@@ -3661,5 +3724,60 @@ mod tests {
         assert_eq!(amb2.overview_headline, "Strong cash reserve in range regime.");
         assert_eq!(amb2.performance_critique, "JEPA Gen 3 calibrating with steady episodes.");
         assert!(amb2.statement_insight.is_empty());
+    }
+
+    #[test]
+    fn news_classification_normalizer_prevents_false_cash_bias_and_shariah_mislabels() {
+        let noisy = NewsClassificationJson {
+            news_type: "market_noise".into(),
+            intensity: 2,
+            decay_hours: 12,
+            direction: "neutral".into(),
+            action_bias: "stay_in_cash".into(),
+            reasoning: "Routine commentary headline.".into(),
+        };
+        let n1 = normalize_news_classification(noisy, "Analyst comments on weekly BTC range");
+        assert_eq!(n1.action_bias, "trade_with_plan");
+
+        let breach_mislabeled = NewsClassificationJson {
+            news_type: "shariah_riba_shift".into(),
+            intensity: 2,
+            decay_hours: 24,
+            direction: "neutral".into(),
+            action_bias: "block_coin_shariah".into(),
+            reasoning: "Data breach reported at a third-party vendor.".into(),
+        };
+        let n2 = normalize_news_classification(
+            breach_mislabeled,
+            "Vendor reports customer data breach incident",
+        );
+        assert_eq!(n2.news_type, "exchange_hack");
+        assert_eq!(n2.action_bias, "trade_with_plan");
+
+        let real_riba = NewsClassificationJson {
+            news_type: "shariah_riba_shift".into(),
+            intensity: 8,
+            decay_hours: 72,
+            direction: "caution_shariah".into(),
+            action_bias: "block_coin_shariah".into(),
+            reasoning: "Protocol pivoted to interest-bearing margin lending.".into(),
+        };
+        let n3 = normalize_news_classification(
+            real_riba,
+            "Token protocol launches interest-bearing margin lending desk",
+        );
+        assert_eq!(n3.news_type, "shariah_riba_shift");
+        assert_eq!(n3.action_bias, "block_coin_shariah");
+
+        let real_shock = NewsClassificationJson {
+            news_type: "exchange_hack".into(),
+            intensity: 9,
+            decay_hours: 48,
+            direction: "bearish".into(),
+            action_bias: "stay_in_cash".into(),
+            reasoning: "Major exchange hot wallet drained.".into(),
+        };
+        let n4 = normalize_news_classification(real_shock, "Major exchange hot wallet drained in hack");
+        assert_eq!(n4.action_bias, "stay_in_cash");
     }
 }

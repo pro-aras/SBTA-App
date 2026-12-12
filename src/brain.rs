@@ -286,6 +286,12 @@ struct CachedAmbientPulse {
     updated_at: Instant,
 }
 
+struct AmbientAttemptRecord {
+    attempted_at: Instant,
+    fingerprint: String,
+    succeeded: bool,
+}
+
 struct AmbientInFlightGuard {
     flag: Arc<AtomicBool>,
 }
@@ -313,6 +319,7 @@ pub struct BrainEngine {
     cached_fx: Mutex<Option<CachedFx>>,
     cached_briefing: Mutex<Option<CachedBriefing>>,
     ambient_pulse: Arc<Mutex<Option<CachedAmbientPulse>>>,
+    ambient_last_attempt: Arc<Mutex<Option<AmbientAttemptRecord>>>,
     ambient_refresh_in_flight: Arc<AtomicBool>,
     ambient_seq: Arc<AtomicU64>,
     coin_brief_cache: Mutex<HashMap<String, (Instant, ArasCoinBrief)>>,
@@ -348,6 +355,7 @@ impl BrainEngine {
             cached_fx: Mutex::new(None),
             cached_briefing: Mutex::new(None),
             ambient_pulse: Arc::new(Mutex::new(None)),
+            ambient_last_attempt: Arc::new(Mutex::new(None)),
             ambient_refresh_in_flight: Arc::new(AtomicBool::new(false)),
             ambient_seq: Arc::new(AtomicU64::new(0)),
             coin_brief_cache: Mutex::new(HashMap::new()),
@@ -1204,7 +1212,9 @@ impl BrainEngine {
     }
 
     /// Non-blocking background synthesis of Aras AI ambient intelligence across every SBTA screen.
-    /// Skips cleanly if state fingerprint is unchanged within 300s or a refresh is already running.
+    /// Uses an idle-sleep-friendly 30m steady-state TTL (allowing `sbta-infer --sleep-idle-seconds 600`
+    /// to actually sleep near 0% CPU when idle), 180s routine background throttle, and 300s failure
+    /// backoff so parse/grounding failures never spin the local 3B model continuously.
     pub fn trigger_ambient_refresh(
         &self,
         ledger: &LedgerDb,
@@ -1225,13 +1235,30 @@ impl BrainEngine {
             ))
         };
         let fingerprint = compute_ambient_fingerprint(&snap);
+        let interactive = is_interactive_ambient_reason(reason);
         if let Ok(guard) = self.ambient_pulse.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cached.pulse.generated_by_llm
                     && cached.fingerprint == fingerprint
-                    && cached.updated_at.elapsed() < Duration::from_secs(300)
+                    && cached.updated_at.elapsed() < Duration::from_secs(1800)
                 {
                     return;
+                }
+            }
+        }
+        if let Ok(att) = self.ambient_last_attempt.lock() {
+            if let Some(prev) = att.as_ref() {
+                let elapsed = prev.attempted_at.elapsed();
+                if interactive {
+                    let min_gap = if prev.succeeded { 5 } else { 30 };
+                    if elapsed < Duration::from_secs(min_gap) && prev.fingerprint == fingerprint {
+                        return;
+                    }
+                } else {
+                    let min_gap = if prev.succeeded { 180 } else { 300 };
+                    if elapsed < Duration::from_secs(min_gap) {
+                        return;
+                    }
                 }
             }
         }
@@ -1261,8 +1288,17 @@ impl BrainEngine {
 
         let harness = Arc::clone(&self.harness);
         let ambient_pulse = Arc::clone(&self.ambient_pulse);
+        let ambient_last_attempt = Arc::clone(&self.ambient_last_attempt);
         let in_flight = Arc::clone(&self.ambient_refresh_in_flight);
         let ambient_seq = Arc::clone(&self.ambient_seq);
+
+        if let Ok(mut att) = ambient_last_attempt.lock() {
+            *att = Some(AmbientAttemptRecord {
+                attempted_at: Instant::now(),
+                fingerprint: fingerprint.clone(),
+                succeeded: false,
+            });
+        }
 
         rt.spawn(async move {
             let _guard = AmbientInFlightGuard { flag: in_flight };
@@ -1270,6 +1306,13 @@ impl BrainEngine {
                 .synthesize_ambient_pulse_json(AMBIENT_PULSE_SYSTEM_PROMPT, &compact_state)
                 .await
             else {
+                if let Ok(mut att) = ambient_last_attempt.lock() {
+                    *att = Some(AmbientAttemptRecord {
+                        attempted_at: Instant::now(),
+                        fingerprint,
+                        succeeded: false,
+                    });
+                }
                 return;
             };
 
@@ -1340,6 +1383,13 @@ impl BrainEngine {
             );
 
             if grounded_ok < 3 {
+                if let Ok(mut att) = ambient_last_attempt.lock() {
+                    *att = Some(AmbientAttemptRecord {
+                        attempted_at: Instant::now(),
+                        fingerprint,
+                        succeeded: false,
+                    });
+                }
                 return;
             }
 
@@ -1368,8 +1418,15 @@ impl BrainEngine {
             if let Ok(mut guard) = ambient_pulse.lock() {
                 *guard = Some(CachedAmbientPulse {
                     pulse,
-                    fingerprint,
+                    fingerprint: fingerprint.clone(),
                     updated_at: Instant::now(),
+                });
+            }
+            if let Ok(mut att) = ambient_last_attempt.lock() {
+                *att = Some(AmbientAttemptRecord {
+                    attempted_at: Instant::now(),
+                    fingerprint,
+                    succeeded: true,
                 });
             }
             if let Some(cb) = on_updated {
@@ -4635,11 +4692,49 @@ pub fn clean_ambient_prose(raw: &str) -> String {
     norm.trim().trim_matches(',').trim().to_string()
 }
 
+/// Returns true for user-initiated or high-priority state changes that should refresh
+/// ambient AI commentary promptly rather than waiting for the background steady-state throttle.
+fn is_interactive_ambient_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "startup_ambient"
+            | "ip_monitor_acknowledged"
+            | "notifications_dismissed"
+            | "notification_resolved"
+            | "notifications_read"
+            | "shariah_red_unwind"
+            | "outflow_confirmed"
+            | "hawl_started"
+            | "binance_sync_ip_verified"
+            | "profile_updated"
+            | "vault_store"
+            | "vault_delete"
+            | "model_switched"
+            | "shariah_compliance_flip"
+            | "public_ip_changed"
+            | "coin_pinned"
+            | "coin_excluded"
+            | "coin_restored"
+    )
+}
+
 /// Deterministic state fingerprint used to skip redundant LLM ambient refreshes when live
 /// portfolio/regime/compliance/settings state has not materially changed.
+/// Uses scale-invariant 1% equity buckets (min $25), 2% cash-share buckets, and coarse
+/// 25-episode milestones so routine 60s price ticks never wake the local 3B model continuously.
 pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
-    let eq_bucket = (snap.equity_usd / 10.0).round() as i64;
-    let cash_bucket = (snap.free_cash_usd / 10.0).round() as i64;
+    // Exact 1% multiplicative log-buckets above $25 so both $100 and $1,000,000+ portfolios
+    // ignore tiny price ticks (<1%) while reacting cleanly to any >=1% equity move.
+    let eq_bucket = if snap.equity_usd >= 25.0 {
+        (snap.equity_usd.ln() / 0.01_f64.ln_1p()).round() as i64
+    } else {
+        (snap.equity_usd / 5.0).round() as i64
+    };
+    let cash_pct_bucket = if snap.equity_usd > 1.0 {
+        ((snap.free_cash_usd / snap.equity_usd) * 20.0).round() as i64
+    } else {
+        (snap.free_cash_usd / 25.0).round() as i64
+    };
     let open_pnl_usd: f64 = snap
         .positions
         .iter()
@@ -4679,14 +4774,14 @@ pub fn compute_ambient_fingerprint(snap: &LiveBrainContext) -> String {
         _ => "steady",
     };
     format!(
-        "eq10={}|cash10={}|pos={}|opnl={}|spnl={}|reg={}|eps={}|acgen={}|acexp={}|acdd={}|tred={}|dred={}|ipupd={}|alerts={}|asig={}|evt={}|mode={}|paused={}|key={}|env={}|cur={}",
+        "eq1p={}|cash2p={}|pos={}|opnl={}|spnl={}|reg={}|eps25={}|acgen={}|acexp={}|acdd={}|tred={}|dred={}|ipupd={}|alerts={}|asig={}|evt={}|mode={}|paused={}|key={}|env={}|cur={}",
         eq_bucket,
-        cash_bucket,
+        cash_pct_bucket,
         snap.positions.len(),
         open_pnl_sign,
         spot_pnl_sign,
         snap.regime_label,
-        snap.jepa_episodes_resolved,
+        snap.jepa_episodes_resolved / 25,
         snap.aras_core_generation,
         (snap.aras_core_exposure_governor_pct / 5.0).round() as i64,
         (snap.aras_core_market_dd_hazard_ema * 20.0).round() as i64,
@@ -5751,24 +5846,25 @@ mod tests {
         };
         let fp1 = compute_ambient_fingerprint(&s1);
 
-        // Small $2 jitter inside the same $10 bucket keeps fingerprint identical
-        s1.equity_usd = 10_004.20;
-        s1.free_cash_usd = 4_503.80;
+        // Small $35 jitter (0.35% on $10k) and single shadow episode tick must keep fingerprint identical
+        s1.equity_usd = 10_035.00;
+        s1.free_cash_usd = 4_510.00;
+        s1.jepa_episodes_resolved = 15;
         let fp2 = compute_ambient_fingerprint(&s1);
-        assert_eq!(fp1, fp2, "sub-$10 jitter must not trigger redundant LLM refresh");
+        assert_eq!(fp1, fp2, "sub-1% jitter or single episode tick must not wake local 3B LLM");
 
-        // Material equity jump (> $10 bucket) changes fingerprint
-        s1.equity_usd = 10_040.00;
+        // Material equity jump (> 1% bucket = $150 on $10k) changes fingerprint
+        s1.equity_usd = 10_250.00;
         let fp3 = compute_ambient_fingerprint(&s1);
-        assert_ne!(fp1, fp3, "material equity move must change fingerprint");
+        assert_ne!(fp1, fp3, "material >=1% equity move must change fingerprint");
 
-        // Regime or episode change or IP flag or pause must change fingerprint
+        // Regime, 25-episode milestone, IP flag, or pause must change fingerprint
         let mut s_reg = s1.clone();
         s_reg.regime_label = "High-Volatility Stress".to_string();
         assert_ne!(fp3, compute_ambient_fingerprint(&s_reg));
 
         let mut s_ep = s1.clone();
-        s_ep.jepa_episodes_resolved = 15;
+        s_ep.jepa_episodes_resolved = 25;
         assert_ne!(fp3, compute_ambient_fingerprint(&s_ep));
 
         let mut s_ip = s1.clone();
@@ -5778,6 +5874,15 @@ mod tests {
         let mut s_pause = s1.clone();
         s_pause.bot_paused = true;
         assert_ne!(fp3, compute_ambient_fingerprint(&s_pause));
+
+        // Large portfolio ($331k): routine $30 price tick (0.009%) must stay inside the same 1% bucket!
+        let mut s_big = s1.clone();
+        s_big.equity_usd = 331_350.0;
+        s_big.free_cash_usd = 304_241.0;
+        let fp_big1 = compute_ambient_fingerprint(&s_big);
+        s_big.equity_usd = 331_385.0;
+        let fp_big2 = compute_ambient_fingerprint(&s_big);
+        assert_eq!(fp_big1, fp_big2, "routine $35 tick on $331k portfolio must not wake 3B LLM");
     }
 
     #[test]
