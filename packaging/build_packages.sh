@@ -314,10 +314,10 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Reduced idle CPU usage and power draw dramatically by letting private on-device Aras AI rest cleanly between meaningful portfolio or market changes",
-    "Sharpened live crypto news risk and Shariah impact classification so routine low-impact headlines no longer trigger false cash-only caution flags",
-    "Preserved capital-aware allocation across every portfolio size from \$100 to \$100,000+ with persistent online strategy memory and self-checked crash calibration",
-    "Retained seamless one-click Install & Restart across Windows, macOS, and Linux with full balance, vault, and history preservation"
+    "Added a Live Engine Heartbeat bar and real-time activity trace showing every market scan, Shariah verification, portfolio evaluation, and scheduled countdown as it happens",
+    "Added a live 5-stage Market-to-Decision pipeline on Overview along with per-coin engine posture badges and signal strength meters on active positions and watchlist rows",
+    "Added real-time visibility across every screen: Live Pre-Trade Shariah Shield, Activity Cycle Monitor with causal decision X-ray, Storm Cash Shield, Capital-Aware Slot Visualizer, Open Prediction Receipts, and the 5-Judge Evolution Gate",
+    "Added a Live News Reflex Shield, Two-Layer Reconciliation split bar on Statement, and transparent On-Device AI Power State showing when private local AI rests quietly to save battery and memory"
   ],
   "artifacts": [
     {

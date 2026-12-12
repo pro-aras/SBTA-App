@@ -5284,6 +5284,713 @@ html[data-theme="light"] .mismatch-prompt-banner {
   margin-top: 4px;
 }
 
+/* ======================== LIVE ENGINE TELEMETRY & TRANSPARENCY ======================== */
+@keyframes hbPulseRing {
+  0% { transform: scale(1); opacity: 0.72; }
+  70% { transform: scale(2.15); opacity: 0; }
+  100% { transform: scale(2.15); opacity: 0; }
+}
+
+.hb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-well);
+  color: var(--c-ink-2);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  max-width: 310px;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 160ms var(--e-std), border-color 160ms var(--e-std), color 160ms var(--e-std);
+}
+.hb-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--c-ink);
+}
+.hb-pill:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+.hb-pill.is-active {
+  border-color: rgba(52, 211, 153, 0.36);
+  color: var(--c-ink);
+}
+html[data-theme="light"] .hb-pill.is-active {
+  border-color: rgba(5, 122, 85, 0.32);
+}
+.hb-dot-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+}
+.hb-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-ink-3);
+  position: relative;
+  z-index: 1;
+}
+.hb-pill.is-active .hb-dot,
+.hb-dot.is-pos {
+  background: var(--c-pos);
+}
+.hb-dot.is-info {
+  background: var(--c-info);
+}
+.hb-dot.is-warn {
+  background: var(--c-warn);
+}
+.hb-dot.is-neg {
+  background: var(--c-neg);
+}
+.hb-pill.is-active .hb-dot-wrap::after,
+.hb-dot-wrap.is-pulsing::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--c-pos);
+  animation: hbPulseRing 1.9s var(--e-std) infinite;
+}
+html[data-theme="light"] .hb-pill.is-active .hb-dot-wrap::after,
+html[data-theme="light"] .hb-dot-wrap.is-pulsing::after {
+  opacity: 0.35;
+}
+.hb-stage {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--c-ink);
+  font-weight: 500;
+}
+.hb-sep {
+  color: var(--c-ink-3);
+  font-size: 11px;
+}
+.hb-ai {
+  color: var(--c-ink-3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.hb-pill.ai-active .hb-ai {
+  color: var(--c-info);
+  font-weight: 600;
+}
+.hb-caret {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--c-ink-3);
+}
+
+.telemetry-popover {
+  position: absolute;
+  z-index: 260;
+  width: 410px;
+  max-width: calc(100vw - 24px);
+  max-height: min(560px, calc(100vh - 96px));
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+  opacity: 0;
+  transform: translateY(-6px) scale(0.985);
+  transition: opacity 150ms var(--e-std), transform 170ms var(--e-std);
+}
+.telemetry-popover.visible {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.tp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.tp-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--c-ink);
+}
+.tp-sub {
+  font-size: 11.5px;
+  color: var(--c-ink-3);
+  margin-top: 2px;
+}
+.tp-sched-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.tp-sched-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  min-width: 0;
+}
+.tp-sched-k {
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  font-weight: 500;
+}
+.tp-sched-v {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+  font-variant-numeric: tabular-nums;
+}
+.tp-trace-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--c-ink-3);
+}
+.tp-trace-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 4px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tp-trace-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.tp-trace-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tp-trace-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tp-trace-detail {
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  line-height: 1.4;
+}
+.tp-foot {
+  padding: 9px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--c-ink-3);
+}
+
+/* Overview 5-Node Live Market-to-Decision Pipeline Ribbon */
+.live-pipe-wrap {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.live-pipe-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.live-pipe-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+.live-pipe-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.live-pipe-node {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  min-width: 0;
+  transition: border-color 180ms var(--e-std), background-color 180ms var(--e-std);
+}
+.live-pipe-node.is-active {
+  border-color: var(--c-info);
+  background: var(--ch-info-soft);
+}
+.live-pipe-node.is-done {
+  border-color: rgba(52, 211, 153, 0.28);
+}
+html[data-theme="light"] .live-pipe-node.is-done {
+  border-color: rgba(5, 122, 85, 0.26);
+}
+.live-pipe-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.live-pipe-idx {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--c-ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.live-pipe-node.is-active .live-pipe-idx {
+  color: var(--c-info);
+}
+.live-pipe-node.is-done .live-pipe-idx {
+  color: var(--c-pos);
+}
+.live-pipe-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-pipe-sub {
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-pipe-outcome {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+}
+
+/* Compact Coin Posture Pill & Hairline Signal Meter */
+.posture-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 128px;
+  max-width: 196px;
+}
+.posture-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.posture-meter {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--ch-track);
+  overflow: hidden;
+}
+.posture-meter-fill {
+  height: 100%;
+  width: 100%;
+  border-radius: var(--r-pill);
+  transform-origin: left center;
+  background: var(--ch-info);
+}
+.posture-meter-fill.pos { background: var(--ch-pos); }
+.posture-meter-fill.warn { background: var(--ch-warn); }
+.posture-meter-fill.neg { background: var(--ch-neg); }
+.posture-meter-fill.neutral { background: var(--ch-axis); }
+.posture-why {
+  font-size: 11px;
+  color: var(--c-ink-3);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Shared Live Telemetry Banner Strip (Screening, Activity, News, Statement, Account) */
+.live-gate-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--card-specular);
+  margin-bottom: 14px;
+}
+.live-gate-strip.tone-warn {
+  border-color: rgba(251, 191, 36, 0.34);
+}
+.live-gate-strip.tone-neg {
+  border-color: rgba(248, 113, 113, 0.36);
+}
+html[data-theme="light"] .live-gate-strip.tone-warn {
+  border-color: rgba(180, 83, 9, 0.28);
+}
+html[data-theme="light"] .live-gate-strip.tone-neg {
+  border-color: rgba(200, 30, 30, 0.28);
+}
+.live-gate-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.live-gate-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.live-gate-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-gate-sub {
+  font-size: 12px;
+  color: var(--c-ink-2);
+}
+.live-gate-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-kv-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.live-kv-chip strong {
+  color: var(--c-ink);
+  font-weight: 650;
+}
+
+/* Performance: Storm Cash Shield Bar, Capital-Aware Slot Bar, Open Predictions & 5-Judge Board */
+.crash-shield-bar {
+  margin-top: 6px;
+  height: 5px;
+  width: 100%;
+  border-radius: var(--r-pill);
+  background: var(--ch-track);
+  overflow: hidden;
+}
+.crash-shield-fill {
+  height: 100%;
+  width: 100%;
+  transform-origin: left center;
+  border-radius: var(--r-pill);
+  background: var(--ch-pos);
+}
+.crash-shield-fill.warn { background: var(--ch-warn); }
+.crash-shield-fill.neg { background: var(--ch-neg); }
+
+.slot-bar-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.slot-bar-track {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--ch-track);
+  gap: 2px;
+}
+.slot-bar-seg {
+  height: 100%;
+  min-width: 3px;
+  border-radius: 2px;
+}
+.slot-bar-seg.seg-0 { background: var(--ch-pos); }
+.slot-bar-seg.seg-1 { background: var(--ch-info); }
+.slot-bar-seg.seg-2 { background: var(--ico-violet); }
+.slot-bar-seg.seg-3 { background: var(--ch-warn); }
+.slot-bar-seg.seg-cash { background: var(--ch-axis); opacity: 0.45; }
+.slot-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.slot-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.slot-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.slot-swatch.seg-0 { background: var(--ch-pos); }
+.slot-swatch.seg-1 { background: var(--ch-info); }
+.slot-swatch.seg-2 { background: var(--ico-violet); }
+.slot-swatch.seg-3 { background: var(--ch-warn); }
+.slot-swatch.seg-cash { background: var(--ch-axis); opacity: 0.55; }
+
+.judge-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.judge-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  min-width: 0;
+}
+.judge-card.pass {
+  border-color: rgba(52, 211, 153, 0.32);
+}
+.judge-card.fail {
+  border-color: rgba(248, 113, 113, 0.30);
+}
+html[data-theme="light"] .judge-card.pass {
+  border-color: rgba(5, 122, 85, 0.28);
+}
+html[data-theme="light"] .judge-card.fail {
+  border-color: rgba(200, 30, 30, 0.28);
+}
+.judge-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-ink);
+  line-height: 1.3;
+}
+.judge-state {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-ink-3);
+}
+.judge-card.pass .judge-state { color: var(--c-pos); }
+.judge-card.fail .judge-state { color: var(--c-neg); }
+
+.pred-queue-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.pred-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.pred-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pred-card-meta {
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Activity Causal Step Rail inside Decision Modal */
+.causal-rail {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0 12px;
+}
+.causal-step {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.causal-step-k {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--c-ink-3);
+}
+.causal-step-v {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-ink);
+}
+
+/* Statement Two-Layer Visual Split Bar */
+.two-layer-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.two-layer-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--ch-track);
+  gap: 2px;
+}
+.two-layer-spot {
+  background: var(--ch-info);
+  height: 100%;
+}
+.two-layer-pnl-pos {
+  background: var(--ch-pos);
+  height: 100%;
+}
+.two-layer-pnl-neg {
+  background: var(--ch-neg);
+  height: 100%;
+}
+.two-layer-outflow {
+  background: var(--ch-warn);
+  height: 100%;
+}
+
+/* Account On-Device AI Power & Sleep Telemetry Strip */
+.ai-power-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  margin-bottom: 12px;
+}
+.ai-power-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.ai-power-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+
+@media (max-width: 1120px) {
+  .hb-sep, .hb-ai { display: none; }
+  .hb-pill { max-width: 210px; }
+  .live-pipe-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .judge-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .hb-pill { padding: 0 9px; max-width: 146px; font-size: 11.5px; }
+  .live-pipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .judge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .causal-rail { grid-template-columns: 1fr; }
+  .ai-power-grid { grid-template-columns: 1fr; }
+  .tp-sched-grid { grid-template-columns: 1fr; }
+  .posture-cell { min-width: 0; max-width: none; }
+}
+@media (max-width: 560px) {
+  .hb-pill {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+    max-width: 32px;
+    flex-shrink: 0;
+  }
+  .hb-stage, .hb-caret { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition: none !important;
@@ -5300,7 +6007,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     border: none !important;
     border-radius: 0 !important;
   }
-  .topbar, .sidebar, .head-actions, .btn, .toast-stack, .modal-backdrop, .resize-handle {
+  .topbar, .sidebar, .head-actions, .btn, .toast-stack, .modal-backdrop, .resize-handle, .telemetry-popover {
     display: none !important;
   }
   body, .card, .stat-tile {
@@ -5346,6 +6053,14 @@ html[data-theme="light"] .mismatch-prompt-banner {
     </div>
 
     <div class="topbar-right">
+      <button type="button" class="hb-pill" id="liveHeartbeatBtn" aria-haspopup="true" aria-expanded="false" aria-label="Live Engine Heartbeat" title="View live Aras Core activity and schedule">
+        <span class="hb-dot-wrap" id="hbDotWrap" aria-hidden="true"><span class="hb-dot" id="hbDot"></span></span>
+        <span class="hb-stage" id="hbStageLabel">Monitoring</span>
+        <span class="hb-sep" aria-hidden="true">·</span>
+        <span class="hb-ai" id="hbAiLabel">AI: Quiet Sleep</span>
+        <svg class="hb-caret" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M4.2 6.2a.75.75 0 0 1 1.06 0L8 8.94l2.74-2.74a.75.75 0 1 1 1.06 1.06l-3.27 3.27a.75.75 0 0 1-1.06 0L4.2 7.26a.75.75 0 0 1 0-1.06z"/></svg>
+      </button>
+
       <div class="theme-seg has-slider" id="themeSeg" role="group" aria-label="Appearance">
         <span class="seg-slider" aria-hidden="true"></span>
         <button type="button" data-theme-choice="light" aria-pressed="false" title="Light appearance">
@@ -5510,6 +6225,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
           <div id="screeningRedBannerSlot"></div>
           <div id="screeningArasSlot"></div>
+          <div id="screeningLiveBarSlot"></div>
 
           <!-- Live Shariah Consensus Verification Bar -->
           <div class="consensus-strip" id="consensusStrip" aria-label="Shariah screening sources">
@@ -5610,6 +6326,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
 
           <div id="activityArasSlot"></div>
+          <div id="activityLiveStripSlot"></div>
 
           <div class="card" id="activityDecisionsCard">
             <div class="card-head">
@@ -5809,6 +6526,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
           </div>
 
           <div id="newsArasSlot"></div>
+          <div id="newsShieldSlot"></div>
 
           <div class="card">
             <div class="row-list" id="newsList"></div>
@@ -5864,6 +6582,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
             </div>
           </div>
 
+          <div id="stmtLiveSplitSlot"></div>
           <div id="statementArasSlot"></div>
 
           <div class="card" id="outflowReviewCard">
@@ -6171,6 +6890,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <span class="pill pill-neutral" id="accCmmStatusPill">Aras JEPA</span>
               </div>
               <div class="ai-setup-card" id="accAiSetupSlot" hidden></div>
+              <div id="accAiPowerSlot"></div>
               <div class="stack-col-sm">
                 <div class="row-between">
                   <span class="stat-label">Learned Preferences &amp; Trading Habits</span>
@@ -7195,6 +7915,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         </div>
         <h2 class="aras-ambient-headline aras-prose">${headlineHtml}</h2>
         ${bodyHtml ? `<p class="aras-ambient-body aras-prose">${bodyHtml}</p>` : ''}
+        <div id="overviewLivePipeHost">${buildOverviewPipelineHtml(getLiveTelemetry(st), st)}</div>
       </div>`;
   }
 
@@ -7565,6 +8286,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       }
       closeActiveDropdown(false);
       if (typeof closeNotifDropdown === 'function') closeNotifDropdown(false);
+      if (typeof closeTelemetryPopover === 'function') closeTelemetryPopover(false);
 
       const shellRect = $('#appShell').getBoundingClientRect();
       const trigRect = trigger.getBoundingClientRect();
@@ -7662,6 +8384,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
   // Global dismissal for custom dropdowns & notification popover (outside click, Escape, scroll)
   const notifPopover = { el: null, open: false, activeTab: 'all' };
+  const telemetryPopover = { el: null, open: false };
 
   function closeNotifDropdown(restoreFocus = false) {
     if (!notifPopover.open) return;
@@ -7675,12 +8398,527 @@ html[data-theme="light"] .mismatch-prompt-banner {
     }
   }
 
+  function closeTelemetryPopover(restoreFocus = false) {
+    if (!telemetryPopover.open) return;
+    if (telemetryPopover.el) telemetryPopover.el.remove();
+    telemetryPopover.el = null;
+    telemetryPopover.open = false;
+    const btn = $('#liveHeartbeatBtn');
+    if (btn) {
+      btn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && btn.isConnected) btn.focus();
+    }
+  }
+
+  function getLiveTelemetry(st) {
+    const src = (st && st.live_telemetry) || (app.state && app.state.live_telemetry) || null;
+    return src && typeof src === 'object' ? src : {};
+  }
+
+  function fmtCountdown(iso) {
+    if (!iso || typeof iso !== 'string') return 'Standby';
+    const targetMs = Date.parse(iso);
+    if (!Number.isFinite(targetMs)) return 'Standby';
+    const diffSec = Math.floor((targetMs - Date.now()) / 1000);
+    if (diffSec <= 0) return 'Due now';
+    const hrs = Math.floor(diffSec / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    const secs = diffSec % 60;
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+    if (mins > 0) return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+    return `${secs}s`;
+  }
+
+  function tickLiveCountdowns() {
+    if (document.hidden) return;
+    const nodes = document.querySelectorAll('[data-countdown-iso]');
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      const iso = el.getAttribute('data-countdown-iso') || '';
+      const prefix = el.getAttribute('data-countdown-prefix') || '';
+      const val = fmtCountdown(iso);
+      const next = prefix ? `${prefix}${val}` : val;
+      if (el.textContent !== next) el.textContent = next;
+    }
+  }
+
+  function telemetryCategoryMeta(cat) {
+    const k = String(cat || 'engine').toLowerCase();
+    if (k === 'shariah') return { label: 'Shariah', pill: 'pill-pos' };
+    if (k === 'ai') return { label: 'On-Device AI', pill: 'pill-info' };
+    if (k === 'news') return { label: 'News Radar', pill: 'pill-warn' };
+    if (k === 'evolution' || k === 'jepa') return { label: 'Evolution', pill: 'pill-info' };
+    if (k === 'sync') return { label: 'Sync', pill: 'pill-neutral' };
+    if (k === 'trade' || k === 'execution') return { label: 'Spot Trade', pill: 'pill-pos' };
+    return { label: 'Engine', pill: 'pill-neutral' };
+  }
+
+  function renderLiveHeartbeatPill() {
+    const btn = $('#liveHeartbeatBtn');
+    const stageEl = $('#hbStageLabel');
+    const aiEl = $('#hbAiLabel');
+    if (!btn || !stageEl || !aiEl) return;
+
+    const lt = getLiveTelemetry(app.state);
+    const step = Number(lt.active_pipeline_step || 0);
+    const phase = String(lt.engine_phase || 'resting').toLowerCase();
+    const isWorking = step > 0 || !['resting', 'idle', 'standby', 'explore', 'paused'].includes(phase);
+    const ai = lt.ai_activity || {};
+    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
+    const aiActive = aiStatus === 'active';
+    const aiLabel = cleanText(ai.status_label || (aiActive ? 'Active' : aiStatus === 'standby' ? 'Ready' : 'Quiet Sleep'));
+
+    btn.classList.toggle('is-active', isWorking || aiActive);
+    btn.classList.toggle('ai-active', aiActive);
+
+    const prof = (app.state && app.state.profile) || {};
+    const paused = prof.bot_paused !== false;
+    const explore = isExploreMode(app.state);
+
+    if (isWorking) {
+      stageEl.removeAttribute('data-countdown-iso');
+      stageEl.removeAttribute('data-countdown-prefix');
+      stageEl.textContent = cleanText(lt.engine_phase_label || 'Checking Market');
+    } else if (!explore && !paused && lt.next_cycle_iso) {
+      stageEl.setAttribute('data-countdown-iso', lt.next_cycle_iso);
+      stageEl.setAttribute('data-countdown-prefix', 'Next check ');
+      stageEl.textContent = `Next check ${fmtCountdown(lt.next_cycle_iso)}`;
+    } else if (!explore && lt.next_sync_iso) {
+      stageEl.setAttribute('data-countdown-iso', lt.next_sync_iso);
+      stageEl.setAttribute('data-countdown-prefix', 'Sync ');
+      stageEl.textContent = `Sync ${fmtCountdown(lt.next_sync_iso)}`;
+    } else {
+      stageEl.removeAttribute('data-countdown-iso');
+      stageEl.removeAttribute('data-countdown-prefix');
+      stageEl.textContent = cleanText(lt.engine_phase_label || 'Monitoring');
+    }
+
+    aiEl.textContent = `AI: ${aiLabel}`;
+    btn.setAttribute('aria-label', `Live Engine Heartbeat: ${stageEl.textContent}. On-device AI: ${aiLabel}. Click for live trace.`);
+  }
+
+  function renderTelemetryPopoverContent() {
+    if (!telemetryPopover.el) return;
+    const lt = getLiveTelemetry(app.state);
+    const ai = lt.ai_activity || {};
+    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
+    const aiPillCls = aiStatus === 'active' ? 'pill-info' : aiStatus === 'standby' ? 'pill-pos' : 'pill-neutral';
+    const aiLabel = cleanText(ai.status_label || (aiStatus === 'active' ? 'Active' : aiStatus === 'standby' ? 'Ready' : 'Quiet Sleep'));
+    const step = Number(lt.active_pipeline_step || 0);
+    const phaseLbl = cleanText(lt.engine_phase_label || 'Monitoring');
+    const phaseDetail = cleanText(lt.engine_phase_detail || lt.pipeline_last_outcome || 'Standing by for the next scheduled market check.');
+    const traces = Array.isArray(lt.recent_trace) ? lt.recent_trace.slice(0, 14) : [];
+
+    const schedCell = (label, iso, fallback) => `
+      <div class="tp-sched-cell">
+        <span class="tp-sched-k">${esc(label)}</span>
+        <span class="tp-sched-v mono"${iso ? ` data-countdown-iso="${esc(iso)}"` : ''}>${esc(iso ? fmtCountdown(iso) : fallback)}</span>
+      </div>`;
+
+    const traceHtml = traces.length
+      ? traces.map(item => {
+          const cm = telemetryCategoryMeta(item.category);
+          return `
+            <div class="tp-trace-row">
+              <div class="tp-trace-top">
+                <div class="tp-trace-title">
+                  <span class="pill ${cm.pill}">${esc(cm.label)}</span>
+                  <span>${esc(cleanText(item.title || 'Activity'))}</span>
+                </div>
+                <span class="card-meta mono">${esc(item.ts_iso ? fmtLocalTime(item.ts_iso) : 'Live')}</span>
+              </div>
+              ${item.detail ? `<div class="tp-trace-detail">${esc(cleanText(item.detail))}</div>` : ''}
+            </div>`;
+        }).join('')
+      : '<div class="empty-state"><p>Waiting for the first live engine check. Real balance syncs, screening checks, and portfolio evaluations appear here automatically.</p></div>';
+
+    telemetryPopover.el.innerHTML = `
+      <div class="tp-head">
+        <div>
+          <div class="tp-title">Live Engine Heartbeat</div>
+          <div class="tp-sub">${esc(phaseDetail)}</div>
+        </div>
+        <div class="chip-bar">
+          <span class="pill ${step > 0 ? 'pill-pos' : 'pill-neutral'}">${esc(phaseLbl)}</span>
+          <span class="pill ${aiPillCls}">AI: ${esc(aiLabel)}</span>
+        </div>
+      </div>
+      <div class="tp-sched-grid">
+        ${schedCell('Next Balance Sync', lt.next_sync_iso, 'Ready')}
+        ${schedCell('Next Portfolio Check', lt.next_cycle_iso, 'Paused / Standby')}
+        ${schedCell('Next Evolution Audit', lt.next_jepa_evolve_iso, 'Scheduled')}
+        ${schedCell('Next Shariah Check', lt.next_shariah_iso, 'Daily')}
+      </div>
+      <div class="tp-trace-head">
+        <span>Recent Live Steps</span>
+        <span class="mono">${traces.length} logged</span>
+      </div>
+      <div class="tp-trace-list">${traceHtml}</div>
+      <div class="tp-foot">
+        <span>Read-only live telemetry</span>
+        <span>${aiStatus === 'active' ? 'On-device AI working' : 'On-device AI sleeps when idle'}</span>
+      </div>`;
+  }
+
+  function openTelemetryPopover() {
+    if (telemetryPopover.open) {
+      closeTelemetryPopover(true);
+      return;
+    }
+    closeActiveDropdown(false);
+    closeNotifDropdown(false);
+    const btn = $('#liveHeartbeatBtn');
+    const shell = $('#appShell');
+    if (!btn || !shell) return;
+    const shellRect = shell.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+
+    const pop = document.createElement('div');
+    pop.className = 'telemetry-popover';
+    pop.id = 'telemetryPopover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Live Engine Heartbeat');
+
+    const popW = Math.min(410, Math.max(280, shellRect.width - 24));
+    const rightOffset = Math.min(
+      Math.max(8, shellRect.right - btnRect.right),
+      Math.max(8, shellRect.width - popW - 8)
+    );
+    pop.style.top = `${btnRect.bottom - shellRect.top + 8}px`;
+    pop.style.right = `${rightOffset}px`;
+
+    telemetryPopover.el = pop;
+    telemetryPopover.open = true;
+    renderTelemetryPopoverContent();
+    dropdownPortal.appendChild(pop);
+    btn.setAttribute('aria-expanded', 'true');
+    requestAnimationFrame(() => pop.classList.add('visible'));
+  }
+
+  $('#liveHeartbeatBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openTelemetryPopover();
+  });
+
+  function buildOverviewPipelineHtml(lt, st) {
+    const t = lt || getLiveTelemetry(st);
+    const step = Number(t.active_pipeline_step || 0);
+    const ai = t.ai_activity || {};
+    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
+    const aiSub = aiStatus === 'active'
+      ? cleanText(ai.active_task || 'Refreshing brief')
+      : aiStatus === 'standby' ? 'Ready locally' : 'Quiet Sleep';
+    const shield = t.news_shield || {};
+    const newsSub = cleanText(shield.label || 'Calm · 0 shocks');
+    const prof = (st && st.profile) || {};
+    const paused = prof.bot_paused !== false;
+    const explore = isExploreMode(st);
+    const actionSub = explore ? 'Explore mode' : paused ? 'Paused safely' : '1x Spot ready';
+
+    const nodes = [
+      { idx: 1, name: 'Market & News', sub: newsSub },
+      { idx: 2, name: 'Shariah Gate', sub: 'Halal check' },
+      { idx: 3, name: 'Portfolio Engine', sub: 'Target weights' },
+      { idx: 4, name: 'On-Device AI', sub: aiSub },
+      { idx: 5, name: '1x Spot Action', sub: actionSub }
+    ];
+
+    const phaseLbl = cleanText(t.engine_phase_label || 'Monitoring');
+    const lastOutcome = cleanText(t.pipeline_last_outcome || 'Standing by for the next scheduled check.');
+    const countdownIso = (!explore && !paused && t.next_cycle_iso) ? t.next_cycle_iso : (t.next_sync_iso || '');
+    const countdownPrefix = (!explore && !paused && t.next_cycle_iso) ? 'Next check ' : 'Next sync ';
+
+    return `
+      <div class="live-pipe-wrap">
+        <div class="live-pipe-meta">
+          <span class="live-pipe-label">
+            <span class="hb-dot-wrap ${step > 0 ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${step > 0 ? 'is-pos' : 'is-info'}"></span></span>
+            <span>Live Decision Pipeline · ${esc(phaseLbl)}</span>
+          </span>
+          <div class="chip-bar">
+            ${countdownIso ? `<span class="live-kv-chip"><span>Schedule</span><strong class="mono" data-countdown-iso="${esc(countdownIso)}" data-countdown-prefix="${esc(countdownPrefix)}">${esc(countdownPrefix + fmtCountdown(countdownIso))}</strong></span>` : ''}
+            <span class="pill ${aiStatus === 'active' ? 'pill-info' : 'pill-neutral'}">On-Device AI: ${esc(cleanText(ai.status_label || 'Quiet Sleep'))}</span>
+          </div>
+        </div>
+        <div class="live-pipe-grid" role="list" aria-label="Live market-to-decision stages">
+          ${nodes.map(n => {
+            const cls = step === n.idx ? 'is-active' : (step > 0 && n.idx < step) ? 'is-done' : '';
+            return `
+              <div class="live-pipe-node ${cls}" role="listitem">
+                <div class="live-pipe-step-row">
+                  <span class="live-pipe-idx">0${n.idx}</span>
+                  ${step === n.idx ? '<span class="hb-dot is-info" aria-hidden="true"></span>' : (step > 0 && n.idx < step) ? '<span class="hb-dot is-pos" aria-hidden="true"></span>' : ''}
+                </div>
+                <div class="live-pipe-name">${esc(n.name)}</div>
+                <div class="live-pipe-sub" title="${esc(n.sub)}">${esc(n.sub)}</div>
+              </div>`;
+          }).join('')}
+        </div>
+        <div class="live-pipe-outcome">
+          <span>${esc(lastOutcome)}</span>
+          ${t.last_cycle_iso ? `<span class="card-meta mono">Last cycle ${esc(fmtLocalTime(t.last_cycle_iso))}</span>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function renderCoinPostureCellHtml(posture) {
+    if (!posture) {
+      return `
+        <div class="posture-cell">
+          <div class="posture-top"><span class="pill pill-neutral">Watching</span></div>
+          <div class="posture-why">Awaiting next cycle score</div>
+        </div>`;
+    }
+    const status = String(posture.status || 'watching').toLowerCase();
+    let pillCls = 'pill-neutral';
+    let barCls = 'neutral';
+    if (status === 'holding' || status === 'ready_buy' || status === 'buying') {
+      pillCls = 'pill-pos';
+      barCls = 'pos';
+    } else if (status === 'trimming' || status === 'focused_elsewhere' || status === 'below_hurdle') {
+      pillCls = 'pill-warn';
+      barCls = 'warn';
+    } else if (status === 'blocked_shariah' || status === 'blocked') {
+      pillCls = 'pill-neg';
+      barCls = 'neg';
+    } else if (status === 'watching') {
+      pillCls = 'pill-info';
+      barCls = 'info';
+    }
+    const conv = Math.max(4, Math.min(100, Math.round(Number(posture.conviction_pct || 0))));
+    const scale = (conv / 100).toFixed(3);
+    const lbl = cleanText(posture.posture_label || humanizeLabel(status));
+    const reason = cleanText(posture.reason || '');
+    return `
+      <div class="posture-cell">
+        <div class="posture-top">
+          <span class="pill ${pillCls}">${esc(lbl)}</span>
+          <span class="card-meta mono">${conv}%</span>
+        </div>
+        <div class="posture-meter" aria-hidden="true"><div class="posture-meter-fill ${barCls}" style="transform:scaleX(${scale});"></div></div>
+        ${reason ? `<div class="posture-why" title="${esc(reason)}">${esc(reason)}</div>` : ''}
+      </div>`;
+  }
+
+  function renderScreeningLiveBar() {
+    const slot = $('#screeningLiveBarSlot');
+    if (!slot || !app.state) return;
+    const lt = getLiveTelemetry(app.state);
+    const scanning = String(lt.engine_phase || '').toLowerCase() === 'screening_shariah';
+    const tokens = (app.audit && Array.isArray(app.audit.tokens)) ? app.audit.tokens : [];
+    const greenN = tokens.filter(t => t.consensus === 'GREEN').length;
+    const amberN = tokens.filter(t => t.consensus === 'AMBER').length;
+    const redN = tokens.filter(t => t.consensus === 'RED').length;
+    const lastIso = (app.audit && app.audit.last_audit_iso) || '';
+    const nextIso = lt.next_shariah_iso || (app.audit && app.audit.next_audit_iso) || '';
+
+    slot.innerHTML = `
+      <div class="live-gate-strip">
+        <div class="live-gate-left">
+          <span class="hb-dot-wrap ${scanning ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${scanning ? 'is-info' : 'is-pos'}"></span></span>
+          <div class="live-gate-copy">
+            <div class="live-gate-title">
+              <span>Live Pre-Trade Shariah Shield</span>
+              <span class="pill ${scanning ? 'pill-info' : 'pill-pos'}">${scanning ? 'Verifying Sources Now' : '100% Enforced'}</span>
+            </div>
+            <div class="live-gate-sub">${lastIso ? `Last verified ${esc(fmtLocalTime(lastIso))}` : 'Checking SC Malaysia SAC, SharifBot, and curated 1x Spot rules before every buy.'}</div>
+          </div>
+        </div>
+        <div class="live-gate-metrics">
+          <span class="live-kv-chip"><span>Compliant</span><strong>${greenN}</strong></span>
+          <span class="live-kv-chip"><span>Review</span><strong>${amberN}</strong></span>
+          <span class="live-kv-chip"><span>Hard-Blocked</span><strong>${redN}</strong></span>
+          ${nextIso ? `<span class="live-kv-chip"><span>Next Check</span><strong class="mono" data-countdown-iso="${esc(nextIso)}">${esc(fmtCountdown(nextIso))}</strong></span>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function renderActivityLiveStrip() {
+    const slot = $('#activityLiveStripSlot');
+    if (!slot || !app.state) return;
+    const lt = getLiveTelemetry(app.state);
+    const decs = Array.isArray(app.state.decisions) ? app.state.decisions : [];
+    let guards = 0;
+    let vetoes = 0;
+    let stands = 0;
+    let trades = 0;
+    for (let i = 0; i < decs.length; i++) {
+      const act = String(decs[i].action || '').toUpperCase();
+      if (act === 'VETOED') vetoes++;
+      else if (act === 'STAND_DOWN') stands++;
+      else if (act === 'BUY' || act === 'SELL' || act === 'EXECUTED' || act === 'REBALANCE') trades++;
+      else guards++;
+    }
+    const step = Number(lt.active_pipeline_step || 0);
+    const nextIso = lt.next_cycle_iso || lt.next_sync_iso || '';
+
+    slot.innerHTML = `
+      <div class="live-gate-strip">
+        <div class="live-gate-left">
+          <span class="hb-dot-wrap ${step > 0 ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${step > 0 ? 'is-pos' : 'is-info'}"></span></span>
+          <div class="live-gate-copy">
+            <div class="live-gate-title">
+              <span>Live Cycle Monitor</span>
+              <span class="pill ${step > 0 ? 'pill-pos' : 'pill-neutral'}">${esc(cleanText(lt.engine_phase_label || 'Monitoring'))}</span>
+            </div>
+            <div class="live-gate-sub">${esc(cleanText(lt.pipeline_last_outcome || 'Every decision below shows exactly what Aras Core saw and why it acted or stood down.'))}</div>
+          </div>
+        </div>
+        <div class="live-gate-metrics">
+          <span class="live-kv-chip"><span>Executed</span><strong>${trades}</strong></span>
+          <span class="live-kv-chip"><span>Guards</span><strong>${guards}</strong></span>
+          <span class="live-kv-chip"><span>Stand Down</span><strong>${stands}</strong></span>
+          <span class="live-kv-chip"><span>Blocked</span><strong>${vetoes}</strong></span>
+          ${nextIso ? `<span class="live-kv-chip"><span>Next Check</span><strong class="mono" data-countdown-iso="${esc(nextIso)}">${esc(fmtCountdown(nextIso))}</strong></span>` : ''}
+        </div>
+      </div>`;
+  }
+
+  function renderNewsShieldBar() {
+    const slot = $('#newsShieldSlot');
+    if (!slot || !app.state) return;
+    const lt = getLiveTelemetry(app.state);
+    const shield = lt.news_shield || {};
+    const ai = lt.ai_activity || {};
+    const posture = String(shield.posture || 'calm').toLowerCase();
+    const toneCls = posture === 'protective' ? 'tone-neg' : posture === 'caution' ? 'tone-warn' : '';
+    const pillCls = posture === 'protective' ? 'pill-neg' : posture === 'caution' ? 'pill-warn' : 'pill-pos';
+    const dotCls = posture === 'protective' ? 'is-neg' : posture === 'caution' ? 'is-warn' : 'is-pos';
+    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
+    const capPct = shield.exposure_cap_pct != null ? Number(shield.exposure_cap_pct) : null;
+    const headline = cleanText(shield.top_headline || '');
+
+    slot.innerHTML = `
+      <div class="live-gate-strip ${toneCls}">
+        <div class="live-gate-left">
+          <span class="hb-dot-wrap ${posture !== 'calm' ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${dotCls}"></span></span>
+          <div class="live-gate-copy">
+            <div class="live-gate-title">
+              <span>Live News Reflex Shield</span>
+              <span class="pill ${pillCls}">${esc(cleanText(shield.label || 'Calm · 0 active shocks'))}</span>
+            </div>
+            <div class="live-gate-sub">${headline ? `Active alert: ${esc(headline)}` : 'Headlines are filtered for untrusted content and scored locally before affecting exposure.'}</div>
+          </div>
+        </div>
+        <div class="live-gate-metrics">
+          ${capPct != null && Number.isFinite(capPct) ? `<span class="live-kv-chip"><span>Exposure Cap</span><strong>${capPct.toFixed(0)}%</strong></span>` : '<span class="live-kv-chip"><span>Exposure Cap</span><strong>None</strong></span>'}
+          <span class="live-kv-chip"><span>Scored</span><strong>${Number(shield.total_scored_count || 0)}</strong></span>
+          ${shield.decays_at_iso ? `<span class="live-kv-chip"><span>Decays In</span><strong class="mono" data-countdown-iso="${esc(shield.decays_at_iso)}">${esc(fmtCountdown(shield.decays_at_iso))}</strong></span>` : ''}
+          <span class="pill ${aiStatus === 'active' ? 'pill-info' : 'pill-neutral'}">AI Triage: ${esc(cleanText(ai.status_label || 'Quiet Sleep'))}</span>
+        </div>
+      </div>`;
+  }
+
+  function renderStatementLiveSplit() {
+    const slot = $('#stmtLiveSplitSlot');
+    if (!slot || !app.state) return;
+    const st = app.state;
+    const lt = getLiveTelemetry(st);
+    const disc = Math.abs(Number(st.reconciliation_discrepancy_subfils || 0));
+    const cap = Math.max(0, Number(st.trading_capital_subfils || 0));
+    const pnl = Number(st.trading_pnl_subfils || 0);
+    const out = Math.max(0, Number(st.card_personal_outflows_subfils || 0));
+    const totalMag = Math.max(1, cap + Math.abs(pnl) + out);
+    const capPct = Math.max(cap > 0 ? 6 : 0, Math.round((cap / totalMag) * 100));
+    const pnlPct = Math.max(Math.abs(pnl) > 0 ? 4 : 0, Math.round((Math.abs(pnl) / totalMag) * 100));
+    const outPct = Math.max(out > 0 ? 4 : 0, Math.round((out / totalMag) * 100));
+
+    slot.innerHTML = `
+      <div class="live-gate-strip ${disc > 0 ? 'tone-warn' : ''}">
+        <div class="two-layer-wrap">
+          <div class="row-between">
+            <div class="live-gate-title">
+              <span class="hb-dot ${disc === 0 ? 'is-pos' : 'is-warn'}" aria-hidden="true"></span>
+              <span>Live Ledger Reconciliation</span>
+              <span class="pill ${disc === 0 ? 'pill-pos' : 'pill-warn'}">${disc === 0 ? 'Verified · Exact Match' : `Review Discrepancy (${fmtSubfils(disc)})`}</span>
+            </div>
+            <div class="live-gate-metrics">
+              ${lt.next_sync_iso ? `<span class="live-kv-chip"><span>Next Sync</span><strong class="mono" data-countdown-iso="${esc(lt.next_sync_iso)}">${esc(fmtCountdown(lt.next_sync_iso))}</strong></span>` : ''}
+            </div>
+          </div>
+          <div class="two-layer-bar" aria-label="Two-layer separation between Spot trading capital, pure Spot profit, and personal outflows">
+            ${cap > 0 ? `<div class="two-layer-spot" style="flex:${capPct} 0 0;" title="Net Spot Capital"></div>` : ''}
+            ${Math.abs(pnl) > 0 ? `<div class="${pnl >= 0 ? 'two-layer-pnl-pos' : 'two-layer-pnl-neg'}" style="flex:${pnlPct} 0 0;" title="Pure Spot P&L"></div>` : ''}
+            ${out > 0 ? `<div class="two-layer-outflow" style="flex:${outPct} 0 0;" title="Personal Outflows"></div>` : ''}
+          </div>
+          <div class="slot-legend">
+            <span class="slot-legend-item"><span class="slot-swatch seg-1"></span><span>Spot Capital: <strong class="blur-sensitive">${esc(fmtSubfils(cap))}</strong></span></span>
+            <span class="slot-legend-item"><span class="slot-swatch ${pnl >= 0 ? 'seg-0' : 'seg-3'}"></span><span>Pure Spot P&amp;L: <strong class="blur-sensitive">${pnl > 0 ? '+' : ''}${esc(fmtSubfils(pnl))}</strong></span></span>
+            <span class="slot-legend-item"><span class="slot-swatch seg-3"></span><span>Personal Outflows (Excluded): <strong class="blur-sensitive">${esc(fmtSubfils(out))}</strong></span></span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderAccountAiPowerCard() {
+    const slot = $('#accAiPowerSlot');
+    if (!slot || !app.state) return;
+    const lt = getLiveTelemetry(app.state);
+    const ai = lt.ai_activity || {};
+    const status = String(ai.status || 'sleeping').toLowerCase();
+    const isActive = status === 'active';
+    const pillCls = isActive ? 'pill-info' : status === 'standby' ? 'pill-pos' : 'pill-neutral';
+    const statusLbl = cleanText(ai.status_label || (isActive ? 'Active' : status === 'standby' ? 'Ready' : 'Quiet Sleep'));
+    const lastTask = cleanText(isActive ? (ai.active_task || 'Generating brief') : (ai.last_task || 'Sleeping quietly until needed'));
+    const lastTime = ai.last_active_iso ? fmtLocalTime(ai.last_active_iso) : 'Idle since launch';
+    const wakes = Number(ai.total_wakes || 0);
+    const durMs = Number(ai.last_duration_ms || 0);
+    const durStr = durMs > 0 ? (durMs >= 1000 ? `${(durMs / 1000).toFixed(1)}s` : `${durMs} ms`) : 'On demand';
+    const rssMb = Number(ai.rss_mb || 0);
+    const memNote = rssMb > 0 ? `${Math.round(rssMb)} MB local memory` : 'Low idle footprint';
+
+    slot.innerHTML = `
+      <div class="ai-power-card" aria-label="On-Device AI Power and Sleep Status">
+        <div class="row-between">
+          <div class="live-gate-title">
+            <span class="hb-dot-wrap ${isActive ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${isActive ? 'is-info' : 'is-pos'}"></span></span>
+            <span>On-Device AI Power State</span>
+          </div>
+          <span class="pill ${pillCls}">${esc(statusLbl)}</span>
+        </div>
+        <div class="card-meta">${isActive ? 'Working privately on your device right now.' : 'Sleeps automatically when idle to save battery and RAM, waking only when a real brief or headline check needs it.'}</div>
+        <div class="ai-power-grid">
+          <div class="ai-power-cell">
+            <span class="tp-sched-k">${isActive ? 'Current Task' : 'Last Activity'}</span>
+            <span class="tp-sched-v">${esc(lastTask)}</span>
+            <span class="aras-core-kpi-sub mono">${esc(lastTime)}</span>
+          </div>
+          <div class="ai-power-cell">
+            <span class="tp-sched-k">Session Wakes</span>
+            <span class="tp-sched-v mono">${wakes}</span>
+            <span class="aras-core-kpi-sub">Last run: ${esc(durStr)}</span>
+          </div>
+          <div class="ai-power-cell">
+            <span class="tp-sched-k">Local Footprint</span>
+            <span class="tp-sched-v mono">${esc(memNote)}</span>
+            <span class="aras-core-kpi-sub">Zero cloud prompts</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function updateLiveTelemetryInPlace() {
+    renderLiveHeartbeatPill();
+    if (telemetryPopover.open) renderTelemetryPopoverContent();
+    const pipeHost = $('#overviewLivePipeHost');
+    if (pipeHost && app.state) {
+      pipeHost.innerHTML = buildOverviewPipelineHtml(getLiveTelemetry(app.state), app.state);
+    }
+    if (app.activePage === 'screening') renderScreeningLiveBar();
+    if (app.activePage === 'activity') renderActivityLiveStrip();
+    if (app.activePage === 'news') renderNewsShieldBar();
+    if (app.activePage === 'account') renderAccountAiPowerCard();
+  }
+
   document.addEventListener('pointerdown', (e) => {
     if (activeDropdown.host && !e.target.closest('.cselect-menu') && !e.target.closest('.cselect-trigger')) {
       closeActiveDropdown(false);
     }
     if (notifPopover.open && !e.target.closest('.notif-dropdown') && !e.target.closest('#notifBellBtn')) {
       closeNotifDropdown(false);
+    }
+    if (telemetryPopover.open && !e.target.closest('.telemetry-popover') && !e.target.closest('#liveHeartbeatBtn')) {
+      closeTelemetryPopover(false);
     }
   });
 
@@ -7702,6 +8940,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   $('#mainScroll').addEventListener('scroll', () => {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
+    closeTelemetryPopover(false);
   }, { passive: true });
 
   // Initialize static custom dropdowns across News Radar, Account, and Modals
@@ -8287,6 +9526,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function switchPage(page) {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
+    closeTelemetryPopover(false);
     app.activePage = page;
     $$('.page-section').forEach(s => s.classList.toggle('active', s.id === `page-${page}`));
     $$('.nav-btn, .account-btn').forEach(b => b.classList.toggle('active', b.dataset.page === page));
@@ -8327,6 +9567,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function openModal(id) {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
+    closeTelemetryPopover(false);
     $$('.modal-backdrop.open').forEach(m => {
       if (m.id !== id) m.classList.remove('open');
     });
@@ -8336,6 +9577,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   function closeModal(id) {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
+    closeTelemetryPopover(false);
     if (id === 'execSafetyModal' && typeof cancelSafetyHold === 'function') cancelSafetyHold();
     const el = document.getElementById(id);
     if (el) el.classList.remove('open');
@@ -8361,6 +9603,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
         e.preventDefault();
         e.stopPropagation();
         closeNotifDropdown(true);
+        return;
+      }
+      if (telemetryPopover.open) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeTelemetryPopover(true);
         return;
       }
       $$('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
@@ -8997,6 +10245,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       return;
     }
     closeActiveDropdown(false);
+    closeTelemetryPopover(false);
     const btn = $('#notifBellBtn');
     const shell = $('#appShell');
     if (!btn || !shell) return;
@@ -9084,6 +10333,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
 
     renderNotificationBadge();
     if (notifPopover.open) renderNotifDropdownContent();
+    renderLiveHeartbeatPill();
+    if (telemetryPopover.open) renderTelemetryPopoverContent();
   }
 
   // Double-Verification Safety Gate (Checkbox + 1.5s continuous press-and-hold)
@@ -9849,6 +11100,9 @@ html[data-theme="light"] .mismatch-prompt-banner {
               <button type="button" class="btn btn-sm ${app.posFilter !== 'compliant' ? 'btn-primary' : ''}" data-pos-filter="all">All (${activePositions.length})</button>
             </div>`
           : '';
+        const postureMap = new Map(
+          ((getLiveTelemetry(st).coin_postures) || []).map(cp => [String(cp.symbol || '').toUpperCase(), cp])
+        );
         const activePosBody = shownPos.length > 0
           ? `<div class="table-wrap">
               <table class="data-table">
@@ -9856,6 +11110,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   <tr>
                     <th>Asset</th>
                     <th>Shariah</th>
+                    <th>Engine Posture</th>
                     <th class="text-right">Quantity</th>
                     <th class="text-right">Live Value</th>
                     <th class="text-right">Allocation</th>
@@ -9870,10 +11125,12 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   const pillLbl = p.halal_status === 'GREEN' ? '1x Halal' : humanizeLabel(p.halal_status);
                   const allocStr = p.allocation_pct != null ? `${p.allocation_pct.toFixed(1)}%` : '--';
                   const pnlPctStr = p.unrealized_pnl_pct != null ? ` (${fmtPct(p.unrealized_pnl_pct)})` : '';
+                  const cp = postureMap.get(String(p.symbol || '').toUpperCase()) || null;
                   return `
                     <tr class="clickable" data-open-coin="${esc(p.symbol)}">
                       <td data-label="Asset"><div class="coin-cell">${coinIconSvg(p.symbol, 26)}<div class="coin-pair-meta"><strong>${esc(p.asset)}</strong><span class="card-meta">${esc(p.symbol)}</span></div></div></td>
                       <td data-label="Shariah"><span class="pill ${pillCls}">${esc(pillLbl)}</span></td>
+                      <td data-label="Engine Posture">${renderCoinPostureCellHtml(cp)}</td>
                       <td data-label="Quantity" class="text-right mono blur-sensitive">${esc(p.quantity_fmt)}</td>
                       <td data-label="Live Value" class="text-right mono blur-sensitive">${esc(fmtMoney(usdToDisplayNum(p.value_usd)))}</td>
                       <td data-label="Allocation" class="text-right mono">${esc(allocStr)}</td>
@@ -9904,6 +11161,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <thead>
                   <tr>
                     <th>Coin</th>
+                    <th>Engine Posture</th>
                     <th class="text-center">7d Trend</th>
                     <th class="text-right">Live Spot Price</th>
                     <th class="text-right">24h Change</th>
@@ -9914,9 +11172,11 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   sparkSymbolsToLoad.push(t.symbol);
                   const chg = Number(t.change_24h_pct || 0);
                   const hasPrice = t.price != null && Number.isFinite(Number(t.price)) && Number(t.price) > 0;
+                  const cp = postureMap.get(String(t.symbol || '').toUpperCase()) || null;
                   return `
                     <tr class="clickable" data-open-coin="${esc(t.symbol)}">
                       <td data-label="Coin"><div class="coin-cell">${coinIconSvg(t.symbol, 24)}<div class="coin-pair-meta"><strong>${esc(t.symbol.replace(/USDT$/, ''))}</strong><span class="card-meta">${esc(t.symbol)}</span></div></div></td>
+                      <td data-label="Engine Posture">${renderCoinPostureCellHtml(cp)}</td>
                       <td data-label="7d Trend" class="text-center"><span class="spark-cell" data-spark-sym="${esc(t.symbol)}" data-spark-chg="${chg}">${buildSparklineSvg(t.symbol, chg)}</span></td>
                       <td data-label="Spot Price" class="text-right mono">${hasPrice ? esc(fmtMoney(usdToDisplayNum(t.price))) : '--'}</td>
                       <td data-label="24h Change" class="text-right">${hasPrice ? renderDeltaBadge(chg) : '<span class="card-meta">--</span>'}</td>
@@ -10483,6 +11743,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       posture: ambScreen.state_posture,
       updatedIso: ambScreen.updated_iso
     });
+    renderScreeningLiveBar();
 
     if ($('#cycleCardTitle')) {
       $('#cycleCardTitle').textContent = aiMode === 'autonomous' ? 'Pinned Coins & Active Cycle' : 'In Your Cycle';
@@ -10688,6 +11949,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       posture: ambAct.state_posture,
       updatedIso: ambAct.updated_iso
     });
+    renderActivityLiveStrip();
     const decisions = app.state.decisions || [];
     const list = $('#decisionsList');
     if (!decisions.length) {
@@ -10757,6 +12019,20 @@ html[data-theme="light"] .mismatch-prompt-banner {
         <span class="pill pill-pos">${esc(humanizeLabel(d.action))}</span>
         <span class="pill pill-info">${esc(humanizeLabel(d.veto_code))}</span>
         <span class="card-meta mono">${esc(fmtLocalTime(d.ts_iso))}</span>
+      </div>
+      <div class="causal-rail" aria-label="Decision causal steps">
+        <div class="causal-step">
+          <span class="causal-step-k">1. Observed</span>
+          <span class="causal-step-v">${esc(d.symbol || 'Portfolio')}</span>
+        </div>
+        <div class="causal-step">
+          <span class="causal-step-k">2. Rule / Gate</span>
+          <span class="causal-step-v">${esc(humanizeLabel(d.veto_code || 'Checked'))}</span>
+        </div>
+        <div class="causal-step">
+          <span class="causal-step-k">3. Outcome</span>
+          <span class="causal-step-v">${esc(humanizeLabel(d.action || 'Logged'))}</span>
+        </div>
       </div>
       <div class="card card-compact">
         <div class="stat-label">Why Aras acted or stood down</div>
@@ -11007,6 +12283,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                       <th>Coin</th>
                       <th class="num">Current Weight</th>
                       <th class="num">Target Weight</th>
+                      <th class="num">Executable</th>
                       <th>Action</th>
                       <th>Plain-English Reason</th>
                     </tr>
@@ -11016,6 +12293,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                       const sym = String(d.symbol || '').replace(/USDT$/, '');
                       const curW = (Number(d.current_weight || 0) * 100).toFixed(1);
                       const tgtW = (Number(d.raw_target_weight || 0) * 100).toFixed(1);
+                      const execW = (Number(d.executable_weight ?? d.raw_target_weight ?? 0) * 100).toFixed(1);
                       const delta = Number(d.trade_delta || 0);
                       let actionLbl = 'Hold';
                       let actionCls = 'pill-neutral';
@@ -11034,6 +12312,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
                           <td data-label="Coin"><strong>${esc(sym || 'Spot')}</strong></td>
                           <td data-label="Current Weight" class="num mono">${curW}%</td>
                           <td data-label="Target Weight" class="num mono">${tgtW}%</td>
+                          <td data-label="Executable" class="num mono">${execW}%</td>
                           <td data-label="Action"><span class="pill ${actionCls}">${esc(actionLbl)}</span></td>
                           <td data-label="Plain-English Reason">${esc(cleanText(formatArasReason(d)))}</td>
                         </tr>`;
@@ -11042,6 +12321,94 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 </table>
               </div>`
             : '<div class="card-meta">Target coin weights populate automatically after your connected Binance account completes its first live market scan.</div>';
+
+          // Capital-Aware Slot Visualizer Bar (shows real executable coin weights + parked cash reserve)
+          const slotSegs = decisions
+            .map(d => ({
+              sym: String(d.symbol || '').replace(/USDT$/, ''),
+              pct: Math.max(0, Number(d.executable_weight ?? d.raw_target_weight ?? 0) * 100)
+            }))
+            .filter(x => x.pct >= 0.5)
+            .slice(0, 4);
+          const cashReservePct = alloc != null
+            ? Math.max(0, Math.min(100, Number(alloc.cash_weight || 0) * 100))
+            : Math.max(0, 100 - slotSegs.reduce((acc, s) => acc + s.pct, 0));
+          const slotBarHtml = (slotSegs.length || alloc)
+            ? `<div class="slot-bar-wrap">
+                <div class="slot-bar-track" aria-label="Capital-aware executable slot allocation">
+                  ${slotSegs.map((s, i) => `<div class="slot-bar-seg seg-${i % 4}" style="flex:${s.pct.toFixed(1)} 0 0;" title="${esc(s.sym)} ${s.pct.toFixed(1)}%"></div>`).join('')}
+                  ${cashReservePct > 0.4 ? `<div class="slot-bar-seg seg-cash" style="flex:${cashReservePct.toFixed(1)} 0 0;" title="Cash Reserve ${cashReservePct.toFixed(1)}%"></div>` : ''}
+                </div>
+                <div class="slot-legend">
+                  ${slotSegs.map((s, i) => `<span class="slot-legend-item"><span class="slot-swatch seg-${i % 4}"></span><span>${esc(s.sym)} <strong>${s.pct.toFixed(1)}%</strong></span></span>`).join('')}
+                  <span class="slot-legend-item"><span class="slot-swatch seg-cash"></span><span>Cash Reserve <strong>${cashReservePct.toFixed(1)}%</strong></span></span>
+                </div>
+              </div>`
+            : '';
+
+          // Open Prediction Receipts ("Learning Live" Queue) & 5-Judge Shadow Evolution Board
+          const lt = getLiveTelemetry(app.state);
+          const pendingEps = Array.isArray(lt.pending_episodes) ? lt.pending_episodes.slice(0, 6) : [];
+          const pendingHtml = pendingEps.length
+            ? `<div class="pred-queue-grid">${pendingEps.map(ep => {
+                const bps = Number(ep.pred_ret_bps || 0);
+                const movePct = (bps / 100).toFixed(2);
+                const sign = bps > 0 ? '+' : '';
+                const tone = bps > 5 ? 'pill-pos' : bps < -5 ? 'pill-neg' : 'pill-neutral';
+                return `
+                  <div class="pred-card">
+                    <div class="pred-card-head">
+                      <strong>${esc(String(ep.symbol || '').replace(/USDT$/, ''))}</strong>
+                      <span class="pill ${tone}">${sign}${movePct}% (${esc(cleanText(ep.horizon_label || '4h'))})</span>
+                    </div>
+                    <div class="pred-card-meta">
+                      <span>${esc(cleanText(ep.action_label || 'Monitored'))}</span>
+                      <span>${esc(formatArasRegime(ep.regime_label))}</span>
+                    </div>
+                    <div class="pred-card-meta">
+                      <span>Grades in</span>
+                      <strong class="mono"${ep.due_iso ? ` data-countdown-iso="${esc(ep.due_iso)}"` : ''}>${esc(ep.due_iso ? fmtCountdown(ep.due_iso) : 'Pending')}</strong>
+                    </div>
+                  </div>`;
+              }).join('')}</div>`
+            : '<div class="card-meta">No open prediction receipts yet. As Aras Core evaluates live markets, open forecasts appear here with live grading countdowns until verified against real market moves.</div>';
+
+          const board = lt.evolution_board || null;
+          const judgesList = [
+            { name: 'Out-of-Sample Beat', ok: board ? Boolean(board.oos_beat) : null },
+            { name: 'Skill vs. BTC', ok: board ? Boolean(board.skill_alpha_pass) : null },
+            { name: 'Null Control', ok: board ? Boolean(board.null_control_pass) : null },
+            { name: 'Cross-Coin Check', ok: board ? Boolean(board.cross_pair_pass) : null },
+            { name: 'Stability Check', ok: board ? Boolean(board.representation_pass) : null }
+          ];
+          const judgeBoardHtml = `
+            <div class="jepa-subcard">
+              <div class="row-between">
+                <div>
+                  <span class="stat-label">5-Judge Shadow Evolution Gate</span>
+                  <div class="card-meta">${board ? esc(cleanText(board.summary || 'Candidate upgrades must beat all 5 verification checks before promotion.')) : 'Candidate upgrades must pass all 5 out-of-sample checks before promotion.'}</div>
+                </div>
+                <div class="chip-bar">
+                  ${board ? `<span class="pill ${board.promoted ? 'pill-pos' : 'pill-neutral'}">${board.judges_passed}/${board.judges_total} Judges Passed</span>` : '<span class="pill pill-neutral">Awaiting First Audit</span>'}
+                  ${lt.next_jepa_evolve_iso ? `<span class="live-kv-chip"><span>Next Audit</span><strong class="mono" data-countdown-iso="${esc(lt.next_jepa_evolve_iso)}">${esc(fmtCountdown(lt.next_jepa_evolve_iso))}</strong></span>` : ''}
+                </div>
+              </div>
+              <div class="judge-grid">
+                ${judgesList.map(j => {
+                  const cls = j.ok === true ? 'pass' : j.ok === false ? 'fail' : '';
+                  const txt = j.ok === true ? 'Passed' : j.ok === false ? 'Held Back' : 'Standby';
+                  return `
+                    <div class="judge-card ${cls}">
+                      <span class="judge-name">${esc(j.name)}</span>
+                      <span class="judge-state">${esc(txt)}</span>
+                    </div>`;
+                }).join('')}
+              </div>
+              ${board && board.focus_weakness ? `<div class="card-meta">Current Focus: <strong>${esc(cleanText(board.focus_weakness))}</strong>${board.ts_iso ? ` · Checked ${esc(fmtLocalTime(board.ts_iso))}` : ''}</div>` : ''}
+            </div>`;
+
+          const crashScale = Math.max(0.03, Math.min(1, crashRiskPct / 100)).toFixed(3);
+          const crashFillCls = crashRiskPct >= 50 ? 'neg' : crashRiskPct >= 28 ? 'warn' : '';
 
           const weaknessHtml = weaknesses.length
             ? `<div class="aras-core-list">${weaknesses.map(w => {
@@ -11101,7 +12468,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
                 <div class="aras-core-kpi-cell">
                   <span class="aras-core-kpi-k">Market Crash Risk</span>
                   <span class="aras-core-kpi-v ${crashRiskPct >= 50 ? 'neg' : crashRiskPct <= 25 ? 'pos' : ''}">${crashRiskPct.toFixed(1)}%</span>
-                  <span class="aras-core-kpi-sub">Smoothed downside risk</span>
+                  <div class="crash-shield-bar" aria-hidden="true"><div class="crash-shield-fill ${crashFillCls}" style="transform:scaleX(${crashScale});"></div></div>
+                  <span class="aras-core-kpi-sub">Storm cash shield meter</span>
                 </div>
                 <div class="aras-core-kpi-cell">
                   <span class="aras-core-kpi-k">Active Market Regime</span>
@@ -11120,8 +12488,17 @@ html[data-theme="light"] .mismatch-prompt-banner {
                   <span class="stat-label">Target Allocation Plan</span>
                   ${alloc ? `<span class="pill pill-neutral">Cash Reserve ${(Number(alloc.cash_weight || 0) * 100).toFixed(1)}%</span>` : ''}
                 </div>
+                ${slotBarHtml}
                 ${allocRowsHtml}
               </div>
+              <div class="jepa-subcard">
+                <div class="row-between">
+                  <span class="stat-label">Open Prediction Receipts (Learning Live)</span>
+                  <span class="pill ${pendingEps.length ? 'pill-info' : 'pill-neutral'}">${pendingEps.length} open</span>
+                </div>
+                ${pendingHtml}
+              </div>
+              ${judgeBoardHtml}
               <div class="jepa-two-col">
                 <div class="jepa-subcard">
                   <span class="stat-label">Weakness Map</span>
@@ -11266,6 +12643,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
         posture: ambNews.state_posture,
         updatedIso: ambNews.updated_iso
       });
+      renderNewsShieldBar();
     }
     if (!app.news) return;
     const cfg = app.news.config || {};
@@ -11372,6 +12750,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       posture: ambStmt.state_posture,
       updatedIso: ambStmt.updated_iso
     });
+    renderStatementLiveSplit();
 
     $('#stmtCapitalVal').textContent = fmtSubfils(st.trading_capital_subfils);
     const pnlEl = $('#stmtPnlVal');
@@ -11883,6 +13262,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       cmmPill.textContent = active ? 'Aras AI + Aras Core Ready' : 'Aras Core Standby';
     }
     renderMinimalAiStatusSlot($('#accAiSetupSlot'), ms, 'acc');
+    renderAccountAiPowerCard();
     if (ms && ms.downloading) ensureModelDownloadPolling();
 
     const mems = app.state.user_memories || [];
@@ -11934,7 +13314,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
       if (inp) inp.value = '';
       if (app.state) app.state.user_memories = res.memories || [];
       renderAiSetupAndMemory();
-      showToast('Preference saved for Aras AI', 'pos');
+      showToast('Saved to Aras AI memory · Active on next brief', 'pos');
     } catch (e) {
       showToast(e.message, 'neg');
     }
@@ -14753,6 +16133,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
     renderScreening();
     renderActivity();
     renderPerformance();
+    renderNewsShieldBar();
     renderStatement();
     populateAccountForms();
   }
@@ -14791,7 +16172,26 @@ html[data-theme="light"] .mismatch-prompt-banner {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === 'state_changed' || msg.type === 'state_updated' || msg.type === 'layout_changed' || msg.type === 'compliance_flip' || msg.type === 'notifications_changed' || msg.type === 'balance_mismatch') {
+          if (msg.type === 'telemetry') {
+            if (app.state) {
+              const cur = app.state.live_telemetry && typeof app.state.live_telemetry === 'object'
+                ? app.state.live_telemetry
+                : {};
+              app.state.live_telemetry = {
+                ...cur,
+                seq: msg.seq ?? cur.seq,
+                updated_iso: msg.updated_iso || cur.updated_iso,
+                engine_phase: msg.engine_phase || cur.engine_phase,
+                engine_phase_label: msg.engine_phase_label || cur.engine_phase_label,
+                engine_phase_detail: msg.engine_phase_detail ?? cur.engine_phase_detail,
+                active_pipeline_step: msg.active_pipeline_step ?? cur.active_pipeline_step,
+                pipeline_last_outcome: msg.pipeline_last_outcome || cur.pipeline_last_outcome,
+                ai_activity: msg.ai_activity ? { ...(cur.ai_activity || {}), ...msg.ai_activity } : cur.ai_activity,
+                recent_trace: Array.isArray(msg.recent_trace) ? msg.recent_trace : cur.recent_trace
+              };
+              updateLiveTelemetryInPlace();
+            }
+          } else if (msg.type === 'state_changed' || msg.type === 'state_updated' || msg.type === 'layout_changed' || msg.type === 'compliance_flip' || msg.type === 'notifications_changed' || msg.type === 'balance_mismatch') {
             const needBrief = msg.reason === 'profile_update' || msg.reason === 'testnet_cycle';
             scheduleWsStateRefresh(needBrief);
           } else if (msg.type === 'aras_proactive_note' && msg.content) {
@@ -14810,6 +16210,7 @@ html[data-theme="light"] .mismatch-prompt-banner {
   window.addEventListener('resize', () => {
     closeActiveDropdown(false);
     closeNotifDropdown(false);
+    closeTelemetryPopover(false);
     syncAllSliders();
     if (app.activePage === 'performance') drawPerformanceChart();
     if ($('#coinModal').classList.contains('open')) drawCoinChart();
@@ -14820,6 +16221,8 @@ html[data-theme="light"] .mismatch-prompt-banner {
       loadTickers();
     }
   }, 45000);
+
+  setInterval(tickLiveCountdowns, 1000);
 
   // Boot
   syncTokenizedLinks();

@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "sbta-app"
-version = "3.3.2"
+version = "3.4.0"
 dependencies = [
  "aes-gcm",
  "axum",

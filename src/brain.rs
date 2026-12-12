@@ -46,11 +46,11 @@ use crate::vault::VaultManager;
 use chrono::{Local, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UiContextHint {
@@ -279,6 +279,299 @@ pub struct ArasCoinBrief {
     pub risk_watch: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTraceItem {
+    pub seq: u64,
+    pub ts_iso: String,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoinLivePosture {
+    pub symbol: String,
+    pub asset: String,
+    pub status: String,
+    pub posture_label: String,
+    pub current_weight_pct: f64,
+    pub raw_target_weight_pct: f64,
+    pub executable_weight_pct: f64,
+    pub conviction_pct: f64,
+    pub expected_24h_pct: f64,
+    pub drawdown_risk_pct: f64,
+    pub relative_strength_pct: f64,
+    pub shariah_status: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AiActivityState {
+    pub status: String,
+    pub status_label: String,
+    pub active_task: String,
+    pub last_task: String,
+    pub last_active_iso: String,
+    pub last_duration_ms: u64,
+    pub rss_mb: f64,
+    pub total_wakes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewsShieldSummary {
+    pub posture: String,
+    pub label: String,
+    pub active_shock_count: usize,
+    pub max_intensity: u8,
+    pub exposure_cap_pct: Option<f64>,
+    pub top_headline: String,
+    pub decays_at_iso: String,
+    pub total_scored_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PendingEpisodeView {
+    pub id: i64,
+    pub symbol: String,
+    pub action_label: String,
+    pub horizon_label: String,
+    pub pred_ret_bps: i64,
+    pub regime_label: String,
+    pub committed_iso: String,
+    pub due_iso: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvolutionJudgeBoard {
+    pub ts_iso: String,
+    pub generation: u64,
+    pub promoted: bool,
+    pub summary: String,
+    pub judges_passed: usize,
+    pub judges_total: usize,
+    pub oos_beat: bool,
+    pub skill_alpha_pass: bool,
+    pub null_control_pass: bool,
+    pub cross_pair_pass: bool,
+    pub representation_pass: bool,
+    pub focus_weakness: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTelemetrySnapshot {
+    pub seq: u64,
+    pub updated_iso: String,
+    pub engine_phase: String,
+    pub engine_phase_label: String,
+    pub engine_phase_detail: String,
+    pub active_pipeline_step: u8,
+    pub pipeline_last_outcome: String,
+    pub last_cycle_iso: String,
+    pub next_sync_iso: String,
+    pub next_cycle_iso: String,
+    pub next_jepa_evolve_iso: String,
+    pub next_shariah_iso: String,
+    pub ai_activity: AiActivityState,
+    pub news_shield: NewsShieldSummary,
+    pub coin_postures: Vec<CoinLivePosture>,
+    pub recent_trace: Vec<LiveTraceItem>,
+    pub pending_episodes: Vec<PendingEpisodeView>,
+    pub evolution_board: Option<EvolutionJudgeBoard>,
+}
+
+#[derive(Debug)]
+struct LiveTelemetryInner {
+    seq: u64,
+    updated_iso: String,
+    engine_phase: String,
+    engine_phase_label: String,
+    engine_phase_detail: String,
+    active_pipeline_step: u8,
+    pipeline_last_outcome: String,
+    ai_in_flight: bool,
+    ai_active_task: String,
+    ai_last_task: String,
+    ai_last_active_iso: String,
+    ai_last_active_instant: Option<Instant>,
+    ai_last_duration_ms: u64,
+    ai_total_wakes: u64,
+    news_shield: NewsShieldSummary,
+    coin_postures: Vec<CoinLivePosture>,
+    trace_seq: u64,
+    trace: VecDeque<LiveTraceItem>,
+    ws_tx: Option<broadcast::Sender<String>>,
+}
+
+impl Default for LiveTelemetryInner {
+    fn default() -> Self {
+        Self {
+            seq: 1,
+            updated_iso: Utc::now().to_rfc3339(),
+            engine_phase: "resting".to_string(),
+            engine_phase_label: "Monitoring".to_string(),
+            engine_phase_detail: "Waiting for next scheduled portfolio check.".to_string(),
+            active_pipeline_step: 0,
+            pipeline_last_outcome: "Ready for next portfolio evaluation.".to_string(),
+            ai_in_flight: false,
+            ai_active_task: String::new(),
+            ai_last_task: "Startup ready".to_string(),
+            ai_last_active_iso: String::new(),
+            ai_last_active_instant: None,
+            ai_last_duration_ms: 0,
+            ai_total_wakes: 0,
+            news_shield: NewsShieldSummary {
+                posture: "calm".to_string(),
+                label: "Calm · 0 active shocks".to_string(),
+                active_shock_count: 0,
+                max_intensity: 0,
+                exposure_cap_pct: None,
+                top_headline: String::new(),
+                decays_at_iso: String::new(),
+                total_scored_count: 0,
+            },
+            coin_postures: Vec::new(),
+            trace_seq: 0,
+            trace: VecDeque::with_capacity(28),
+            ws_tx: None,
+        }
+    }
+}
+
+struct AiTaskGuard {
+    telemetry: Arc<Mutex<LiveTelemetryInner>>,
+    task_label: String,
+    started_at: Instant,
+    completed_summary: Option<String>,
+}
+
+impl AiTaskGuard {
+    fn start(telemetry: Arc<Mutex<LiveTelemetryInner>>, task_label: &str) -> Self {
+        let now_iso = Utc::now().to_rfc3339();
+        let payload = if let Ok(mut g) = telemetry.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.updated_iso = now_iso.clone();
+            g.ai_in_flight = true;
+            g.ai_active_task = task_label.to_string();
+            g.ai_total_wakes = g.ai_total_wakes.saturating_add(1);
+            g.active_pipeline_step = 4;
+            g.engine_phase = "updating_briefs".to_string();
+            g.engine_phase_label = "On-Device AI Active".to_string();
+            g.engine_phase_detail = task_label.to_string();
+            push_trace_locked(&mut g, "ai", "On-device AI woke up", task_label, "active");
+            build_ws_telemetry_event(&g)
+        } else {
+            None
+        };
+        if let Some((tx, txt)) = payload {
+            let _ = tx.send(txt);
+        }
+        Self {
+            telemetry,
+            task_label: task_label.to_string(),
+            started_at: Instant::now(),
+            completed_summary: None,
+        }
+    }
+
+    fn set_summary(&mut self, summary: String) {
+        self.completed_summary = Some(summary);
+    }
+}
+
+impl Drop for AiTaskGuard {
+    fn drop(&mut self) {
+        let dur_ms = self.started_at.elapsed().as_millis() as u64;
+        let now_iso = Utc::now().to_rfc3339();
+        let detail = self
+            .completed_summary
+            .clone()
+            .unwrap_or_else(|| format!("{} ({:.1}s)", self.task_label, (dur_ms as f64) / 1000.0));
+        let payload = if let Ok(mut g) = self.telemetry.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.updated_iso = now_iso.clone();
+            g.ai_in_flight = false;
+            g.ai_active_task.clear();
+            g.ai_last_task = self.task_label.clone();
+            g.ai_last_active_iso = now_iso;
+            g.ai_last_active_instant = Some(Instant::now());
+            g.ai_last_duration_ms = dur_ms;
+            if g.engine_phase == "updating_briefs" {
+                g.engine_phase = "resting".to_string();
+                g.engine_phase_label = "Monitoring".to_string();
+                g.engine_phase_detail = detail.clone();
+                g.active_pipeline_step = 0;
+            }
+            push_trace_locked(&mut g, "ai", "On-device AI finished", &detail, "ok");
+            build_ws_telemetry_event(&g)
+        } else {
+            None
+        };
+        if let Some((tx, txt)) = payload {
+            let _ = tx.send(txt);
+        }
+    }
+}
+
+fn push_trace_locked(
+    g: &mut LiveTelemetryInner,
+    category: &str,
+    title: &str,
+    detail: &str,
+    outcome: &str,
+) {
+    g.trace_seq = g.trace_seq.saturating_add(1);
+    let item = LiveTraceItem {
+        seq: g.trace_seq,
+        ts_iso: Utc::now().to_rfc3339(),
+        category: category.to_string(),
+        title: title.to_string(),
+        detail: detail.to_string(),
+        outcome: outcome.to_string(),
+    };
+    g.trace.push_front(item);
+    while g.trace.len() > 24 {
+        g.trace.pop_back();
+    }
+}
+
+fn build_ws_telemetry_event(g: &LiveTelemetryInner) -> Option<(broadcast::Sender<String>, String)> {
+    let tx = g.ws_tx.as_ref()?.clone();
+    let ai_status = if g.ai_in_flight {
+        ("active", "Active")
+    } else if g
+        .ai_last_active_instant
+        .map(|inst| inst.elapsed() < Duration::from_secs(600))
+        .unwrap_or(false)
+    {
+        ("standby", "Ready")
+    } else {
+        ("sleeping", "Quiet Sleep")
+    };
+    let payload = serde_json::json!({
+        "type": "telemetry",
+        "seq": g.seq,
+        "updated_iso": g.updated_iso,
+        "engine_phase": g.engine_phase,
+        "engine_phase_label": g.engine_phase_label,
+        "engine_phase_detail": g.engine_phase_detail,
+        "active_pipeline_step": g.active_pipeline_step,
+        "pipeline_last_outcome": g.pipeline_last_outcome,
+        "ai_activity": {
+            "status": ai_status.0,
+            "status_label": ai_status.1,
+            "active_task": g.ai_active_task,
+            "last_task": g.ai_last_task,
+            "last_active_iso": g.ai_last_active_iso,
+            "last_duration_ms": g.ai_last_duration_ms,
+            "total_wakes": g.ai_total_wakes,
+        },
+        "recent_trace": g.trace.iter().take(12).cloned().collect::<Vec<_>>(),
+    });
+    let txt = serde_json::to_string(&payload).ok()?;
+    Some((tx, txt))
+}
+
 #[derive(Debug, Clone)]
 struct CachedAmbientPulse {
     pulse: ArasAmbientPulse,
@@ -325,6 +618,7 @@ pub struct BrainEngine {
     coin_brief_cache: Mutex<HashMap<String, (Instant, ArasCoinBrief)>>,
     live_ctx_seq: AtomicU64,
     live_ctx_tx: watch::Sender<Arc<LiveBrainContext>>,
+    telemetry: Arc<Mutex<LiveTelemetryInner>>,
 }
 
 impl BrainEngine {
@@ -361,7 +655,317 @@ impl BrainEngine {
             coin_brief_cache: Mutex::new(HashMap::new()),
             live_ctx_seq: AtomicU64::new(0),
             live_ctx_tx,
+            telemetry: Arc::new(Mutex::new(LiveTelemetryInner::default())),
         }
+    }
+
+    pub fn attach_ws_tx(&self, tx: broadcast::Sender<String>) {
+        if let Ok(mut g) = self.telemetry.lock() {
+            g.ws_tx = Some(tx);
+        }
+    }
+
+    pub fn emit_live_stage(
+        &self,
+        engine_phase: &str,
+        label: &str,
+        detail: &str,
+        pipeline_step: u8,
+    ) {
+        let payload = if let Ok(mut g) = self.telemetry.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.updated_iso = Utc::now().to_rfc3339();
+            g.engine_phase = engine_phase.to_string();
+            g.engine_phase_label = label.to_string();
+            g.engine_phase_detail = detail.to_string();
+            g.active_pipeline_step = pipeline_step;
+            build_ws_telemetry_event(&g)
+        } else {
+            None
+        };
+        if let Some((tx, txt)) = payload {
+            let _ = tx.send(txt);
+        }
+    }
+
+    pub fn finish_live_stage(&self, outcome_summary: &str, category: &str, title: &str, outcome: &str) {
+        let payload = if let Ok(mut g) = self.telemetry.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.updated_iso = Utc::now().to_rfc3339();
+            g.engine_phase = "resting".to_string();
+            g.engine_phase_label = "Monitoring".to_string();
+            g.engine_phase_detail = outcome_summary.to_string();
+            g.active_pipeline_step = 0;
+            if !outcome_summary.trim().is_empty() {
+                g.pipeline_last_outcome = outcome_summary.to_string();
+            }
+            push_trace_locked(&mut g, category, title, outcome_summary, outcome);
+            build_ws_telemetry_event(&g)
+        } else {
+            None
+        };
+        if let Some((tx, txt)) = payload {
+            let _ = tx.send(txt);
+        }
+    }
+
+    pub fn record_live_trace(&self, category: &str, title: &str, detail: &str, outcome: &str) {
+        let payload = if let Ok(mut g) = self.telemetry.lock() {
+            g.seq = g.seq.saturating_add(1);
+            g.updated_iso = Utc::now().to_rfc3339();
+            push_trace_locked(&mut g, category, title, detail, outcome);
+            build_ws_telemetry_event(&g)
+        } else {
+            None
+        };
+        if let Some((tx, txt)) = payload {
+            let _ = tx.send(txt);
+        }
+    }
+
+    pub fn update_coin_postures(&self, postures: Vec<CoinLivePosture>) {
+        if let Ok(mut g) = self.telemetry.lock() {
+            g.coin_postures = postures;
+        }
+    }
+
+    pub fn update_news_shield(&self, shield: NewsShieldSummary) {
+        if let Ok(mut g) = self.telemetry.lock() {
+            g.news_shield = shield;
+        }
+    }
+
+    pub fn live_telemetry_snapshot(
+        &self,
+        ledger: &LedgerDb,
+        profile: &UserProfile,
+        has_matching_key: bool,
+        harness_st: &HarnessStatus,
+        next_sync_in_sec: u64,
+    ) -> LiveTelemetrySnapshot {
+        let now = Utc::now();
+        let next_sync_iso = (now + chrono::Duration::seconds(next_sync_in_sec as i64)).to_rfc3339();
+        let last_cycle_iso = ledger.get_meta("engine_last_cycle_iso", "");
+        let next_cycle_iso = if !has_matching_key || profile.bot_paused || profile.ai_mode == "advisory" {
+            String::new()
+        } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_cycle_iso) {
+            let target = dt.with_timezone(&Utc) + chrono::Duration::seconds(600);
+            if target > now {
+                target.to_rfc3339()
+            } else {
+                (now + chrono::Duration::seconds(30)).to_rfc3339()
+            }
+        } else {
+            (now + chrono::Duration::seconds(60)).to_rfc3339()
+        };
+
+        let last_jepa_iso = ledger.get_meta("jepa_last_evolve_iso", "");
+        let next_jepa_evolve_iso = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_jepa_iso) {
+            let target = dt.with_timezone(&Utc) + chrono::Duration::seconds(1800);
+            if target > now {
+                target.to_rfc3339()
+            } else {
+                (now + chrono::Duration::seconds(45)).to_rfc3339()
+            }
+        } else {
+            (now + chrono::Duration::seconds(300)).to_rfc3339()
+        };
+
+        let last_shariah_iso = ledger
+            .get_shariah_audit()
+            .map(|a| a.last_audit_iso)
+            .unwrap_or_default();
+        let next_shariah_iso = if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&last_shariah_iso) {
+            let target = dt.with_timezone(&Utc) + chrono::Duration::seconds(86_400);
+            if target > now {
+                target.to_rfc3339()
+            } else {
+                (now + chrono::Duration::seconds(120)).to_rfc3339()
+            }
+        } else {
+            (now + chrono::Duration::seconds(300)).to_rfc3339()
+        };
+
+        // Pending open prediction receipts ("Learning Live" queue)
+        let pending_episodes: Vec<PendingEpisodeView> = ledger
+            .list_recent_jepa_episodes(16, false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !e.resolved)
+            .take(8)
+            .map(|e| {
+                let h_lbl = if e.horizon_sec >= 86400 {
+                    format!("{}d", (e.horizon_sec / 86400).max(1))
+                } else if e.horizon_sec >= 3600 {
+                    format!("{}h", (e.horizon_sec / 3600).max(1))
+                } else if e.horizon_sec >= 60 {
+                    format!("{}m", (e.horizon_sec / 60).max(1))
+                } else {
+                    format!("{}s", e.horizon_sec.max(1))
+                };
+                PendingEpisodeView {
+                    id: e.id,
+                    symbol: e.symbol,
+                    action_label: e.chosen_action.replace('_', " "),
+                    horizon_label: h_lbl,
+                    pred_ret_bps: e.pred_ret_bps,
+                    regime_label: e.regime_label,
+                    committed_iso: e.committed_iso,
+                    due_iso: e.due_iso,
+                }
+            })
+            .collect();
+
+        // Latest 5-Judge Evolution Scoreboard + Focus Weakness
+        let top_weakness = ledger
+            .list_aras_core_weaknesses(4)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|w| {
+                if !w.regime_label.trim().is_empty() {
+                    format!("{} ({})", w.regime_label, w.primary_cause.replace('_', " "))
+                } else {
+                    w.slice_key.replace('_', " ")
+                }
+            })
+            .unwrap_or_else(|| "Monitoring all market regimes".to_string());
+        let evolution_board = ledger
+            .list_jepa_evolution_log(1)
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|row| {
+                let oos_beat = row.oos_net_bps > row.incumbent_oos_bps;
+                let skill_alpha_pass = row.skill_alpha_bps > 0;
+                let null_control_pass = row.p_holm > 0.0 && row.p_holm < 0.05;
+                let cross_pair_pass = row.pairs_improved_pct >= 55.0;
+                let representation_pass =
+                    row.latent_mse_after <= row.latent_mse_before + 1e-6;
+                let judges_passed = [
+                    oos_beat,
+                    skill_alpha_pass,
+                    null_control_pass,
+                    cross_pair_pass,
+                    representation_pass,
+                ]
+                .iter()
+                .filter(|&&b| b)
+                .count();
+                EvolutionJudgeBoard {
+                    ts_iso: row.ts_iso,
+                    generation: row.generation,
+                    promoted: row.promoted,
+                    summary: clean_ambient_prose(&row.summary_note),
+                    judges_passed,
+                    judges_total: 5,
+                    oos_beat,
+                    skill_alpha_pass,
+                    null_control_pass,
+                    cross_pair_pass,
+                    representation_pass,
+                    focus_weakness: top_weakness,
+                }
+            });
+
+        // Build coin postures from live hub, falling back to latest ArasCoreAllocationDecision if available
+        let fallback_postures: Vec<CoinLivePosture> = self
+            .latest_aras_core_allocation()
+            .map(|alloc| build_coin_postures_from_allocation(&alloc, None))
+            .unwrap_or_default();
+
+        let guard = self.telemetry.lock();
+        let mut snap = if let Ok(g) = guard {
+            let idle_secs = g
+                .ai_last_active_instant
+                .map(|i| i.elapsed().as_secs())
+                .unwrap_or(9999);
+            // Honest local AI sleep detection WITHOUT ever sending a wakeup prompt!
+            let (ai_st, ai_lbl) = if g.ai_in_flight {
+                ("active", "Active")
+            } else if !harness_st.connected || harness_st.rss_mb < 650.0 || idle_secs >= 600 {
+                ("sleeping", "Quiet Sleep")
+            } else {
+                ("standby", "Ready")
+            };
+            let (phase, phase_lbl, phase_det) = if g.active_pipeline_step > 0 {
+                (
+                    g.engine_phase.clone(),
+                    g.engine_phase_label.clone(),
+                    g.engine_phase_detail.clone(),
+                )
+            } else if !has_matching_key {
+                (
+                    "awaiting_key".to_string(),
+                    "Explore Mode".to_string(),
+                    "Connect a verified Binance Spot key to start live cycles.".to_string(),
+                )
+            } else if profile.bot_paused {
+                (
+                    "paused".to_string(),
+                    "Safely Paused".to_string(),
+                    "Balances and Shariah screening keep syncing; trading stays paused until activated.".to_string(),
+                )
+            } else if profile.ai_mode == "advisory" {
+                (
+                    "advisory".to_string(),
+                    "Monitoring Only".to_string(),
+                    "Analyzing live Spot portfolio and screening coins without placing orders.".to_string(),
+                )
+            } else {
+                (
+                    "resting".to_string(),
+                    "Autonomous Active".to_string(),
+                    g.pipeline_last_outcome.clone(),
+                )
+            };
+
+            LiveTelemetrySnapshot {
+                seq: g.seq,
+                updated_iso: g.updated_iso.clone(),
+                engine_phase: phase,
+                engine_phase_label: phase_lbl,
+                engine_phase_detail: phase_det,
+                active_pipeline_step: g.active_pipeline_step,
+                pipeline_last_outcome: g.pipeline_last_outcome.clone(),
+                last_cycle_iso,
+                next_sync_iso,
+                next_cycle_iso,
+                next_jepa_evolve_iso,
+                next_shariah_iso,
+                ai_activity: AiActivityState {
+                    status: ai_st.to_string(),
+                    status_label: ai_lbl.to_string(),
+                    active_task: g.ai_active_task.clone(),
+                    last_task: g.ai_last_task.clone(),
+                    last_active_iso: g.ai_last_active_iso.clone(),
+                    last_duration_ms: g.ai_last_duration_ms,
+                    rss_mb: (harness_st.rss_mb * 10.0).round() / 10.0,
+                    total_wakes: g.ai_total_wakes,
+                },
+                news_shield: g.news_shield.clone(),
+                coin_postures: if !g.coin_postures.is_empty() {
+                    g.coin_postures.clone()
+                } else {
+                    fallback_postures
+                },
+                recent_trace: g.trace.iter().cloned().collect(),
+                pending_episodes,
+                evolution_board,
+            }
+        } else {
+            LiveTelemetrySnapshot::default()
+        };
+
+        // Ensure news_shield reflects latest cached headlines count cleanly
+        if let Ok(cn) = self.cached_news.lock() {
+            if let Some(ref c) = *cn {
+                if snap.news_shield.total_scored_count == 0 {
+                    snap.news_shield.total_scored_count = c.items.len();
+                }
+            }
+        }
+        snap
     }
 
     pub fn live_context(&self) -> Arc<LiveBrainContext> {
@@ -1291,6 +1895,8 @@ impl BrainEngine {
         let ambient_last_attempt = Arc::clone(&self.ambient_last_attempt);
         let in_flight = Arc::clone(&self.ambient_refresh_in_flight);
         let ambient_seq = Arc::clone(&self.ambient_seq);
+        let telemetry = Arc::clone(&self.telemetry);
+        let reason_owned = reason.to_string();
 
         if let Ok(mut att) = ambient_last_attempt.lock() {
             *att = Some(AmbientAttemptRecord {
@@ -1302,10 +1908,15 @@ impl BrainEngine {
 
         rt.spawn(async move {
             let _guard = AmbientInFlightGuard { flag: in_flight };
+            let mut ai_guard = AiTaskGuard::start(
+                telemetry,
+                &format!("Refreshing screen briefs ({})", reason_owned.replace('_', " ")),
+            );
             let Ok((raw_json, comp)) = harness
                 .synthesize_ambient_pulse_json(AMBIENT_PULSE_SYSTEM_PROMPT, &compact_state)
                 .await
             else {
+                ai_guard.set_summary("Kept verified deterministic briefs.".to_string());
                 if let Ok(mut att) = ambient_last_attempt.lock() {
                     *att = Some(AmbientAttemptRecord {
                         attempted_at: Instant::now(),
@@ -1383,6 +1994,7 @@ impl BrainEngine {
             );
 
             if grounded_ok < 3 {
+                ai_guard.set_summary("Verified deterministic briefs kept after grounding check.".to_string());
                 if let Ok(mut att) = ambient_last_attempt.lock() {
                     *att = Some(AmbientAttemptRecord {
                         attempted_at: Instant::now(),
@@ -1392,6 +2004,7 @@ impl BrainEngine {
                 }
                 return;
             }
+            ai_guard.set_summary(format!("Updated {} grounded screen briefs.", grounded_ok));
 
             let seq = ambient_seq.fetch_add(1, Ordering::AcqRel) + 1;
             let pulse = ArasAmbientPulse {
@@ -2313,7 +2926,18 @@ impl BrainEngine {
         symbol: &str,
         headline: &str,
     ) -> Result<(NewsClassificationJson, HarnessCompletion), String> {
-        self.harness.classify_news_json(symbol, headline).await
+        let mut ai_guard = AiTaskGuard::start(
+            Arc::clone(&self.telemetry),
+            &format!("Scoring News Radar headline for {symbol}"),
+        );
+        let res = self.harness.classify_news_json(symbol, headline).await;
+        if let Ok((ref cls, _)) = res {
+            ai_guard.set_summary(format!(
+                "Scored {symbol} news: intensity {}/10 ({})",
+                cls.intensity, cls.direction
+            ));
+        }
+        res
     }
 
     pub async fn propose_trade_plan_with_4b(
@@ -5957,6 +6581,142 @@ mod tests {
             "arweave"
         ));
     }
+
+    #[test]
+    fn live_telemetry_hub_tracks_stages_ring_buffer_and_sleep_without_waking() {
+        let brain = BrainEngine::new();
+        let (tx, mut rx) = broadcast::channel(32);
+        brain.attach_ws_tx(tx);
+
+        brain.emit_live_stage("scoring_portfolio", "Scoring Coins", "Evaluating 8 Halal coins", 3);
+        let msg = rx.try_recv().expect("telemetry broadcast should emit");
+        assert!(msg.contains("\"type\":\"telemetry\""));
+        assert!(msg.contains("\"active_pipeline_step\":3"));
+
+        for i in 0..30 {
+            brain.record_live_trace("market", &format!("Step {i}"), "Clean detail", "ok");
+        }
+        brain.finish_live_stage("Held 2 positions with 22% reserve.", "portfolio", "Cycle done", "hold");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sbta_tel_test_{}.sqlite3",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ledger = LedgerDb::open(&tmp).expect("open temp ledger");
+        let prof = ledger.get_profile().unwrap_or_default();
+        let h_sleep = HarnessStatus {
+            connected: true,
+            engine: "sbta-local-ai".to_string(),
+            model: "Aras AI".to_string(),
+            model_path: String::new(),
+            lora_active: false,
+            endpoint: String::new(),
+            mode: "aras-ai-local".to_string(),
+            threads: 4,
+            rss_mb: 211.0,
+            last_prefill_tok_s: 0.0,
+            last_decode_tok_s: 0.0,
+            last_ttft_ms: 0.0,
+        };
+        let snap = brain.live_telemetry_snapshot(&ledger, &prof, true, &h_sleep, 45);
+        assert_eq!(snap.recent_trace.len(), 24, "trace ring buffer must stay bounded at 24");
+        assert_eq!(snap.ai_activity.status, "sleeping");
+        assert_eq!(snap.ai_activity.status_label, "Quiet Sleep");
+        assert_eq!(snap.pipeline_last_outcome, "Held 2 positions with 22% reserve.");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn build_coin_postures_from_allocation(
+    alloc: &ArasCoreAllocationDecision,
+    red_set: Option<&HashSet<String>>,
+) -> Vec<CoinLivePosture> {
+    let mut out = Vec::with_capacity(alloc.decisions.len());
+    for d in &alloc.decisions {
+        let sym_u = d.symbol.to_ascii_uppercase();
+        let asset = sym_u.trim_end_matches("USDT").to_string();
+        let is_red = red_set.map(|s| s.contains(&sym_u)).unwrap_or(false);
+        let cur_pct = (d.current_weight * 1000.0).round() / 10.0;
+        let raw_pct = (d.raw_target_weight * 1000.0).round() / 10.0;
+        let exec_pct = (d.executable_weight * 1000.0).round() / 10.0;
+        let exp_24h_pct = (d.q50_24h * 10000.0).round() / 100.0;
+        let dd_pct = (d.p_dd_24h * 1000.0).round() / 10.0;
+        let rs_pct = (d.relative_strength_rank * 100.0).clamp(0.0, 100.0).round();
+
+        let block_low = d
+            .blocked_reason
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (status, posture_label) = if is_red || block_low.contains("shariah") || block_low.contains("red") {
+            ("blocked", "Blocked (Shariah)")
+        } else if block_low.contains("hands-off") || block_low.contains("unmanaged") {
+            ("hands_off", "Hands-Off")
+        } else if d.should_trade && d.trade_delta > 0.005 {
+            ("ready_buy", "Ready to Buy")
+        } else if d.should_trade && d.trade_delta < -0.005 {
+            ("ready_trim", "Trimming")
+        } else if d.current_weight > 0.005 {
+            ("holding", "Holding")
+        } else if d.raw_target_weight > 0.005 && d.executable_weight <= 0.001 {
+            ("consolidated", "Focused Elsewhere")
+        } else if block_low.contains("fee")
+            || block_low.contains("hurdle")
+            || block_low.contains("deadband")
+            || block_low.contains("minimum")
+        {
+            ("fee_hold", "Below Fee Hurdle")
+        } else {
+            ("watching", "Watching")
+        };
+
+        let signal_score = if status == "blocked" {
+            0.0
+        } else {
+            let ret_term = ((d.q50_24h * 100.0) * 18.0).clamp(-30.0, 50.0);
+            let rs_term = (d.relative_strength_rank * 42.0).clamp(0.0, 42.0);
+            let dd_pen = (d.p_dd_24h * 35.0).clamp(0.0, 35.0);
+            let wt_boost = (d.executable_weight * 120.0).clamp(0.0, 22.0);
+            (32.0 + ret_term + rs_term + wt_boost - dd_pen).clamp(4.0, 99.0).round()
+        };
+
+        let clean_reason = clean_ambient_prose(
+            d.blocked_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&d.rationale),
+        );
+
+        out.push(CoinLivePosture {
+            symbol: sym_u,
+            asset,
+            status: status.to_string(),
+            posture_label: posture_label.to_string(),
+            current_weight_pct: cur_pct,
+            raw_target_weight_pct: raw_pct,
+            executable_weight_pct: exec_pct,
+            conviction_pct: signal_score,
+            expected_24h_pct: exp_24h_pct,
+            drawdown_risk_pct: dd_pct,
+            relative_strength_pct: rs_pct,
+            shariah_status: if is_red { "RED" } else { "GREEN" }.to_string(),
+            reason: clean_reason,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.executable_weight_pct
+            .partial_cmp(&a.executable_weight_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.conviction_pct
+                    .partial_cmp(&a.conviction_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    out
 }
 
 fn compute_hydrated_jepa_rmse(episodes: &[crate::ledger::JepaEfferenceEpisodeRow]) -> Option<f64> {

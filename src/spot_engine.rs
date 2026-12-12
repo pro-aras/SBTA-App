@@ -1281,6 +1281,12 @@ impl SpotEngine {
         };
 
         // 1. Sync real connected API balances & venue-consistent prices first, and resolve any due JEPA episodes
+        brain.emit_live_stage(
+            "syncing_market",
+            "Syncing Market",
+            "Refreshing live Binance Spot prices and balances.",
+            1,
+        );
         let synced_tickers = Self::sync_account_now(ledger, &ak, &sk, is_testnet, usd_to_aed)
             .await
             .unwrap_or_default();
@@ -1288,6 +1294,16 @@ impl SpotEngine {
 
         let (green_coins, red_set, excluded_list, pinned_list, total_shariah_green_count) =
             Self::resolve_candidate_universe(ledger, &ai_mode);
+        brain.emit_live_stage(
+            "screening_shariah",
+            "Checking Shariah Gate",
+            &format!(
+                "Verified {} compliant coins ({} excluded pre-trade).",
+                green_coins.len(),
+                red_set.len() + excluded_list.len()
+            ),
+            2,
+        );
         let excluded_set: HashSet<String> = excluded_list.iter().cloned().collect();
 
         // Reuse venue-consistent live prices from sync_account_now, only fetching any missing green candidate symbols
@@ -1679,8 +1695,58 @@ impl SpotEngine {
             total_equity_usd: total_eq_usd,
             min_order_usd: MIN_TRADE_USD,
         };
-        // Severe bearish news from 3B News Radar lowers target exposure E only; never raises risk or auto-sells.
+        // Severe bearish news from News Radar lowers target exposure E only; never raises risk or auto-sells.
         let news_caution_cap = compute_news_caution_cap(&news_lookup);
+        {
+            let mut active_shocks = 0usize;
+            let mut max_int: u8 = 0;
+            let mut top_hl = String::new();
+            let mut max_decay_hrs: f64 = 0.0;
+            for sig in news_lookup.values() {
+                let inten = sig.intensity.min(10);
+                if inten >= 5 {
+                    active_shocks += 1;
+                }
+                if inten >= max_int {
+                    max_int = inten;
+                    top_hl = sig.headline.clone();
+                    max_decay_hrs = f64::from(sig.decay_hours);
+                }
+            }
+            let (posture, label) = if max_int >= 9 {
+                ("protective", format!("Protective Shield · Intensity {max_int}/10"))
+            } else if news_caution_cap.is_some() || max_int >= 7 {
+                ("caution", format!("Caution Active · Intensity {max_int}/10"))
+            } else {
+                ("calm", format!("Calm · {active_shocks} elevated signals"))
+            };
+            let decays_at_iso = if max_int >= 5 && max_decay_hrs > 0.1 {
+                (Utc::now() + chrono::Duration::minutes((max_decay_hrs * 60.0) as i64)).to_rfc3339()
+            } else {
+                String::new()
+            };
+            brain.update_news_shield(crate::brain::NewsShieldSummary {
+                posture: posture.to_string(),
+                label,
+                active_shock_count: active_shocks,
+                max_intensity: max_int,
+                exposure_cap_pct: news_caution_cap.map(|c| (c * 1000.0).round() / 10.0),
+                top_headline: crate::brain::clean_ambient_prose(&top_hl),
+                decays_at_iso,
+                total_scored_count: news_lookup.len(),
+            });
+        }
+
+        brain.emit_live_stage(
+            "scoring_portfolio",
+            "Scoring Portfolio",
+            &format!(
+                "Evaluating {} Halal coins for ${:.0} account.",
+                aras_bars.len(),
+                total_eq_usd
+            ),
+            3,
+        );
 
         // Single unified Aras Core portfolio allocation (capital-aware + persistent online learning).
         let aras_decision = brain.step_aras_core_allocation_persisted(
@@ -1693,6 +1759,9 @@ impl SpotEngine {
             Some(&shariah_green_map),
             Some(&managed_allowed_map),
         );
+        let live_postures =
+            crate::brain::build_coin_postures_from_allocation(&aras_decision, Some(&red_set));
+        brain.update_coin_postures(live_postures);
 
         let mut cycle_blocks: HashMap<String, String> = HashMap::new();
         for dec in &aras_decision.decisions {
@@ -1730,6 +1799,17 @@ impl SpotEngine {
         let mut any_order_placed = false;
 
         if execution_armed {
+            if !aras_decision.executable_trades.is_empty() {
+                brain.emit_live_stage(
+                    "executing_spot",
+                    "Executing 1x Spot",
+                    &format!(
+                        "Staging {} compliant 1x Spot order(s).",
+                        aras_decision.executable_trades.len()
+                    ),
+                    5,
+                );
+            }
             let mut exited_this_cycle: HashSet<String> = HashSet::new();
 
             // Phase A (P0-2): NEVER auto-market-sell pre-existing RED coins autonomously.
@@ -2233,6 +2313,34 @@ impl SpotEngine {
         let _ = maybe_run_aras_core_evolution(ledger, brain, &aras_bars);
 
         brain.refresh_live_context(ledger, vault, "spot_engine_cycle");
+        let cash_pct_now = (aras_decision.cash_weight * 100.0).round();
+        let cycle_summary = if any_order_placed {
+            format!(
+                "Executed 1x Spot update in {} regime ({cash_pct_now:.0}% liquid reserve).",
+                aras_decision.predicted_regime.label()
+            )
+        } else if !execution_armed {
+            format!(
+                "Analyzed {} Halal coins cleanly ({cash_pct_now:.0}% target reserve, execution paused).",
+                aras_decision.decisions.len()
+            )
+        } else {
+            format!(
+                "Held calmly across {} coins in {} ({cash_pct_now:.0}% liquid reserve).",
+                aras_decision.decisions.len(),
+                aras_decision.predicted_regime.label()
+            )
+        };
+        brain.finish_live_stage(
+            &cycle_summary,
+            if any_order_placed { "trade" } else { "portfolio" },
+            if any_order_placed {
+                "1x Spot Trade Executed"
+            } else {
+                "Portfolio Cycle Evaluated"
+            },
+            if any_order_placed { "ok" } else { "hold" },
+        );
         Self::status(ledger, vault, usd_to_aed)
     }
 

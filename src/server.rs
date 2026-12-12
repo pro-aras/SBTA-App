@@ -135,6 +135,13 @@ impl AppState {
             active_environment: prof.account_environment.clone(),
         };
         let brain = BrainEngine::new();
+        brain.attach_ws_tx(ws_tx.clone());
+        brain.record_live_trace(
+            "sync",
+            "SBTA Engine Online",
+            "Live portfolio, Shariah gate, and local AI telemetry active.",
+            "ok",
+        );
         let saved_model_id = ledger.get_meta("active_local_model_id", "");
         let saved_model_trim = saved_model_id.trim();
         let is_legacy_picker_id = matches!(
@@ -405,6 +412,13 @@ impl AppState {
 
         let elapsed_mod = self.started_at.elapsed().as_secs() % 60;
         let next_pulse = 60 - elapsed_mod;
+        let live_telemetry = self.brain.live_telemetry_snapshot(
+            &self.ledger,
+            &profile,
+            has_matching_key,
+            &harness_st,
+            next_pulse,
+        );
 
         Ok(json!({
             "ok": true,
@@ -494,6 +508,7 @@ impl AppState {
             },
             "zakat": stmt.zakat,
             "spot_engine": spot_engine,
+            "live_telemetry": live_telemetry,
             "ip_monitor": read_ip_monitor_status(&self.ledger, &self.vault),
             "system_reliability": self.system_guard.status()
         }))
@@ -583,6 +598,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                                         "synced",
                                         &format!("Auto-synced {pos_n} active Spot holdings cleanly."),
                                         Some(&now_iso),
+                                    );
+                                    st_sync.brain.record_live_trace(
+                                        "sync",
+                                        "Balance Sync Verified",
+                                        &format!("Synced {pos_n} Spot holding(s) cleanly with zero discrepancy."),
+                                        "ok",
                                     );
                                     st_sync.broadcast_event(json!({
                                         "type": "state_changed",
@@ -713,6 +734,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .await;
                 drop(_jepa_guard);
                 if resolved > 0 {
+                    st_fast_ep.brain.record_live_trace(
+                        "evolve",
+                        "Predictions Graded",
+                        &format!("Graded {resolved} completed forecast(s) against live market outcomes."),
+                        "ok",
+                    );
                     st_fast_ep.refresh_ecosystem("jepa_post_mortem");
                     st_fast_ep.broadcast_event(json!({
                         "type": "state_changed",
@@ -770,6 +797,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 };
                 if jepa_stale {
                     if let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() {
+                        st_engine.brain.emit_live_stage(
+                            "shadow_evolving",
+                            "Testing Evolution Candidate",
+                            "Running 5-judge out-of-sample verification in shadow mode.",
+                            3,
+                        );
                         if SpotEngine::run_jepa_shadow_improvement(
                             &st_engine.ledger,
                             &st_engine.vault,
@@ -778,6 +811,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         .await
                         .is_ok()
                         {
+                            st_engine.brain.finish_live_stage(
+                                "Completed shadow evolution 5-judge check.",
+                                "evolve",
+                                "Shadow Evolution Checked",
+                                "ok",
+                            );
                             st_engine.brain.invalidate_briefing_cache();
                             st_engine.refresh_ecosystem("jepa_evolution");
                             st_engine.broadcast_event(json!({
@@ -785,6 +824,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                                 "reason": "jepa_evolution",
                                 "ts_iso": Utc::now().to_rfc3339()
                             }));
+                        } else {
+                            st_engine.brain.finish_live_stage(
+                                "Kept verified active portfolio brain.",
+                                "evolve",
+                                "Shadow Evolution Skipped",
+                                "hold",
+                            );
                         }
                     }
                 }
@@ -803,6 +849,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 };
                 if ac_stale {
                     if let Ok(_guard) = st_engine.engine_cycle_gate.try_lock() {
+                        st_engine.brain.emit_live_stage(
+                            "evolving_model",
+                            "Evaluating Portfolio Evolution",
+                            "Testing candidate portfolio parameters on live 1h candles",
+                            3,
+                        );
                         let (green_coins, _, _, _, _) =
                             SpotEngine::resolve_candidate_universe(&st_engine.ledger, &profile.ai_mode);
                         let mut core_bars: std::collections::HashMap<String, Vec<sbta_features::Bar>> =
@@ -819,6 +871,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                             &st_engine.brain,
                             &core_bars,
                         ) {
+                            st_engine.brain.finish_live_stage(
+                                "Portfolio evolution evaluation complete",
+                                "EVOLUTION",
+                                "Portfolio Evolution Checked",
+                                "OK",
+                            );
                             st_engine.brain.invalidate_briefing_cache();
                             st_engine.refresh_ecosystem("aras_core_evolution");
                             st_engine.broadcast_event(json!({
@@ -826,6 +884,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                                 "reason": "aras_core_evolution",
                                 "ts_iso": Utc::now().to_rfc3339()
                             }));
+                        } else {
+                            st_engine.brain.finish_live_stage(
+                                "Portfolio evolution check deferred",
+                                "EVOLUTION",
+                                "Portfolio Evolution Checked",
+                                "SKIPPED",
+                            );
                         }
                     }
                 }
@@ -903,6 +968,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         Err(_) => true,
                     };
                     if stale {
+                        st_shariah.brain.emit_live_stage(
+                            "screening_shariah",
+                            "Verifying Shariah Screening",
+                            "Checking SC Malaysia SAC and SharifBot AAOIFI sources",
+                            2,
+                        );
                         let live_rep = fetch_live_shariah_sources().await;
                         let res = if live_rep.sc_malaysia_ok || live_rep.sharifbot_ok {
                             st_shariah
@@ -911,13 +982,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                         } else {
                             st_shariah.ledger.run_four_source_audit()
                         };
-                        if res.is_ok() {
+                        if let Ok(audit) = res {
+                            st_shariah.brain.finish_live_stage(
+                                &format!(
+                                    "Verified {} coins across Shariah consensus sources",
+                                    audit.tokens.len()
+                                ),
+                                "SHARIAH",
+                                "Daily Shariah Screening Verified",
+                                "OK",
+                            );
                             st_shariah.refresh_ecosystem("shariah_audit_daily");
                             st_shariah.broadcast_event(json!({
                                 "type": "state_changed",
                                 "reason": "shariah_audit_daily",
                                 "ts_iso": Utc::now().to_rfc3339()
                             }));
+                        } else {
+                            st_shariah.brain.finish_live_stage(
+                                "Retained previous verified Shariah screening",
+                                "SHARIAH",
+                                "Daily Shariah Screening Deferred",
+                                "HOLD",
+                            );
                         }
                     }
                 }
@@ -2573,6 +2660,12 @@ async fn api_shariah_audit(State(st): State<Arc<AppState>>) -> Response {
 
 /// Runs REAL live multi-source Shariah screening against SC Malaysia SAC & SharifBot AAOIFI SS17.
 async fn api_shariah_audit_run(State(st): State<Arc<AppState>>) -> Response {
+    st.brain.emit_live_stage(
+        "screening_shariah",
+        "Verifying Shariah Screening",
+        "Querying SC Malaysia SAC and SharifBot AAOIFI consensus",
+        2,
+    );
     let live_rep = fetch_live_shariah_sources().await;
     let audit_res = if live_rep.sc_malaysia_ok || live_rep.sharifbot_ok {
         st.ledger
@@ -2583,6 +2676,12 @@ async fn api_shariah_audit_run(State(st): State<Arc<AppState>>) -> Response {
 
     match audit_res {
         Ok(audit) => {
+            st.brain.finish_live_stage(
+                &format!("Shariah screening verified ({} coins)", audit.tokens.len()),
+                "SHARIAH",
+                "Shariah Screening Refreshed",
+                "OK",
+            );
             let _ = st.ledger.record_decision(
                 "SCREENING",
                 "GUARD_PLACED",
@@ -2623,11 +2722,19 @@ async fn api_shariah_audit_run(State(st): State<Arc<AppState>>) -> Response {
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"ok": false, "error": e})),
-        )
-            .into_response(),
+        Err(e) => {
+            st.brain.finish_live_stage(
+                "Shariah refresh encountered an error",
+                "SHARIAH",
+                "Shariah Screening Failed",
+                "ERROR",
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -3658,7 +3765,23 @@ async fn api_news_config(
 }
 
 async fn api_news_refresh(State(st): State<Arc<AppState>>) -> Json<NewsFeedResponse> {
+    st.brain.emit_live_stage(
+        "checking_news",
+        "Refreshing News Radar",
+        "Scanning live crypto headlines and filtering untrusted content",
+        1,
+    );
     let feed = st.brain.get_live_news_feed(&st.ledger, true).await;
+    st.brain.finish_live_stage(
+        &format!(
+            "News Radar refreshed ({} headlines from {} live sources)",
+            feed.items.len(),
+            feed.config.live_sources_ok
+        ),
+        "NEWS",
+        "News Radar Updated",
+        "OK",
+    );
     st.refresh_ecosystem("news_refresh");
     Json(feed)
 }
@@ -5698,6 +5821,31 @@ mod tests {
             .map_err(|e| e.to_string())?;
         assert_eq!(recal_default["ok"], true);
         assert_eq!(recal_default["drawdown_anchor_reset"], false);
+
+        // Live telemetry snapshot is present in /api/state with clean public-facing copy
+        let live_state: Value = client
+            .get(format!("{base}/api/state"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        let lt = &live_state["live_telemetry"];
+        assert!(lt["engine_phase"].is_string());
+        assert!(lt["engine_phase_label"].is_string());
+        assert!(lt["ai_activity"]["status"].is_string());
+        assert!(lt["news_shield"]["posture"].is_string());
+        assert!(lt["recent_trace"].is_array());
+        assert!(!lt["recent_trace"].as_array().map(|a| a.is_empty()).unwrap_or(true));
+        let lt_str = lt.to_string();
+        assert!(!lt_str.contains('\u{2014}'), "live_telemetry must contain zero em-dashes");
+        assert!(
+            !lt_str.to_ascii_lowercase().contains("nanbeige")
+                && !lt_str.to_ascii_lowercase().contains("llama.cpp")
+                && !lt_str.to_ascii_lowercase().contains("sbta-infer"),
+            "live_telemetry must not expose internal model/runtime plumbing"
+        );
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
