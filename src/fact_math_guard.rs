@@ -399,11 +399,31 @@ pub fn classify_headline_deterministic(symbol: &str, item: &NewsItem) -> NewsSig
     }
 }
 
-/// Aggregates sanitized headlines into the highest-intensity signal for `symbol`.
+/// Aggregates sanitized headlines into the highest-intensity **fresh** signal for `symbol`,
+/// decaying older headlines strictly by their `ts_iso` age against `decay_hours` so expired
+/// news never pins exposure caps after the market has moved on.
 pub fn aggregate_news_for_symbol(symbol: &str, items: &[NewsItem]) -> NewsSignal {
+    let now = chrono::Utc::now();
     let mut best: Option<NewsSignal> = None;
     for it in items.iter().filter(|x| x.sanitized).take(25) {
-        let sig = classify_headline_deterministic(symbol, it);
+        let mut sig = classify_headline_deterministic(symbol, it);
+        // Age-decay non-Shariah news signals cleanly from actual headline timestamp
+        if !sig.shariah_alert && sig.decay_hours > 0 {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(it.ts_iso.trim()) {
+                let age_hrs = (now - dt.with_timezone(&chrono::Utc)).num_minutes() as f64 / 60.0;
+                let max_hrs = f64::from(sig.decay_hours);
+                if age_hrs >= max_hrs {
+                    continue;
+                }
+                if age_hrs > max_hrs * 0.5 {
+                    let rem_frac = ((max_hrs - age_hrs) / (max_hrs * 0.5)).clamp(0.0, 1.0);
+                    sig.intensity = ((f64::from(sig.intensity) * rem_frac).round() as u8).min(sig.intensity);
+                    if sig.intensity < 5 {
+                        sig.action_bias = "trade_with_plan".to_string();
+                    }
+                }
+            }
+        }
         let replace = match &best {
             None => true,
             Some(prev) => {
@@ -535,5 +555,38 @@ mod tests {
         let binance_eth = classify_headline_deterministic("ETHUSDT", &binance_item);
         assert_eq!(binance_eth.intensity, 9, "Binance exchange hack must block all entries");
         assert_eq!(binance_eth.action_bias, "stay_in_cash");
+    }
+
+    #[test]
+    fn stale_bearish_headline_decays_after_window() {
+        let old_ts = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        let stale = NewsItem {
+            id: "n_stale".into(),
+            ts_iso: old_ts,
+            source: "CoinDesk".into(),
+            category: "market".into(),
+            title: "Fed rate hike triggers Bitcoin selloff".into(),
+            summary: "Bearish macro headline from two days ago.".into(),
+            url: String::new(),
+            sentiment: "negative".into(),
+            sanitized: true,
+        };
+        let sig = aggregate_news_for_symbol("BTCUSDT", &[stale]);
+        assert_eq!(sig.intensity, 0, "expired 48h macro shock must decay out cleanly");
+
+        let fresh_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let fresh = NewsItem {
+            id: "n_fresh".into(),
+            ts_iso: fresh_ts,
+            source: "CoinDesk".into(),
+            category: "market".into(),
+            title: "Fed rate hike triggers Bitcoin selloff".into(),
+            summary: "Fresh macro shock.".into(),
+            url: String::new(),
+            sentiment: "negative".into(),
+            sanitized: true,
+        };
+        let fresh_sig = aggregate_news_for_symbol("BTCUSDT", &[fresh]);
+        assert!(fresh_sig.intensity >= 6, "fresh macro shock must remain active");
     }
 }

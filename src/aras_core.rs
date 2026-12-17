@@ -1946,6 +1946,18 @@ pub struct SymbolAllocationInput {
     /// `true` on scheduled rebalance cadence bars; `false` off-cadence (only emergency exits run).
     #[serde(default = "default_true_flag")]
     pub is_rebalance_bar: bool,
+    /// Short-horizon recovery trend score (`7d` TSMOM + `24h` vol-normalized move) for Tactical Rebound expert.
+    #[serde(default)]
+    pub short_trend_score: f64,
+    /// Realized unrealized return from entry close (`(close / entry) - 1.0`; `0.0` when flat).
+    #[serde(default)]
+    pub unrealized_ret: f64,
+    /// Multi-step causal eligibility score per symbol (`< -0.025` tightens entry hurdle after whipsaws).
+    #[serde(default)]
+    pub eligibility_score: f64,
+    /// `true` if a profit-take trim already executed during the current rally leg.
+    #[serde(default)]
+    pub profit_trimmed: bool,
 }
 
 fn default_true_flag() -> bool {
@@ -2144,20 +2156,45 @@ pub fn compute_target_weights(
 
             // 2. Absolute Trend Gate: sum positive-trend risk mass (`pos_risk_mass in [0, 1]`).
             // Failed/downtrending coins receive 0.0 weight and their risk mass stays in CASH!
+            // Tactical Rebound stance (`trend_floor <= -0.34`) unlocks verified 7d/24h rebounds
+            // with positive expected return & low 24h hazard, never buying falling knives.
+            let is_tactical_rebound = algo.trend_floor <= -0.34;
             let mut passing: Vec<(usize, f64, bool)> = Vec::new();
             let mut pos_risk_mass = 0.0;
             for &i in &elig_indices {
                 let u = &universe[i];
                 let is_held = u.current_weight > 1e-6;
+                let whipsaw_penalty = if u.eligibility_score < -0.025 && !is_held {
+                    0.20
+                } else {
+                    0.0
+                };
                 let eff_floor = if is_held {
                     algo.trend_floor - 0.20
                 } else {
-                    algo.trend_floor
+                    algo.trend_floor + whipsaw_penalty
                 };
-                if u.trend_score > eff_floor && u.xs_rs_rank_24h >= algo.min_rs_rank_cutoff {
+                let passes_trend = if is_tactical_rebound {
+                    let rebound_floor = if is_held { 0.05 } else { 0.30 + whipsaw_penalty };
+                    let macro_ok = u.trend_score > (if is_held { -0.15 } else { 0.05 + whipsaw_penalty });
+                    let rebound_ok = u.short_trend_score > rebound_floor
+                        && u.q50_expected_ret > (if is_held { -0.002 } else { 0.0025 })
+                        && u.p_dd_24h < 0.22;
+                    macro_ok || rebound_ok
+                } else {
+                    u.trend_score > eff_floor
+                };
+                if passes_trend && u.xs_rs_rank_24h >= algo.min_rs_rank_cutoff {
                     pos_risk_mass += base_all[i];
                     // Betting-Against-Beta low-vol quality + multi-horizon XS RS + learned RankHead
-                    let leader_score = 0.50 * lv_score[i] + 0.30 * z_xs[i] + 0.20 * z_model[i];
+                    let leader_score = if is_tactical_rebound {
+                        0.30 * lv_score[i]
+                            + 0.30 * z_xs[i]
+                            + 0.25 * z_model[i]
+                            + 0.15 * u.short_trend_score.clamp(-2.0, 2.0)
+                    } else {
+                        0.50 * lv_score[i] + 0.30 * z_xs[i] + 0.20 * z_model[i]
+                    };
                     passing.push((i, leader_score, is_held));
                 }
             }
@@ -2325,10 +2362,12 @@ pub fn compute_target_weights(
             continue;
         }
 
-        // Vol-scaled trailing stop: fires immediately even off-cadence to lock profits / cut tail losses.
+        // Vol-scaled trailing stop & hard loss-cut: fires immediately off-cadence to lock profits / cut tail losses.
         if cur > 1e-9 && algo.trailing_stop_vol_mult > 0.0 {
             let daily_vol = (u.realized_vol_24h * 24.0_f64.sqrt()).max(0.015);
-            if u.trailing_dd_from_peak >= algo.trailing_stop_vol_mult * daily_vol {
+            let hit_trailing = u.trailing_dd_from_peak >= algo.trailing_stop_vol_mult * daily_vol;
+            let hit_loss_cut = u.unrealized_ret <= -(algo.trailing_stop_vol_mult * 1.15 * daily_vol);
+            if hit_trailing || hit_loss_cut {
                 decisions.push(TargetAllocationDecision {
                     symbol: u.symbol.clone(),
                     raw_target_weight: 0.0,
@@ -2338,6 +2377,30 @@ pub fn compute_target_weights(
                     blocked_reason: None,
                 });
                 continue;
+            }
+            // Active off-cadence parabolic profit-take trim: ONLY lock 35% when a strong winner
+            // reaches true overextension (>= 4.5x daily vol, >= +12%) AND momentum stalls / hazard rises.
+            let strong_winner = cur > 0.04
+                && !u.profit_trimmed
+                && u.unrealized_ret >= (4.5 * daily_vol).max(0.12);
+            let stall_or_risk = u.ret_1h_z < -0.80
+                || u.q50_expected_ret < -0.005
+                || u.p_dd_24h >= 0.35;
+            if strong_winner && stall_or_risk {
+                let trim_tgt = (cur * 0.65).max(0.0);
+                let trim_delta = trim_tgt - cur;
+                if trim_delta.abs() > 0.015 {
+                    total_exec += trim_tgt;
+                    decisions.push(TargetAllocationDecision {
+                        symbol: u.symbol.clone(),
+                        raw_target_weight: trim_tgt,
+                        executable_weight: trim_tgt,
+                        trade_delta: trim_delta,
+                        should_trade: true,
+                        blocked_reason: None,
+                    });
+                    continue;
+                }
             }
         }
 
@@ -2406,7 +2469,8 @@ pub fn compute_target_weights(
             });
             continue;
         }
-        if is_buy && cur <= 1e-9 && u.bars_since_exit < algo.whipsaw_reentry_cooldown {
+        let extra_whipsaw_cd = if u.eligibility_score < -0.025 { 12 } else { 0 };
+        if is_buy && cur <= 1e-9 && u.bars_since_exit < algo.whipsaw_reentry_cooldown + extra_whipsaw_cd {
             total_exec += cur;
             decisions.push(TargetAllocationDecision {
                 symbol: u.symbol.clone(),
@@ -3739,6 +3803,10 @@ fn evaluate_full_info_counterfactuals_inner(
                     p_dd_7d: s.p_dd_7d.get(i).copied().unwrap_or(s.p_dd_24h[i]),
                     trailing_dd_from_peak: trail_dd,
                     is_rebalance_bar: is_rebal,
+                    short_trend_score: s.trend_score.get(i).copied().unwrap_or(0.5),
+                    unrealized_ret: 0.0,
+                    eligibility_score: 0.0,
+                    profit_trimmed: false,
                 }
             })
             .collect();
@@ -4038,6 +4106,10 @@ fn evaluate_circular_shift_null_daily(
                         p_dd_7d: s.p_dd_7d.get(i).copied().unwrap_or(s.p_dd_24h[i]),
                         trailing_dd_from_peak: trail_dd,
                         is_rebalance_bar: is_rebal,
+                        short_trend_score: s.trend_score.get(i).copied().unwrap_or(0.5),
+                        unrealized_ret: 0.0,
+                        eligibility_score: 0.0,
+                        profit_trimmed: false,
                     }
                 })
                 .collect();
@@ -4539,6 +4611,14 @@ pub struct ArasCoreStatusView {
     pub online_cal_brier_gain_pct: f64,
     #[serde(default)]
     pub active_capital_slots: usize,
+    #[serde(default)]
+    pub episodic_memory_count: usize,
+    #[serde(default)]
+    pub episodic_trust_pct: f64,
+    #[serde(default)]
+    pub online_ret_trust_pct: f64,
+    #[serde(default)]
+    pub online_ret_mse_gain_pct: f64,
 }
 
 fn default_step_depth_f64() -> f64 {
@@ -4554,12 +4634,44 @@ const ONLINE_STANCE_NAMES: [&str; 5] = [
     "Defensive Low-Vol",
     "Balanced StepJEPA",
     "Conviction Leaders",
-    "Broad Recovery",
+    "Tactical Rebound",
 ];
 
 fn logit_clamped(p: f64) -> f64 {
     let pc = p.clamp(1e-5, 1.0 - 1e-5);
     (pc / (1.0 - pc)).ln()
+}
+
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..n {
+        let va = a[i] as f64;
+        let vb = b[i] as f64;
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    let denom = (na * nb).sqrt();
+    if denom > 1e-9 {
+        (dot / denom).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// One realized market episode stored in CLA-1-inspired diversity-preserving Episodic Regime Memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpisodicMemoryEntry {
+    pub z_norm: Vec<f32>,
+    pub realized_ret_24h: f32,
+    pub realized_dd_24h: f32,
+    pub y_dd: u8,
 }
 
 /// Strictly causal 24-bar lagged pending observation for `OnlineResidualCalibrator`.
@@ -4568,17 +4680,21 @@ pub struct CalPendingSample {
     pub bar_seq: u64,
     pub z_norm: Vec<f32>,
     pub base_p_dd_24h: f64,
+    #[serde(default)]
+    pub base_q50_24h: f64,
     pub entry_close: f64,
     pub min_close: f64,
     pub vol_24h: f64,
 }
 
-/// Strictly causal, 24h-lagged, self-gated Online Residual Hazard Calibrator.
+/// Strictly causal, 24h-lagged, self-gated Online Residual Calibrator + CLA-1 Episodic Regime Memory
+/// & Surprise-Gated Fast-Weight Return Adapter.
 ///
-/// Learns bounded logistic logit calibration `(bias_dd, w_dd · z_norm)` from realized 24h
-/// drawdowns with L2 prior decay toward `0.0`. Automatically engages (`trust_alpha in [0, 1]`)
-/// ONLY when its causal out-of-sample Brier score beats the frozen base StepJEPA head across
-/// at least 48 realizations — and immediately disengages (`trust = 0`) if it ever degrades.
+/// - Drawdown hazard head `(bias_dd, w_dd)`: engages ONLY when causal OOS Brier beats frozen base.
+/// - Fast-weight return head `(bias_ret, w_ret)`: surprise-accelerated L2-bounded residual adapter,
+///   engaging ONLY when causal OOS 24h MSE strictly beats frozen `q50_24h`.
+/// - Diversity-preserving Episodic Regime Memory (max 256 states): cosine-similarity recall of past
+///   realized market states, self-gated independently for drawdown and 24h return.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnlineResidualCalibrator {
     pub bias_dd: f64,
@@ -4589,6 +4705,38 @@ pub struct OnlineResidualCalibrator {
     pub bar_seq: u64,
     #[serde(default)]
     pub pending_by_sym: HashMap<String, VecDeque<CalPendingSample>>,
+    #[serde(default)]
+    pub bias_ret: f64,
+    #[serde(default)]
+    pub w_ret: Vec<f64>,
+    #[serde(default = "default_ret_mse_init")]
+    pub base_ret_mse_ema: f64,
+    #[serde(default = "default_ret_mse_init")]
+    pub online_ret_mse_ema: f64,
+    #[serde(default)]
+    pub n_ret_realized: u64,
+    #[serde(default)]
+    pub episodic_entries: VecDeque<EpisodicMemoryEntry>,
+    #[serde(default = "default_brier_init")]
+    pub epi_base_brier_ema: f64,
+    #[serde(default = "default_brier_init")]
+    pub epi_brier_ema: f64,
+    #[serde(default)]
+    pub epi_n_dd: u64,
+    #[serde(default = "default_ret_mse_init")]
+    pub epi_base_ret_mse_ema: f64,
+    #[serde(default = "default_ret_mse_init")]
+    pub epi_ret_mse_ema: f64,
+    #[serde(default)]
+    pub epi_n_ret: u64,
+}
+
+fn default_ret_mse_init() -> f64 {
+    0.0025
+}
+
+fn default_brier_init() -> f64 {
+    0.20
 }
 
 impl Default for OnlineResidualCalibrator {
@@ -4599,14 +4747,27 @@ impl Default for OnlineResidualCalibrator {
 
 impl OnlineResidualCalibrator {
     pub fn new(d_latent: usize) -> Self {
+        let dim = d_latent.clamp(1, 512);
         Self {
             bias_dd: 0.0,
-            w_dd: vec![0.0; d_latent.clamp(1, 512)],
+            w_dd: vec![0.0; dim],
             base_brier_ema: 0.20,
             online_brier_ema: 0.20,
             n_realized: 0,
             bar_seq: 0,
             pending_by_sym: HashMap::new(),
+            bias_ret: 0.0,
+            w_ret: vec![0.0; dim],
+            base_ret_mse_ema: 0.0025,
+            online_ret_mse_ema: 0.0025,
+            n_ret_realized: 0,
+            episodic_entries: VecDeque::with_capacity(260),
+            epi_base_brier_ema: 0.20,
+            epi_brier_ema: 0.20,
+            epi_n_dd: 0,
+            epi_base_ret_mse_ema: 0.0025,
+            epi_ret_mse_ema: 0.0025,
+            epi_n_ret: 0,
         }
     }
 
@@ -4627,6 +4788,122 @@ impl OnlineResidualCalibrator {
         }
         ((self.base_brier_ema - self.online_brier_ema) / self.base_brier_ema * 100.0)
             .clamp(-100.0, 100.0)
+    }
+
+    pub fn trust_ret_alpha(&self) -> f64 {
+        if self.n_ret_realized < 48
+            || !self.base_ret_mse_ema.is_finite()
+            || !self.online_ret_mse_ema.is_finite()
+            || self.base_ret_mse_ema <= 1e-9
+        {
+            return 0.0;
+        }
+        if self.online_ret_mse_ema < self.base_ret_mse_ema {
+            let rel_gain = (self.base_ret_mse_ema - self.online_ret_mse_ema) / self.base_ret_mse_ema;
+            (rel_gain / 0.08).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn ret_mse_gain_pct(&self) -> f64 {
+        if self.n_ret_realized < 12 || self.base_ret_mse_ema <= 1e-9 {
+            return 0.0;
+        }
+        ((self.base_ret_mse_ema - self.online_ret_mse_ema) / self.base_ret_mse_ema * 100.0)
+            .clamp(-100.0, 100.0)
+    }
+
+    pub fn epi_trust_dd(&self) -> f64 {
+        if self.epi_n_dd < 48 || !self.epi_base_brier_ema.is_finite() || !self.epi_brier_ema.is_finite() {
+            return 0.0;
+        }
+        if self.epi_brier_ema < self.epi_base_brier_ema {
+            ((self.epi_base_brier_ema - self.epi_brier_ema) / 0.015).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn epi_trust_ret(&self) -> f64 {
+        if self.epi_n_ret < 48
+            || !self.epi_base_ret_mse_ema.is_finite()
+            || !self.epi_ret_mse_ema.is_finite()
+            || self.epi_base_ret_mse_ema <= 1e-9
+        {
+            return 0.0;
+        }
+        if self.epi_ret_mse_ema < self.epi_base_ret_mse_ema {
+            let rel_gain =
+                (self.epi_base_ret_mse_ema - self.epi_ret_mse_ema) / self.epi_base_ret_mse_ema;
+            (rel_gain / 0.08).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn query_episodic(&self, z_norm: &[f32]) -> Option<(f64, f64, usize)> {
+        if self.episodic_entries.len() < 12 {
+            return None;
+        }
+        let mut w_sum = 0.0f64;
+        let mut dd_sum = 0.0f64;
+        let mut ret_sum = 0.0f64;
+        let mut matched = 0usize;
+        for ep in &self.episodic_entries {
+            let sim = cosine_sim_f32(z_norm, &ep.z_norm);
+            if sim >= 0.78 {
+                let w = ((sim - 0.75) * 4.0).powi(2).max(1e-4);
+                w_sum += w;
+                dd_sum += w * (ep.y_dd as f64);
+                ret_sum += w * (ep.realized_ret_24h as f64);
+                matched += 1;
+            }
+        }
+        if matched >= 6 && w_sum > 1e-9 {
+            Some((
+                (dd_sum / w_sum).clamp(0.0, 1.0),
+                (ret_sum / w_sum).clamp(-0.20, 0.20),
+                matched,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn insert_episodic_diverse(&mut self, entry: EpisodicMemoryEntry) {
+        const MAX_EPISODES: usize = 256;
+        // Diversity-preserving reservoir: if an almost-identical state exists (cos > 0.96),
+        // refresh it in-place rather than flooding memory with redundant consecutive hours.
+        let mut best_idx: Option<usize> = None;
+        let mut best_sim = 0.96f64;
+        for (idx, ep) in self.episodic_entries.iter().enumerate() {
+            let sim = cosine_sim_f32(&entry.z_norm, &ep.z_norm);
+            if sim > best_sim {
+                best_sim = sim;
+                best_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = best_idx {
+            if let Some(slot) = self.episodic_entries.get_mut(idx) {
+                slot.realized_ret_24h = 0.5 * slot.realized_ret_24h + 0.5 * entry.realized_ret_24h;
+                slot.realized_dd_24h = 0.5 * slot.realized_dd_24h + 0.5 * entry.realized_dd_24h;
+                slot.y_dd = entry.y_dd;
+            }
+            return;
+        }
+        if self.episodic_entries.len() >= MAX_EPISODES {
+            self.episodic_entries.pop_front();
+        }
+        self.episodic_entries.push_back(entry);
+    }
+
+    fn delta_ret_from_norm(&self, z_norm: &[f32]) -> f64 {
+        let mut dot = 0.0;
+        for (w, &z) in self.w_ret.iter().zip(z_norm.iter()) {
+            dot += (*w) * (z as f64);
+        }
+        (self.bias_ret + dot).clamp(-0.04, 0.04)
     }
 
     fn normalize_latent(latent: &[f32], dim: usize) -> Vec<f32> {
@@ -4653,8 +4930,7 @@ impl OnlineResidualCalibrator {
         (self.bias_dd + dot).clamp(-0.75, 0.75)
     }
 
-    /// Advances causal bar clock, realizes any buffered predictions aged `>= 24` bars using
-    /// observed closes/lows, updates online weights, and returns calibrated `(p_dd_24h, p_dd_7d)`.
+    /// Backward-compatible wrapper calibrating `(p_dd_24h, p_dd_7d)`.
     pub fn observe_and_calibrate_symbol(
         &mut self,
         sym: &str,
@@ -4665,8 +4941,47 @@ impl OnlineResidualCalibrator {
         bar_low: f64,
         vol_24h: f64,
     ) -> (f64, f64) {
+        let (c24, c7d, _) = self.observe_and_calibrate_symbol_v5(
+            sym,
+            latent,
+            base_p_dd_24h,
+            base_p_dd_7d,
+            0.0,
+            bar_close,
+            bar_low,
+            vol_24h,
+            0.0,
+        );
+        (c24, c7d)
+    }
+
+    /// Full CLA-1 continual update: realizes 24h-lagged drawdown + return outcomes, updates
+    /// self-gated hazard head, surprise-accelerated fast-weight return adapter, and diversity-preserving
+    /// episodic regime memory, returning calibrated `(p_dd_24h, p_dd_7d, q50_24h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_and_calibrate_symbol_v5(
+        &mut self,
+        sym: &str,
+        latent: &[f32],
+        base_p_dd_24h: f64,
+        base_p_dd_7d: f64,
+        base_q50_24h: f64,
+        bar_close: f64,
+        bar_low: f64,
+        vol_24h: f64,
+        surprise_z: f64,
+    ) -> (f64, f64, f64) {
+        let q50_clean = if base_q50_24h.is_finite() {
+            base_q50_24h.clamp(-0.25, 0.25)
+        } else {
+            0.0
+        };
         if !(bar_close.is_finite() && bar_close > 0.0) {
-            return (base_p_dd_24h.clamp(0.0, 1.0), base_p_dd_7d.clamp(0.0, 1.0));
+            return (
+                base_p_dd_24h.clamp(0.0, 1.0),
+                base_p_dd_7d.clamp(0.0, 1.0),
+                q50_clean,
+            );
         }
         let low_eff = if bar_low.is_finite() && bar_low > 0.0 {
             bar_low.min(bar_close)
@@ -4674,8 +4989,11 @@ impl OnlineResidualCalibrator {
             bar_close
         };
         let dim = self.w_dd.len();
+        if self.w_ret.len() != dim {
+            self.w_ret = vec![0.0; dim];
+        }
         let cur_seq = self.bar_seq;
-        let trust = self.trust_alpha();
+        let surp_mult = 1.0 + 0.50 * surprise_z.clamp(0.0, 3.0);
 
         let mut realized: Vec<CalPendingSample> = Vec::new();
         {
@@ -4703,6 +5021,34 @@ impl OnlineResidualCalibrator {
             let dd_real = (1.0 - s.min_close / s.entry_close.max(1e-12)).max(0.0);
             let thresh = (2.0 * s.vol_24h.max(1e-4) * 24.0_f64.sqrt()).clamp(0.03, 0.15);
             let y_dd = if dd_real >= thresh { 1.0 } else { 0.0 };
+            let ret_real = ((bar_close / s.entry_close.max(1e-12)) - 1.0).clamp(-0.25, 0.25);
+
+            // 1. Causal OOS evaluation of Episodic Regime Memory BEFORE inserting `s`
+            if let Some((epi_dd, epi_ret, _)) = self.query_episodic(&s.z_norm) {
+                let bb = (s.base_p_dd_24h - y_dd).powi(2);
+                let eb = (epi_dd - y_dd).powi(2);
+                if self.epi_n_dd == 0 {
+                    self.epi_base_brier_ema = bb;
+                    self.epi_brier_ema = eb;
+                } else {
+                    self.epi_base_brier_ema = 0.985 * self.epi_base_brier_ema + 0.015 * bb;
+                    self.epi_brier_ema = 0.985 * self.epi_brier_ema + 0.015 * eb;
+                }
+                self.epi_n_dd = self.epi_n_dd.saturating_add(1);
+
+                let br = (s.base_q50_24h - ret_real).powi(2);
+                let er = (epi_ret - ret_real).powi(2);
+                if self.epi_n_ret == 0 {
+                    self.epi_base_ret_mse_ema = br;
+                    self.epi_ret_mse_ema = er;
+                } else {
+                    self.epi_base_ret_mse_ema = 0.985 * self.epi_base_ret_mse_ema + 0.015 * br;
+                    self.epi_ret_mse_ema = 0.985 * self.epi_ret_mse_ema + 0.015 * er;
+                }
+                self.epi_n_ret = self.epi_n_ret.saturating_add(1);
+            }
+
+            // 2. Causal OOS evaluation + update of Drawdown Hazard Head
             let dl = self.delta_logit_from_norm(&s.z_norm);
             let p_onl = sigmoid_f64(logit_clamped(s.base_p_dd_24h) + dl);
             let bb = (s.base_p_dd_24h - y_dd).powi(2);
@@ -4716,10 +5062,10 @@ impl OnlineResidualCalibrator {
             }
             self.n_realized = self.n_realized.saturating_add(1);
             let grad = p_onl - y_dd;
-            self.bias_dd = (self.bias_dd * 0.9985 - 0.015 * grad).clamp(-0.65, 0.65);
+            self.bias_dd = (self.bias_dd * 0.9985 - 0.015 * surp_mult * grad).clamp(-0.65, 0.65);
             let mut sq = 0.0;
             for (w, &zv) in self.w_dd.iter_mut().zip(s.z_norm.iter()) {
-                *w = (*w) * 0.997 - 0.010 * grad * (zv as f64);
+                *w = (*w) * 0.997 - 0.010 * surp_mult * grad * (zv as f64);
                 sq += (*w) * (*w);
             }
             let norm = sq.sqrt();
@@ -4729,10 +5075,48 @@ impl OnlineResidualCalibrator {
                     *w *= sc;
                 }
             }
+
+            // 3. Causal OOS evaluation + surprise-gated update of Fast-Weight Return Adapter
+            let dr = self.delta_ret_from_norm(&s.z_norm);
+            let ret_onl = (s.base_q50_24h + dr).clamp(-0.20, 0.20);
+            let base_mse = (s.base_q50_24h - ret_real).powi(2);
+            let onl_mse = (ret_onl - ret_real).powi(2);
+            if self.n_ret_realized == 0 {
+                self.base_ret_mse_ema = base_mse;
+                self.online_ret_mse_ema = onl_mse;
+            } else {
+                self.base_ret_mse_ema = 0.985 * self.base_ret_mse_ema + 0.015 * base_mse;
+                self.online_ret_mse_ema = 0.985 * self.online_ret_mse_ema + 0.015 * onl_mse;
+            }
+            self.n_ret_realized = self.n_ret_realized.saturating_add(1);
+            let r_err = (ret_onl - ret_real).clamp(-0.10, 0.10);
+            self.bias_ret = (self.bias_ret * 0.998 - 0.018 * surp_mult * r_err).clamp(-0.03, 0.03);
+            let mut rsq = 0.0;
+            for (w, &zv) in self.w_ret.iter_mut().zip(s.z_norm.iter()) {
+                *w = (*w) * 0.996 - 0.015 * surp_mult * r_err * (zv as f64);
+                rsq += (*w) * (*w);
+            }
+            let rnorm = rsq.sqrt();
+            if rnorm > 0.25 && rnorm.is_finite() {
+                let sc = 0.25 / rnorm;
+                for w in &mut self.w_ret {
+                    *w *= sc;
+                }
+            }
+
+            // 4. Insert realized episode into diversity-preserving Episodic Regime Memory
+            self.insert_episodic_diverse(EpisodicMemoryEntry {
+                z_norm: s.z_norm,
+                realized_ret_24h: ret_real as f32,
+                realized_dd_24h: dd_real as f32,
+                y_dd: if y_dd > 0.5 { 1 } else { 0 },
+            });
         }
 
+        let trust = self.trust_alpha();
+        let trust_ret = self.trust_ret_alpha();
         let z_norm = Self::normalize_latent(latent, dim);
-        let (cal24, cal7d) = if trust > 1e-6 {
+        let (mut cal24, mut cal7d) = if trust > 1e-6 {
             let dl = self.delta_logit_from_norm(&z_norm);
             (
                 sigmoid_f64(logit_clamped(base_p_dd_24h) + trust * dl),
@@ -4742,6 +5126,27 @@ impl OnlineResidualCalibrator {
             (base_p_dd_24h.clamp(0.0, 1.0), base_p_dd_7d.clamp(0.0, 1.0))
         };
 
+        let mut cal_q50 = if trust_ret > 1e-6 {
+            (q50_clean + trust_ret * self.delta_ret_from_norm(&z_norm)).clamp(-0.20, 0.20)
+        } else {
+            q50_clean
+        };
+
+        // Self-gated Episodic Regime Memory blend (only when OOS accuracy strictly beats frozen base)
+        if let Some((epi_dd, epi_ret, _)) = self.query_episodic(&z_norm) {
+            let et_dd = self.epi_trust_dd();
+            if et_dd > 1e-6 {
+                let blend = 0.35 * et_dd;
+                cal24 = ((1.0 - blend) * cal24 + blend * epi_dd).clamp(0.0, 1.0);
+                cal7d = ((1.0 - 0.5 * blend) * cal7d + (0.5 * blend) * epi_dd).clamp(0.0, 1.0);
+            }
+            let et_ret = self.epi_trust_ret();
+            if et_ret > 1e-6 {
+                let blend = 0.35 * et_ret;
+                cal_q50 = ((1.0 - blend) * cal_q50 + blend * epi_ret).clamp(-0.20, 0.20);
+            }
+        }
+
         let q = self
             .pending_by_sym
             .entry(sym.to_string())
@@ -4750,6 +5155,7 @@ impl OnlineResidualCalibrator {
             bar_seq: cur_seq,
             z_norm,
             base_p_dd_24h: base_p_dd_24h.clamp(0.0, 1.0),
+            base_q50_24h: q50_clean,
             entry_close: bar_close,
             min_close: low_eff,
             vol_24h: vol_24h.max(1e-4),
@@ -4758,7 +5164,7 @@ impl OnlineResidualCalibrator {
             q.pop_front();
         }
 
-        (cal24, cal7d)
+        (cal24, cal7d, cal_q50)
     }
 
     pub fn advance_bar_clock(&mut self) {
@@ -4778,6 +5184,26 @@ impl OnlineResidualCalibrator {
         self.bias_dd = self.bias_dd.clamp(-0.65, 0.65);
         self.base_brier_ema = self.base_brier_ema.clamp(0.0, 1.0);
         self.online_brier_ema = self.online_brier_ema.clamp(0.0, 1.0);
+        if self.w_ret.len() != expected_dim || self.w_ret.iter().any(|w| !w.is_finite()) {
+            self.w_ret = vec![0.0; expected_dim];
+            self.bias_ret = 0.0;
+            self.n_ret_realized = 0;
+        }
+        if !self.bias_ret.is_finite() {
+            self.bias_ret = 0.0;
+        }
+        self.bias_ret = self.bias_ret.clamp(-0.03, 0.03);
+        if !self.base_ret_mse_ema.is_finite() || self.base_ret_mse_ema <= 0.0 {
+            self.base_ret_mse_ema = 0.0025;
+        }
+        if !self.online_ret_mse_ema.is_finite() || self.online_ret_mse_ema <= 0.0 {
+            self.online_ret_mse_ema = 0.0025;
+        }
+        self.episodic_entries
+            .retain(|e| e.z_norm.len() == expected_dim && e.realized_ret_24h.is_finite() && e.realized_dd_24h.is_finite());
+        while self.episodic_entries.len() > 256 {
+            self.episodic_entries.pop_front();
+        }
         true
     }
 }
@@ -4803,6 +5229,18 @@ pub struct OnlineStepJepaMetaLearner {
     pub latest_step_trace: Vec<StepReasoningEntry>,
     #[serde(default)]
     pub calibrator: OnlineResidualCalibrator,
+    #[serde(default = "default_expert_rebal")]
+    pub expert_bars_since_rebal: [usize; 5],
+    #[serde(default)]
+    pub expert_peak_close: [HashMap<String, f64>; 5],
+    #[serde(default)]
+    pub expert_entry_close: [HashMap<String, f64>; 5],
+    #[serde(default)]
+    pub symbol_eligibility: HashMap<String, f64>,
+}
+
+fn default_expert_rebal() -> [usize; 5] {
+    [1000; 5]
 }
 
 impl Default for OnlineStepJepaMetaLearner {
@@ -4842,7 +5280,26 @@ impl OnlineStepJepaMetaLearner {
             last_avg_depth: 1.0,
             latest_step_trace: Vec::new(),
             calibrator: OnlineResidualCalibrator::new(48),
+            expert_bars_since_rebal: default_expert_rebal(),
+            expert_peak_close: Default::default(),
+            expert_entry_close: Default::default(),
+            symbol_eligibility: HashMap::new(),
         }
+    }
+
+    pub fn decay_eligibility(&mut self) {
+        for v in self.symbol_eligibility.values_mut() {
+            *v *= 0.96;
+        }
+        self.symbol_eligibility.retain(|_, v| v.abs() > 1e-4);
+    }
+
+    pub fn record_trade_eligibility(&mut self, sym: &str, realized_ret: f64) {
+        if !realized_ret.is_finite() {
+            return;
+        }
+        let e = self.symbol_eligibility.entry(sym.to_string()).or_insert(0.0);
+        *e = (*e + realized_ret.clamp(-0.15, 0.15)).clamp(-0.15, 0.15);
     }
 
     pub fn expert_algos(base: &AllocationAlgorithm) -> [Option<(AllocationAlgorithm, f64)>; 5] {
@@ -4869,13 +5326,15 @@ impl OnlineStepJepaMetaLearner {
         e3.vol_scale_power = 1.5;
 
         let mut e4 = b;
-        e4.lambda_dd = 0.35;
-        e4.top_k = 10;
+        e4.lambda_dd = 0.65;
+        e4.top_k = 4;
         e4.trend_floor = -0.35;
-        e4.tau_tilt = 0.15;
-        e4.vol_scale_power = 1.0;
+        e4.tau_tilt = 0.22;
+        e4.vol_scale_power = 1.5;
+        e4.rebalance_cadence_h = 24;
+        e4.trailing_stop_vol_mult = 2.0;
 
-        [None, Some((e1, 0.55)), Some((e2, 0.85)), Some((e3, 0.95)), Some((e4, 0.95))]
+        [None, Some((e1, 0.55)), Some((e2, 0.85)), Some((e3, 0.95)), Some((e4, 0.45))]
     }
 
     pub fn dominant_and_demoted(&self) -> (String, String) {
@@ -4973,8 +5432,8 @@ impl OnlineStepJepaMetaLearner {
     ) {
         if !self.last_closes.is_empty() {
             let surp_pos = self.last_surprise_z.clamp(0.0, 3.0);
-            let eta_t = 18.0 * (1.0 + 0.55 * surp_pos);
-            let gamma_t = 0.9965 - 0.0025 * (surp_pos / 3.0);
+            let eta_t = 20.0 * (1.0 + 0.50 * surp_pos);
+            let gamma_t = 0.9975 - 0.0020 * (surp_pos / 3.0);
             let alpha_share = 0.0035 + 0.0025 * (surp_pos / 3.0);
 
             let mut log_w = [0.0f64; 5];
@@ -5006,7 +5465,7 @@ impl OnlineStepJepaMetaLearner {
                 let new_dd = (1.0 - self.expert_equity[ei] / self.expert_peak[ei].max(1e-9)).max(0.0);
                 let dd_inc = (new_dd - self.expert_dd[ei]).max(0.0);
                 self.expert_dd[ei] = new_dd;
-                let util = (r_e - 0.35 * dd_inc).clamp(-0.08, 0.08);
+                let util = (r_e - 0.25 * dd_inc).clamp(-0.08, 0.08);
                 log_w[ei] = self.pi[ei].max(1e-12).ln() * gamma_t + eta_t * util;
                 if log_w[ei] > max_lw {
                     max_lw = log_w[ei];
@@ -5096,6 +5555,8 @@ pub struct ArasCoreEngine {
     bars_held: HashMap<String, usize>,
     bars_since_exit: HashMap<String, usize>,
     peak_close: HashMap<String, f64>,
+    entry_close: HashMap<String, f64>,
+    profit_trimmed: HashSet<String>,
     bars_since_rebalance: usize,
     candidate_smoother: DrawdownHazardSmoother,
     candidate_smoother_7d: DrawdownHazardSmoother,
@@ -5175,6 +5636,8 @@ impl ArasCoreEngine {
             bars_held: HashMap::new(),
             bars_since_exit: HashMap::new(),
             peak_close: HashMap::new(),
+            entry_close: HashMap::new(),
+            profit_trimmed: HashSet::new(),
             bars_since_rebalance: usize::MAX / 2,
             candidate_smoother: DrawdownHazardSmoother::new(),
             candidate_smoother_7d: DrawdownHazardSmoother::new(),
@@ -5383,6 +5846,16 @@ impl ArasCoreEngine {
             _ => None,
         };
 
+        // Precompute effective constraints (used both for shadow expert stepping and final allocation).
+        let mut eff_constraints = *user_caps;
+        let news_cap_clamped = news_caution_cap.map(|c| c.clamp(0.0, 1.0));
+        if let Some(cap) = news_cap_clamped {
+            eff_constraints.user_reserve_floor = eff_constraints
+                .user_reserve_floor
+                .clamp(0.0, 0.99)
+                .max(1.0 - cap);
+        }
+
         let mut latest_regime_probs = self.latest_status.regime_probs;
         let mut latest_regime = MarketRegime::from_index(
             latest_regime_probs
@@ -5394,6 +5867,7 @@ impl ArasCoreEngine {
         );
 
         let n_new_bars = new_timestamps.len();
+        let expert_specs_loop = OnlineStepJepaMetaLearner::expert_algos(&algo);
         for ts in new_timestamps {
             let mut row: Vec<Option<Bar>> = Vec::with_capacity(symbols.len());
             let mut holding: Vec<HoldingContext> = Vec::with_capacity(symbols.len());
@@ -5416,6 +5890,7 @@ impl ArasCoreEngine {
 
             if let Some(step) = step_out {
                 self.online_meta.calibrator.advance_bar_clock();
+                self.online_meta.decay_eligibility();
                 let mut dd24_sum = 0.0;
                 let mut dd7d_sum = 0.0;
                 let mut dd_cnt = 0usize;
@@ -5431,20 +5906,23 @@ impl ArasCoreEngine {
                         if let Ok(mut pred) = self.weights.forward_step(&inp, rec) {
                             if self.weights.is_v4() {
                                 if let Some(b) = row[i] {
-                                    let (cal24, cal7d) = self
+                                    let (cal24, cal7d, cal_q50) = self
                                         .online_meta
                                         .calibrator
-                                        .observe_and_calibrate_symbol(
+                                        .observe_and_calibrate_symbol_v5(
                                             sym,
                                             &pred.latent,
                                             pred.drawdown_hazard.p_dd_24h,
                                             pred.drawdown_hazard.p_dd_7d,
+                                            pred.quantiles.q50_24h,
                                             b.close,
                                             b.low,
                                             fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4),
+                                            self.online_meta.last_surprise_z,
                                         );
                                     pred.drawdown_hazard.p_dd_24h = cal24;
                                     pred.drawdown_hazard.p_dd_7d = cal7d;
+                                    pred.quantiles.q50_24h = cal_q50;
                                 }
                             }
                             dd24_sum += pred.drawdown_hazard.p_dd_24h;
@@ -5457,7 +5935,7 @@ impl ArasCoreEngine {
                             self.latest_predictions.insert(sym.clone(), pred);
                         }
                     }
-                    // Track hold duration, cooldown counts, and peak close causally across bar steps.
+                    // Track hold duration, entry/peak closes, profit-trim wave, and causal eligibility.
                     let cur_w = current_weights.get(sym).copied().unwrap_or(0.0);
                     let bar_close = row[i].map(|b| b.close).unwrap_or(0.0);
                     if cur_w > 1e-6 {
@@ -5465,14 +5943,26 @@ impl ArasCoreEngine {
                         *e = e.saturating_add(1);
                         self.bars_since_exit.insert(sym.clone(), usize::MAX / 2);
                         if bar_close > 0.0 {
+                            self.entry_close.entry(sym.clone()).or_insert(bar_close);
                             let pk = self.peak_close.entry(sym.clone()).or_insert(bar_close);
                             if bar_close > *pk {
+                                // Clear profit-trim flag if coin breaks >= 5% above prior peak
+                                if self.profit_trimmed.contains(sym) && bar_close > (*pk) * 1.05 {
+                                    self.profit_trimmed.remove(sym);
+                                }
                                 *pk = bar_close;
                             }
                         }
                     } else {
+                        if let Some(entry_px) = self.entry_close.remove(sym) {
+                            if bar_close > 0.0 && entry_px > 0.0 {
+                                let trade_ret = (bar_close / entry_px) - 1.0;
+                                self.online_meta.record_trade_eligibility(sym, trade_ret);
+                            }
+                        }
                         self.bars_held.insert(sym.clone(), 0);
                         self.peak_close.remove(sym);
+                        self.profit_trimmed.remove(sym);
                         let e = self
                             .bars_since_exit
                             .entry(sym.clone())
@@ -5501,21 +5991,155 @@ impl ArasCoreEngine {
                         }
                     }
                     latest_regime = MarketRegime::from_index(best_r);
+
+                    // True per-expert causal shadow stepping on EVERY bar (zero fake churn, works during hydration!)
+                    if self.weights.is_v4() {
+                        let mut bar_closes = HashMap::with_capacity(symbols.len());
+                        for (i, sym) in symbols.iter().enumerate() {
+                            if let Some(b) = row[i] {
+                                if b.close > 0.0 {
+                                    bar_closes.insert(sym.clone(), b.close);
+                                }
+                            }
+                        }
+                        let bar_raw_dd = raw_p_dd_24.max(raw_p_dd_7d);
+                        let mut next_exp_maps: [HashMap<String, f64>; 5] = Default::default();
+                        for ei in 1..5 {
+                            if let Some((ealgo, max_inv)) = expert_specs_loop[ei] {
+                                self.online_meta.expert_bars_since_rebal[ei] =
+                                    self.online_meta.expert_bars_since_rebal[ei].saturating_add(1);
+                                let e_is_rebal = ealgo.rebalance_cadence_h <= 1
+                                    || self.online_meta.expert_bars_since_rebal[ei] >= ealgo.rebalance_cadence_h;
+                                let (_, _, e24) = self.online_meta.smooth24[ei].update(bar_raw_dd, &ealgo);
+                                let (_, _, e7d) = self.online_meta.smooth7d[ei].update(bar_raw_dd, &ealgo);
+                                let eff_e = e24.max(e7d);
+                                let mut ec = eff_constraints;
+                                ec.user_reserve_floor =
+                                    ec.user_reserve_floor.max((1.0 - max_inv).clamp(0.05, 0.95));
+
+                                let mut e_inputs = Vec::with_capacity(symbols.len());
+                                for sym in &symbols {
+                                    let is_green = shariah_green
+                                        .and_then(|m| m.get(sym).copied())
+                                        .unwrap_or(true);
+                                    let is_managed = managed_allowed
+                                        .and_then(|m| m.get(sym).copied())
+                                        .unwrap_or(true);
+                                    let ew = self.online_meta.last_expert_weights[ei]
+                                        .get(sym)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let px = bar_closes.get(sym).copied().unwrap_or(0.0);
+                                    let (e_trail_dd, e_unreal) = if ew > 1e-6 && px > 0.0 {
+                                        let epk = self.online_meta.expert_peak_close[ei]
+                                            .entry(sym.clone())
+                                            .or_insert(px);
+                                        if px > *epk {
+                                            *epk = px;
+                                        }
+                                        let eent = *self.online_meta.expert_entry_close[ei]
+                                            .entry(sym.clone())
+                                            .or_insert(px);
+                                        (
+                                            (1.0 - px / (*epk).max(1e-12)).max(0.0),
+                                            (px / eent.max(1e-12)) - 1.0,
+                                        )
+                                    } else {
+                                        self.online_meta.expert_peak_close[ei].remove(sym);
+                                        self.online_meta.expert_entry_close[ei].remove(sym);
+                                        (0.0, 0.0)
+                                    };
+                                    let elig_s = self
+                                        .online_meta
+                                        .symbol_eligibility
+                                        .get(sym)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    if let (Some(fr), Some(pred)) = (
+                                        self.latest_features.get(sym),
+                                        self.latest_predictions.get(sym),
+                                    ) {
+                                        let (trend_score, xs_rs_blend, q50_eff, neural_leader) =
+                                            compute_symbol_trend_and_rs(fr, pred, self.weights.is_trained);
+                                        let v24 = fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4);
+                                        let daily_vol = (v24 * 24.0_f64.sqrt()).max(0.015);
+                                        let r24_norm = (fr.raw[sbta_features::F_RET_24H] / daily_vol).clamp(-2.5, 2.5);
+                                        let short_tr = 0.65 * fr.raw[sbta_features::F_TSMOM_7D] + 0.35 * r24_norm;
+                                        e_inputs.push(SymbolAllocationInput {
+                                            symbol: sym.clone(),
+                                            shariah_green: is_green,
+                                            managed_allowed: is_managed,
+                                            realized_vol_24h: v24,
+                                            realized_vol_30d: fr.vol_30d.max(1e-4),
+                                            spread_est: fr.raw[sbta_features::F_AR_SPREAD].max(0.0002),
+                                            current_weight: ew,
+                                            bars_held: if ew > 1e-6 { 24 } else { 0 },
+                                            bars_since_exit: 100,
+                                            ret_1h_z: fr.z[sbta_features::F_RET_1H],
+                                            xs_rs_rank_24h: fr.raw[sbta_features::F_XS_RANK_24H],
+                                            xs_rs_blend,
+                                            trend_score,
+                                            q50_expected_ret: q50_eff,
+                                            model_rs_rank: neural_leader,
+                                            p_dd_24h: pred.drawdown_hazard.p_dd_24h,
+                                            p_dd_7d: pred.drawdown_hazard.p_dd_7d,
+                                            trailing_dd_from_peak: e_trail_dd,
+                                            is_rebalance_bar: e_is_rebal,
+                                            short_trend_score: short_tr,
+                                            unrealized_ret: e_unreal,
+                                            eligibility_score: elig_s,
+                                            profit_trimmed: false,
+                                        });
+                                    } else {
+                                        e_inputs.push(SymbolAllocationInput {
+                                            symbol: sym.clone(),
+                                            shariah_green: is_green,
+                                            managed_allowed: is_managed,
+                                            realized_vol_24h: 0.015,
+                                            realized_vol_30d: 0.015,
+                                            spread_est: 0.0005,
+                                            current_weight: ew,
+                                            bars_held: 0,
+                                            bars_since_exit: 100,
+                                            ret_1h_z: 0.0,
+                                            xs_rs_rank_24h: 0.0,
+                                            xs_rs_blend: 0.0,
+                                            trend_score: -1.0,
+                                            q50_expected_ret: 0.0,
+                                            model_rs_rank: 0.0,
+                                            p_dd_24h: bar_raw_dd,
+                                            p_dd_7d: bar_raw_dd,
+                                            trailing_dd_from_peak: e_trail_dd,
+                                            is_rebalance_bar: e_is_rebal,
+                                            short_trend_score: -1.0,
+                                            unrealized_ret: e_unreal,
+                                            eligibility_score: elig_s,
+                                            profit_trimmed: false,
+                                        });
+                                    }
+                                }
+                                let eplan = compute_target_weights(&e_inputs, eff_e, &ec, &ealgo);
+                                if e_is_rebal {
+                                    self.online_meta.expert_bars_since_rebal[ei] = 0;
+                                }
+                                for (si, dec) in eplan.decisions.iter().enumerate() {
+                                    if dec.executable_weight > 1e-6 {
+                                        next_exp_maps[ei].insert(symbols[si].clone(), dec.executable_weight);
+                                    }
+                                }
+                            }
+                        }
+                        self.online_meta.update_from_realized_closes(
+                            &bar_closes,
+                            &next_exp_maps,
+                            eff_constraints.fee_bps_roundtrip * 0.5 / 10_000.0,
+                        );
+                    }
                 }
             }
         }
         if n_new_bars > 0 {
             self.bars_since_rebalance = self.bars_since_rebalance.saturating_add(n_new_bars);
-        }
-
-        // 4. Build effective constraints with optional news caution exposure cap.
-        let mut eff_constraints = *user_caps;
-        let news_cap_clamped = news_caution_cap.map(|c| c.clamp(0.0, 1.0));
-        if let Some(cap) = news_cap_clamped {
-            eff_constraints.user_reserve_floor = eff_constraints
-                .user_reserve_floor
-                .clamp(0.0, 0.99)
-                .max(1.0 - cap);
         }
 
         let raw_dd = self.hazard_smoother.last_raw.max(self.hazard_smoother_7d.last_raw);
@@ -5556,6 +6180,23 @@ impl ArasCoreEngine {
             } else {
                 0.0
             };
+            let unreal_ret = if cur_w > 1e-6 && latest_close > 0.0 {
+                let ent = self.entry_close.get(sym).copied().unwrap_or(latest_close);
+                if ent > 0.0 {
+                    (latest_close / ent) - 1.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let elig_s = self
+                .online_meta
+                .symbol_eligibility
+                .get(sym)
+                .copied()
+                .unwrap_or(0.0);
+            let already_trimmed = self.profit_trimmed.contains(sym);
 
             if let (Some(fr), Some(pred)) = (
                 self.latest_features.get(sym),
@@ -5564,11 +6205,15 @@ impl ArasCoreEngine {
                 ready_flags.push(true);
                 let (trend_score, xs_rs_blend, q50_eff, neural_leader) =
                     compute_symbol_trend_and_rs(fr, pred, self.weights.is_trained);
+                let v24 = fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4);
+                let daily_vol = (v24 * 24.0_f64.sqrt()).max(0.015);
+                let r24_norm = (fr.raw[sbta_features::F_RET_24H] / daily_vol).clamp(-2.5, 2.5);
+                let short_tr = 0.65 * fr.raw[sbta_features::F_TSMOM_7D] + 0.35 * r24_norm;
                 inputs.push(SymbolAllocationInput {
                     symbol: sym.clone(),
                     shariah_green: is_green,
                     managed_allowed: is_managed,
-                    realized_vol_24h: fr.raw[sbta_features::F_PARK_VOL_24H].max(1e-4),
+                    realized_vol_24h: v24,
                     realized_vol_30d: fr.vol_30d.max(1e-4),
                     spread_est: fr.raw[sbta_features::F_AR_SPREAD].max(0.0002),
                     current_weight: cur_w,
@@ -5584,6 +6229,10 @@ impl ArasCoreEngine {
                     p_dd_7d: pred.drawdown_hazard.p_dd_7d,
                     trailing_dd_from_peak: trail_dd,
                     is_rebalance_bar,
+                    short_trend_score: short_tr,
+                    unrealized_ret: unreal_ret,
+                    eligibility_score: elig_s,
+                    profit_trimmed: already_trimmed,
                 });
             } else {
                 ready_flags.push(false);
@@ -5607,47 +6256,27 @@ impl ArasCoreEngine {
                     p_dd_7d: ema_dd,
                     trailing_dd_from_peak: trail_dd,
                     is_rebalance_bar,
+                    short_trend_score: 0.0,
+                    unrealized_ret: unreal_ret,
+                    eligibility_score: elig_s,
+                    profit_trimmed: already_trimmed,
                 });
             }
         }
 
         // 6. Compute unified StepJEPA Online Fixed-Share Hedge meta-blended target weights
-        // (falls back to single incumbent plan on legacy v1/v2/v3 checkpoints).
+        // using each expert's true persistent shadow portfolio (zero fake hourly churn!).
         let inc_plan = compute_target_weights(&inputs, eff_dd, &eff_constraints, &algo);
         let meta_exec_weights: Vec<f64> = if self.weights.is_v4() {
-            let expert_specs = OnlineStepJepaMetaLearner::expert_algos(&algo);
-            let mut next_exp_maps: [HashMap<String, f64>; 5] = Default::default();
             let mut raw_blend = vec![0.0f64; symbols.len()];
-            for ei in 0..5 {
-                if let Some((ealgo, max_inv)) = expert_specs[ei] {
-                    let (_, _, e24) = self.online_meta.smooth24[ei].update(raw_dd, &ealgo);
-                    let (_, _, e7d) = self.online_meta.smooth7d[ei].update(raw_dd, &ealgo);
-                    let eff_e = e24.max(e7d);
-                    let mut ec = eff_constraints;
-                    ec.user_reserve_floor = ec.user_reserve_floor.max((1.0 - max_inv).clamp(0.05, 0.95));
-                    let eplan = compute_target_weights(&inputs, eff_e, &ec, &ealgo);
-                    for (si, dec) in eplan.decisions.iter().enumerate() {
-                        raw_blend[si] += self.online_meta.pi[ei] * dec.executable_weight;
-                        if dec.executable_weight > 1e-6 {
-                            next_exp_maps[ei].insert(symbols[si].clone(), dec.executable_weight);
-                        }
-                    }
+            for ei in 1..5 {
+                for (si, sym) in symbols.iter().enumerate() {
+                    let ew = self.online_meta.last_expert_weights[ei]
+                        .get(sym)
+                        .copied()
+                        .unwrap_or(0.0);
+                    raw_blend[si] += self.online_meta.pi[ei] * ew;
                 }
-            }
-            if n_new_bars > 0 {
-                let mut cur_closes = HashMap::with_capacity(symbols.len());
-                for sym in &symbols {
-                    if let Some(last_b) = self.bar_history.get(sym).and_then(|v| v.last()) {
-                        if last_b.close > 0.0 {
-                            cur_closes.insert(sym.clone(), last_b.close);
-                        }
-                    }
-                }
-                self.online_meta.update_from_realized_closes(
-                    &cur_closes,
-                    &next_exp_maps,
-                    eff_constraints.fee_bps_roundtrip * 0.5 / 10_000.0,
-                );
             }
             let min_ticket_frac = if eff_constraints.total_equity_usd > 0.0
                 && eff_constraints.min_order_usd > 0.0
@@ -5679,6 +6308,29 @@ impl ArasCoreEngine {
                 .map(|(i, inp)| {
                     if !inp.shariah_green || !inp.managed_allowed {
                         return 0.0;
+                    }
+                    // Off-cadence reactive loss-cut & parabolic profit-take trim directly from held position state!
+                    if inp.current_weight > 1e-6 && algo.trailing_stop_vol_mult > 0.0 {
+                        let daily_vol = (inp.realized_vol_24h * 24.0_f64.sqrt()).max(0.015);
+                        if inp.trailing_dd_from_peak >= algo.trailing_stop_vol_mult * daily_vol
+                            || inp.unrealized_ret <= -(algo.trailing_stop_vol_mult * 1.15 * daily_vol)
+                        {
+                            return 0.0;
+                        }
+                        if inp.current_weight > 0.04
+                            && !inp.profit_trimmed
+                            && inp.unrealized_ret >= (4.5 * daily_vol).max(0.12)
+                            && (inp.ret_1h_z < -0.80
+                                || inp.q50_expected_ret < -0.005
+                                || inp.p_dd_24h >= 0.35)
+                        {
+                            let trim_w = (inp.current_weight * 0.65).clamp(0.0, max_c);
+                            if min_ticket_frac > 0.0 && trim_w < min_ticket_frac {
+                                return 0.0;
+                            }
+                            self.profit_trimmed.insert(symbols[i].clone());
+                            return trim_w;
+                        }
                     }
                     let rb = projected_blend[i].clamp(0.0, max_c);
                     if is_rebalance_bar {
@@ -5927,6 +6579,10 @@ impl ArasCoreEngine {
             online_cal_trust_pct: (online_meta.calibrator.trust_alpha() * 100.0 * 10.0).round() / 10.0,
             online_cal_brier_gain_pct: (online_meta.calibrator.brier_gain_pct() * 10.0).round() / 10.0,
             active_capital_slots,
+            episodic_memory_count: online_meta.calibrator.episodic_entries.len(),
+            episodic_trust_pct: (online_meta.calibrator.epi_trust_dd().max(online_meta.calibrator.epi_trust_ret()) * 100.0 * 10.0).round() / 10.0,
+            online_ret_trust_pct: (online_meta.calibrator.trust_ret_alpha() * 100.0 * 10.0).round() / 10.0,
+            online_ret_mse_gain_pct: (online_meta.calibrator.ret_mse_gain_pct() * 10.0).round() / 10.0,
         }
     }
 }
@@ -6087,6 +6743,10 @@ mod tests {
                 p_dd_7d: 0.1,
                 trailing_dd_from_peak: 0.0,
                 is_rebalance_bar: true,
+                short_trend_score: 0.9,
+                unrealized_ret: 0.0,
+                eligibility_score: 0.0,
+                profit_trimmed: false,
             },
             SymbolAllocationInput {
                 symbol: "REDCOIN".into(),
@@ -6108,6 +6768,10 @@ mod tests {
                 p_dd_7d: 0.0,
                 trailing_dd_from_peak: 0.0,
                 is_rebalance_bar: true,
+                short_trend_score: 1.2,
+                unrealized_ret: 0.0,
+                eligibility_score: 0.0,
+                profit_trimmed: false,
             },
             SymbolAllocationInput {
                 symbol: "ETHUSDT".into(),
@@ -6129,6 +6793,10 @@ mod tests {
                 p_dd_7d: 0.1,
                 trailing_dd_from_peak: 0.0,
                 is_rebalance_bar: true,
+                short_trend_score: 0.6,
+                unrealized_ret: 0.0,
+                eligibility_score: 0.0,
+                profit_trimmed: false,
             },
             SymbolAllocationInput {
                 symbol: "SOLUSDT".into(),
@@ -6150,6 +6818,10 @@ mod tests {
                 p_dd_7d: 0.1,
                 trailing_dd_from_peak: 0.0,
                 is_rebalance_bar: true,
+                short_trend_score: -0.6,
+                unrealized_ret: 0.0,
+                eligibility_score: 0.0,
+                profit_trimmed: false,
             },
         ];
 
@@ -7055,6 +7727,85 @@ mod tests {
         assert_eq!(eng2.online_meta.calibrator.n_realized, eng1.online_meta.calibrator.n_realized);
         assert!((eng2.online_meta.calibrator.bias_dd - eng1.online_meta.calibrator.bias_dd).abs() < 1e-9);
         assert!(eng2.import_online_state_json("{\"pi\":[5.0,5.0,5.0,5.0,5.0]}").is_err());
+    }
+
+    #[test]
+    fn cla1_episodic_memory_fast_weight_adapter_and_profit_take_work_causally() {
+        let mut cal = OnlineResidualCalibrator::new(48);
+        let mut px = 100.0f64;
+        for step in 0..140u64 {
+            let mut lat = vec![0.05f32; 48];
+            lat[(step % 48) as usize] = 0.85;
+            cal.advance_bar_clock();
+            let (_c24, _c7d, _q50) = cal.observe_and_calibrate_symbol_v5(
+                "BTCUSDT",
+                &lat,
+                0.70,
+                0.70,
+                -0.02, // frozen head overly bearish during steady climb
+                px,
+                px * 0.996,
+                0.008,
+                1.2,
+            );
+            px *= 1.0012;
+        }
+        assert!(cal.n_ret_realized >= 90);
+        assert!(
+            cal.online_ret_mse_ema < cal.base_ret_mse_ema,
+            "fast-weight return adapter must beat biased base MSE ({:.6} < {:.6})",
+            cal.online_ret_mse_ema,
+            cal.base_ret_mse_ema
+        );
+        assert!(cal.trust_ret_alpha() > 0.25);
+        assert!(
+            !cal.episodic_entries.is_empty() && cal.episodic_entries.len() <= 256,
+            "episodic memory must populate cleanly and stay bounded <= 256"
+        );
+
+        // Verify backward-compatible import of a legacy v3.4.0 JSON payload missing new CLA-1 fields
+        let legacy_json = r#"{"pi":[0.2,0.2,0.2,0.2,0.2],"expert_equity":[1,1,1,1,1],"expert_peak":[1,1,1,1,1],"expert_dd":[0,0,0,0,0],"last_expert_weights":[{},{},{},{},{}],"last_closes":{},"smooth24":[{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false}],"smooth7d":[{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false},{"ema":0,"effective":0,"last_raw":0,"initialized":false}],"latent_pred_queue":{},"surprise_ema_mean":0,"surprise_ema_var":0.04,"surprise_init":false,"last_surprise_z":0,"last_avg_depth":1,"latest_step_trace":[]}"#;
+        let w = load_embedded_aras_core().expect("embedded ARASCOR1 v4");
+        let mut eng = ArasCoreEngine::from_weights(w, None, None, false);
+        eng.import_online_state_json(legacy_json)
+            .expect("legacy v3.4.0 online state must migrate cleanly");
+
+        // Verify off-cadence parabolic profit-take trim locks 35% of an extended winner cleanly
+        let mut algo = AllocationAlgorithm::default();
+        algo.trailing_stop_vol_mult = 3.0;
+        let caps = HardRiskConstraints::default();
+        let inp = vec![SymbolAllocationInput {
+            symbol: "BTCUSDT".into(),
+            shariah_green: true,
+            managed_allowed: true,
+            realized_vol_24h: 0.006, // daily_vol ~ 2.94%, 4.5x = 13.2%
+            realized_vol_30d: 0.006,
+            spread_est: 0.0002,
+            current_weight: 0.20,
+            bars_held: 48,
+            bars_since_exit: 100,
+            ret_1h_z: -1.1, // momentum stalling
+            xs_rs_rank_24h: 0.5,
+            xs_rs_blend: 0.5,
+            trend_score: 0.8,
+            q50_expected_ret: -0.006,
+            model_rs_rank: 0.5,
+            p_dd_24h: 0.36,
+            p_dd_7d: 0.20,
+            trailing_dd_from_peak: 0.01,
+            is_rebalance_bar: false, // off-cadence!
+            short_trend_score: 0.5,
+            unrealized_ret: 0.16, // +16% winner!
+            eligibility_score: 0.0,
+            profit_trimmed: false,
+        }];
+        let plan = compute_target_weights(&inp, 0.10, &caps, &algo);
+        assert!(plan.decisions[0].should_trade, "parabolic winner must trim off-cadence");
+        assert!(
+            (plan.decisions[0].executable_weight - 0.13).abs() < 1e-6,
+            "expected 65% retained (0.13), got {}",
+            plan.decisions[0].executable_weight
+        );
     }
 
     trait OptionExt<T> {

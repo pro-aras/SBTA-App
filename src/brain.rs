@@ -871,7 +871,7 @@ impl BrainEngine {
         // Build coin postures from live hub, falling back to latest ArasCoreAllocationDecision if available
         let fallback_postures: Vec<CoinLivePosture> = self
             .latest_aras_core_allocation()
-            .map(|alloc| build_coin_postures_from_allocation(&alloc, None))
+            .map(|alloc| build_coin_postures_from_allocation(&alloc, None, None))
             .unwrap_or_default();
 
         let guard = self.telemetry.lock();
@@ -6633,12 +6633,16 @@ mod tests {
 pub fn build_coin_postures_from_allocation(
     alloc: &ArasCoreAllocationDecision,
     red_set: Option<&HashSet<String>>,
+    green_map: Option<&HashMap<String, bool>>,
 ) -> Vec<CoinLivePosture> {
     let mut out = Vec::with_capacity(alloc.decisions.len());
     for d in &alloc.decisions {
         let sym_u = d.symbol.to_ascii_uppercase();
         let asset = sym_u.trim_end_matches("USDT").to_string();
         let is_red = red_set.map(|s| s.contains(&sym_u)).unwrap_or(false);
+        let is_green = green_map
+            .and_then(|m| m.get(&sym_u).copied())
+            .unwrap_or(!is_red);
         let cur_pct = (d.current_weight * 1000.0).round() / 10.0;
         let raw_pct = (d.raw_target_weight * 1000.0).round() / 10.0;
         let exec_pct = (d.executable_weight * 1000.0).round() / 10.0;
@@ -6702,7 +6706,14 @@ pub fn build_coin_postures_from_allocation(
             expected_24h_pct: exp_24h_pct,
             drawdown_risk_pct: dd_pct,
             relative_strength_pct: rs_pct,
-            shariah_status: if is_red { "RED" } else { "GREEN" }.to_string(),
+            shariah_status: if is_red {
+                "RED"
+            } else if !is_green {
+                "AMBER"
+            } else {
+                "GREEN"
+            }
+            .to_string(),
             reason: clean_reason,
         });
     }

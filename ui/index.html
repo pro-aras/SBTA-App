@@ -12457,6 +12457,8 @@ html[data-theme="light"] .judge-card.fail {
                 <div class="chip-bar">
                   <span class="pill ${st.trained ? 'pill-pos' : 'pill-warn'}">${st.trained ? 'Active' : 'Calibrating'}</span>
                   <span class="pill ${probActive ? 'pill-warn' : 'pill-neutral'}">${probActive ? `Probation ${probPct}%` : `Gen ${genNum} Verified`}</span>
+                  ${Number(st.episodic_memory_count || 0) > 0 ? `<span class="pill pill-info">Episodic Memory ${Number(st.episodic_memory_count)} · ${Math.round(Number(st.episodic_trust_pct || 0))}% trust</span>` : ''}
+                  ${Number(st.online_ret_mse_gain_pct || 0) > 0.5 ? `<span class="pill pill-pos">Fast-Weight +${Number(st.online_ret_mse_gain_pct).toFixed(1)}%</span>` : ''}
                 </div>
               </div>
               <div class="aras-core-kpi-grid">

@@ -1721,7 +1721,19 @@ impl SpotEngine {
                 ("calm", format!("Calm · {active_shocks} elevated signals"))
             };
             let decays_at_iso = if max_int >= 5 && max_decay_hrs > 0.1 {
-                (Utc::now() + chrono::Duration::minutes((max_decay_hrs * 60.0) as i64)).to_rfc3339()
+                let matched_ts = news
+                    .items
+                    .iter()
+                    .find(|it| it.title == top_hl)
+                    .and_then(|it| chrono::DateTime::parse_from_rfc3339(it.ts_iso.trim()).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(Utc::now);
+                let target = matched_ts + chrono::Duration::minutes((max_decay_hrs * 60.0) as i64);
+                if target > Utc::now() {
+                    target.to_rfc3339()
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             };
@@ -1759,9 +1771,72 @@ impl SpotEngine {
             Some(&shariah_green_map),
             Some(&managed_allowed_map),
         );
-        let live_postures =
-            crate::brain::build_coin_postures_from_allocation(&aras_decision, Some(&red_set));
+        let live_postures = crate::brain::build_coin_postures_from_allocation(
+            &aras_decision,
+            Some(&red_set),
+            Some(&shariah_green_map),
+        );
         brain.update_coin_postures(live_postures);
+
+        // Record live 4h Aras Core prediction receipts into `jepa_efference_episodes`
+        // (strictly throttled per coin per hour) so Open Prediction Receipts grade against real outcomes.
+        {
+            let now_dt = Utc::now();
+            let due_4h = (now_dt + chrono::Duration::hours(4)).to_rfc3339();
+            let reg_idx = aras_decision.predicted_regime.index() as i64;
+            let reg_lbl = aras_decision.predicted_regime.label().to_string();
+            let mut logged_receipts = 0usize;
+            for dec in &aras_decision.decisions {
+                if logged_receipts >= 6 {
+                    break;
+                }
+                if !shariah_green_map.get(&dec.symbol).copied().unwrap_or(false) {
+                    continue;
+                }
+                if dec.blocked_reason.as_deref() == Some("warming_up_causal_features") {
+                    continue;
+                }
+                let entry_px = ticker_map
+                    .get(&dec.symbol)
+                    .map(|x| x.0)
+                    .unwrap_or(0.0);
+                if entry_px <= 0.0 || btc_px <= 0.0 {
+                    continue;
+                }
+                let action_lbl = if dec.should_trade && dec.trade_delta > 0.005 {
+                    "SPOT_BUY"
+                } else if dec.should_trade && dec.trade_delta < -0.005 {
+                    "SPOT_TRIM"
+                } else if dec.current_weight > 0.005 {
+                    "HOLD_SPOT"
+                } else {
+                    "WAIT_CASH"
+                };
+                if ledger.has_recent_jepa_episode(&dec.symbol, action_lbl, 3_600) {
+                    continue;
+                }
+                let ep = crate::ledger::NewJepaEfferenceEpisode {
+                    committed_iso: now_iso.clone(),
+                    due_iso: due_4h.clone(),
+                    symbol: dec.symbol.clone(),
+                    horizon_sec: 14_400,
+                    horizon_hours: 4,
+                    chosen_action: action_lbl.to_string(),
+                    entry_px_usd: entry_px,
+                    btc_entry_px_usd: btc_px,
+                    obs_json: "[]".to_string(),
+                    regime_idx: reg_idx,
+                    regime_label: reg_lbl.clone(),
+                    pred_ret_bps: (dec.q50_24h * 10_000.0).round() as i64,
+                    pred_dd_bps: (dec.p_dd_24h * 10_000.0).round() as i64,
+                    pred_sigma_bps: (dec.realized_vol_24h * 24.0_f64.sqrt() * 10_000.0).round() as i64,
+                    branches_json: "[]".to_string(),
+                };
+                if ledger.insert_jepa_efference_episode(&ep).is_ok() {
+                    logged_receipts += 1;
+                }
+            }
+        }
 
         let mut cycle_blocks: HashMap<String, String> = HashMap::new();
         for dec in &aras_decision.decisions {
