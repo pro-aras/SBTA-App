@@ -25,8 +25,8 @@ use crate::cmm::{CmmEngine, CmmStatus, CmmStepSignal};
 use crate::fact_math_guard::audit_reply_grounding;
 use crate::harness::{
     HarnessBenchmark, HarnessCompletion, HarnessModelCatalogResponse,
-    HarnessStatus, ModelSetupStatus, NewsClassificationJson, PositionDecisionJson, QwenHarness,
-    StreamChunk, ThinkingMode, TradePlanJson,
+    HarnessStatus, ModelSetupStatus, NewsClassificationJson, QwenHarness,
+    StreamChunk, ThinkingMode,
 };
 use crate::ip_monitor::read_ip_monitor_status;
 use crate::jepa_core::{
@@ -2970,31 +2970,6 @@ impl BrainEngine {
             ));
         }
         res
-    }
-
-    pub async fn propose_trade_plan_with_4b(
-        &self,
-        prompt: &str,
-        max_cap_bps: i64,
-    ) -> Result<TradePlanJson, String> {
-        let sys = "You are Aras AI, SBTA's autonomous 1x Halal Spot portfolio manager. Decide BUY_SPOT or WAIT_CASH net of 20 bps fees using market signals, dynamic cash reserve target, news intensity, CMM regime state (if present), and signed-valence past lessons. Zero leverage, zero shorting, zero riba. Output strict schema JSON.";
-        let (plan, _) = self
-            .harness
-            .propose_trade_plan_json(sys, prompt, max_cap_bps)
-            .await?;
-        Ok(plan)
-    }
-
-    pub async fn propose_position_decision_with_4b(
-        &self,
-        prompt: &str,
-    ) -> Result<PositionDecisionJson, String> {
-        let sys = "You are Aras AI, SBTA's autonomous 1x Halal Spot portfolio manager reviewing an open Spot position. Decide HOLD, TRIM, EXIT_SPOT, or TRAIL_TIGHT net of 20 bps fees based on live P&L, trend/momentum, news risk, and signed-valence memory. Output strict schema JSON.";
-        let (dec, _) = self
-            .harness
-            .propose_position_decision_json(sys, prompt)
-            .await?;
-        Ok(dec)
     }
 
     /// Generates a live, time- and portfolio-aware greeting + proactive status briefing via Aras AI
@@ -6194,15 +6169,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strategy_evolution_brain_has_no_llm_proposal_hook() {
-        let src = include_str!("brain.rs");
-        for needle in [
+    fn strategy_evolution_brain_is_llm_free_by_construction() {
+        let brain_src = include_str!("brain.rs");
+        let algo_src = include_str!("algo_evo.rs");
+        let aras_src = include_str!("aras_core.rs");
+        let harness_src = include_str!("harness.rs");
+        let spot_src = include_str!("spot_engine.rs");
+
+        // No strategy proposal, parameter, ranking, or promotion path may wire in LLM proposals.
+        let forbidden = [
             ["propose_algo_", "qwen35"].concat(),
             ["propose_algorithm_", "json"].concat(),
+            ["propose_trade_plan_", "with_4b"].concat(),
+            ["propose_position_decision_", "with_4b"].concat(),
+            ["llm_", "proposal"].concat(),
+        ];
+        for (name, src) in [
+            ("brain.rs", brain_src),
+            ("algo_evo.rs", algo_src),
+            ("aras_core.rs", aras_src),
+            ("spot_engine.rs", spot_src),
+        ] {
+            for needle in &forbidden {
+                assert!(
+                    !src.contains(needle.as_str()),
+                    "LLM strategy hook `{needle}` must not exist in {name}"
+                );
+            }
+        }
+
+        // Aras Core allocation and GP/QD ranking must not depend on the LLM harness at all.
+        for needle in [
+            ["Qwen", "Harness"].concat(),
+            ["chat_", "complete"].concat(),
+            ["classify_headline_", "with_4b"].concat(),
+        ] {
+            for (name, src) in [("aras_core.rs", aras_src), ("algo_evo.rs", algo_src)] {
+                assert!(
+                    !src.contains(needle.as_str()),
+                    "LLM harness hook `{needle}` must not exist in {name}"
+                );
+            }
+        }
+
+        // Harness retains JSON-schema decoding only for news classification and diagnostics;
+        // trade-plan and position-decision proposal generators stay removed.
+        for needle in [
+            ["propose_trade_plan_", "json"].concat(),
+            ["propose_position_decision_", "json"].concat(),
+            ["Trade", "PlanJson"].concat(),
+            ["Position", "DecisionJson"].concat(),
         ] {
             assert!(
-                !src.contains(&needle),
-                "LLM strategy hook `{needle}` must not exist in brain.rs"
+                !harness_src.contains(needle.as_str()),
+                "LLM trade/position proposal hook `{needle}` must not exist in harness.rs"
             );
         }
     }
