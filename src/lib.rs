@@ -16,6 +16,7 @@ pub mod life_log;
 pub mod live_feeds;
 pub mod money;
 pub mod server;
+pub mod shadow_bridge;
 pub mod shariah;
 pub mod spot_engine;
 pub mod system_guard;

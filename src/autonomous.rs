@@ -970,9 +970,11 @@ pub fn enforce_profile_risk_caps(
     cal.dynamic_max_drawdown_pct = round1(cal.dynamic_max_drawdown_pct.min(max_dd));
 }
 
-/// Builds a fresh `AutonomousCalibration` directly from already-scanned cycle data
-/// inside `SpotEngine::run_cycle` (zero redundant HTTP calls) and persists it cleanly.
-pub fn calibrate_from_cycle_data(
+/// Builds the exact same `AutonomousCalibration` as `calibrate_from_cycle_data` but is
+/// strictly read-only: never saves calibration state, never touches `app_meta`, and never
+/// persists CMM timestamps. Used by shadow-only bridge evaluations.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_calibration_from_cycle_data(
     ledger: &LedgerDb,
     vault: &VaultManager,
     execution_mode: &str,
@@ -981,6 +983,7 @@ pub fn calibrate_from_cycle_data(
     news_items: &[NewsItem],
     cmm_lookup: &HashMap<String, CmmStepSignal>,
     usd_to_aed: f64,
+    utc_now: DateTime<Utc>,
 ) -> AutonomousCalibration {
     let has_key = has_matching_binance_key(vault, execution_mode);
     let (account_snapshot, held_map) = read_synced_account_snapshot(ledger, has_key, usd_to_aed);
@@ -1024,11 +1027,37 @@ pub fn calibrate_from_cycle_data(
         cmm_available,
         recommended_coins: market.recommended_coins,
         account_snapshot,
-        utc_now: Utc::now(),
+        utc_now,
     });
     if let Ok(profile) = ledger.get_profile() {
         enforce_profile_risk_caps(&mut cal, &profile);
     }
+    cal
+}
+
+/// Builds a fresh `AutonomousCalibration` directly from already-scanned cycle data
+/// inside `SpotEngine::run_cycle` (zero redundant HTTP calls) and persists it cleanly.
+pub fn calibrate_from_cycle_data(
+    ledger: &LedgerDb,
+    vault: &VaultManager,
+    execution_mode: &str,
+    shariah_compliant_count: usize,
+    candles_1h_map: &HashMap<String, Vec<CandlePoint>>,
+    news_items: &[NewsItem],
+    cmm_lookup: &HashMap<String, CmmStepSignal>,
+    usd_to_aed: f64,
+) -> AutonomousCalibration {
+    let cal = preview_calibration_from_cycle_data(
+        ledger,
+        vault,
+        execution_mode,
+        shariah_compliant_count,
+        candles_1h_map,
+        news_items,
+        cmm_lookup,
+        usd_to_aed,
+        Utc::now(),
+    );
     if !cmm_lookup.is_empty() {
         let newest_ts = candles_1h_map
             .get("BTCUSDT")
@@ -1673,5 +1702,82 @@ mod tests {
         assert!(cal.dynamic_cash_reserve_pct >= 35.0);
         assert!(cal.dynamic_daily_loss_stop_pct <= 1.5);
         assert!(cal.dynamic_max_drawdown_pct <= 5.0);
+    }
+
+    #[test]
+    fn preview_calibration_is_read_only_while_calibrate_persists() {
+        let dir = std::env::temp_dir().join(format!("sbta_auto_preview_{}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vault = VaultManager::open_at(dir.clone()).expect("vault");
+        let ledger = LedgerDb::open(&dir).expect("ledger");
+        let mut candles = HashMap::new();
+        let mut bars = Vec::new();
+        let mut px = 100.0;
+        for i in 0..80 {
+            px *= if i % 4 == 0 { 0.998 } else { 1.0025 };
+            bars.push(CandlePoint {
+                ts_ms: i * 3_600_000,
+                open: px * 0.999,
+                high: px * 1.004,
+                low: px * 0.996,
+                close: px,
+                volume: 500.0,
+            });
+        }
+        let last_ts = bars.last().map(|b| b.ts_ms).unwrap_or(0);
+        candles.insert("BTCUSDT".to_string(), bars);
+        let cmm: HashMap<String, CmmStepSignal> = HashMap::from([(
+            "BTCUSDT".to_string(),
+            CmmStepSignal {
+                trained: true,
+                bull_edge_prob: 0.2,
+                vol_regime: 0.8,
+                risk_off_score: 0.85,
+                conviction: 0.9,
+                sink_attention_share: 0.1,
+                ltm_attention_share: 0.2,
+                step_count: 3,
+            },
+        )]);
+        let now = weekday_utc();
+        let preview = preview_calibration_from_cycle_data(
+            &ledger,
+            &vault,
+            "testnet",
+            8,
+            &candles,
+            &[],
+            &cmm,
+            3.6725,
+            now,
+        );
+        assert_eq!(ledger.get_meta(AUTONOMOUS_META_KEY, ""), "");
+        assert_eq!(ledger.get_meta(CMM_LAST_BAR_TS_KEY, ""), "");
+        let preview_again = preview_calibration_from_cycle_data(
+            &ledger,
+            &vault,
+            "testnet",
+            8,
+            &candles,
+            &[],
+            &cmm,
+            3.6725,
+            now,
+        );
+        assert_eq!(preview, preview_again);
+        assert_eq!(preview.updated_at_iso, now.to_rfc3339());
+
+        // The live path still persists calibration and the CMM bar timestamp exactly as before.
+        let persisted =
+            calibrate_from_cycle_data(&ledger, &vault, "testnet", 8, &candles, &[], &cmm, 3.6725);
+        assert_eq!(persisted.regime, preview.regime);
+        assert_eq!(persisted.dynamic_max_coin_pct, preview.dynamic_max_coin_pct);
+        assert_eq!(
+            persisted.dynamic_cash_reserve_pct,
+            preview.dynamic_cash_reserve_pct
+        );
+        assert!(!ledger.get_meta(AUTONOMOUS_META_KEY, "").is_empty());
+        assert_eq!(ledger.get_meta(CMM_LAST_BAR_TS_KEY, ""), last_ts.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

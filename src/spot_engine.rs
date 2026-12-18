@@ -16,8 +16,10 @@ use crate::algo_evo::{
     evolve_archive_on_bundles, CoinMarketBundle, DeterministicRng, EvolutionArchiveSummary,
     EvolutionConfig, EvolutionRunReport, MIN_REAL_BARS_FOR_WF,
 };
-use crate::aras_core::HardRiskConstraints;
-use crate::autonomous::{calibrate_from_cycle_data, read_synced_account_snapshot};
+use crate::aras_core::{ArasCoreAllocationDecision, HardRiskConstraints};
+use crate::autonomous::{
+    calibrate_from_cycle_data, preview_calibration_from_cycle_data, read_synced_account_snapshot,
+};
 use crate::binance::{
     fetch_live_tickers, fetch_spot_candles_ohlcv, fetch_spot_klines_1h,
     fetch_spot_klines_1h_paginated, fetch_spot_klines_interval_before, generate_client_order_id,
@@ -42,6 +44,10 @@ use crate::ledger::{
 use crate::life_log::{
     chosen_three_action, outcome_event, receipt_event, ReceiptDraft, LIFE_LOG_RECEIPT_HORIZON_SEC,
     LIFE_LOG_RECEIPT_THROTTLE_SECS,
+};
+use crate::shadow_bridge::{
+    evaluate_cmm_shadow_calibration, evaluate_gp_qd_shadow_sleeves, shadow_bridge_event,
+    GpQdShadowEvaluation,
 };
 use crate::shariah::{
     evaluate_pre_trade_veto, normalize_symbol, PreTradeVetoRequest, UnwindEvent,
@@ -1602,6 +1608,37 @@ impl SpotEngine {
         );
         brain.sync_aras_operational_memory(ledger, vault, &autonomous_cal);
 
+        // Step 2 shadow bridge (CMM): real CMM step signals + in-memory calibration preview.
+        // Shadow-only: `autonomous_cal`, `active_*`, `aras_constraints`, sizing, and orders
+        // above/below remain driven exclusively by the live empty CMM map until approved.
+        let cmm_shadow_lookup = collect_live_cmm_signals(
+            ledger,
+            brain,
+            &candles_1h_map,
+            &btc_candles_1h,
+            cmm_trained,
+        );
+        let cmm_shadow_eval = if cmm_shadow_lookup.is_empty() {
+            None
+        } else {
+            let preview_cal = preview_calibration_from_cycle_data(
+                ledger,
+                vault,
+                &profile.execution_mode,
+                total_shariah_green_count.max(green_coins.len()),
+                &candles_1h_map,
+                &news.items,
+                &cmm_shadow_lookup,
+                usd_to_aed,
+                Utc::now(),
+            );
+            Some(evaluate_cmm_shadow_calibration(
+                &autonomous_cal,
+                &preview_cal,
+                &cmm_shadow_lookup,
+            ))
+        };
+
         // P0-5: User profile risk limits act as hard upper ceilings / reserve floors even in Autonomous mode.
         let user_max_coin_pct = profile.max_coin_alloc_pct.clamp(2.0, 50.0);
         let user_reserve_floor_pct = profile.reserve_cash_pct.clamp(0.0, 80.0);
@@ -1872,6 +1909,30 @@ impl SpotEngine {
             Some(&shariah_green_map),
         );
         brain.update_coin_postures(live_postures);
+
+        // Step 2 shadow bridge (GP/QD archive): archived champions evaluated as shadow
+        // expert sleeves on the same causal features, logged append-only. Read-only with
+        // respect to `aras_decision`, target weights, sizing, risk gates, and orders.
+        let gp_qd_shadow_eval = evaluate_live_gp_qd_shadow(
+            ledger,
+            brain,
+            &aras_decision,
+            &candles_1h_map,
+            &btc_candles_1h,
+            &news_lookup,
+            &cmm_shadow_lookup,
+        );
+        {
+            let cycle_id = format!("cycle-{}-{}", cycles, now_iso);
+            if let Some(ev) = shadow_bridge_event(
+                &now_iso,
+                &cycle_id,
+                cmm_shadow_eval.as_ref(),
+                gp_qd_shadow_eval.as_ref(),
+            ) {
+                let _ = ledger.append_life_log(&ev);
+            }
+        }
 
         // Record live 4h Aras Core prediction receipts into `jepa_efference_episodes`
         // (strictly throttled per coin per hour) so Open Prediction Receipts grade against real outcomes.
@@ -2943,6 +3004,113 @@ fn news_signal_to_score(sig: &NewsSignal) -> f64 {
         "bullish" => mag,
         "bearish" | "caution_shariah" => -mag,
         _ => 0.0,
+    }
+}
+
+/// Step 2 shadow bridge (CMM): computes real causal CMM step signals on the cycle's closed
+/// 1h bars using the bar-timestamp-dedup persistent CMM state. Shadow-only: the returned map
+/// is used exclusively for read-only calibration preview and `life_log`, never for live caps.
+fn collect_live_cmm_signals(
+    ledger: &LedgerDb,
+    brain: &BrainEngine,
+    candles_1h_map: &HashMap<String, Vec<CandlePoint>>,
+    btc_candles_1h: &[CandlePoint],
+    cmm_trained: bool,
+) -> HashMap<String, CmmStepSignal> {
+    if !cmm_trained || btc_candles_1h.len() < 5 {
+        return HashMap::new();
+    }
+    let mut syms: Vec<&String> = candles_1h_map.keys().collect();
+    syms.sort();
+    let mut out = HashMap::new();
+    for sym in syms {
+        let Some(bars) = candles_1h_map.get(sym) else {
+            continue;
+        };
+        if bars.len() < 16 {
+            continue;
+        }
+        let obs_seq = build_cmm_obs_seq(bars, btc_candles_1h);
+        if obs_seq.is_empty() {
+            continue;
+        }
+        let latest_bar_ts_ms = bars.last().map(|b| b.ts_ms).unwrap_or(0);
+        if let Some(sig) =
+            brain.step_cmm_symbol_bars_dedup(ledger, sym, &obs_seq, latest_bar_ts_ms)
+        {
+            if sig.trained {
+                out.insert(sym.clone(), sig);
+            }
+        }
+    }
+    out
+}
+
+/// Step 2 shadow bridge (GP/QD): loads the archive read-only (via the existing ledger
+/// loader) and evaluates archived champions as shadow expert sleeves on the cycle's causal
+/// features. Returns `None` on empty/malformed archive or when no sleeve pick exists.
+fn evaluate_live_gp_qd_shadow(
+    ledger: &LedgerDb,
+    brain: &BrainEngine,
+    aras_decision: &ArasCoreAllocationDecision,
+    candles_1h_map: &HashMap<String, Vec<CandlePoint>>,
+    btc_candles_1h: &[CandlePoint],
+    news_lookup: &HashMap<String, NewsSignal>,
+    cmm_lookup: &HashMap<String, CmmStepSignal>,
+) -> Option<GpQdShadowEvaluation> {
+    let archive = ledger.load_evolution_archive().ok()?;
+    if archive.niches.is_empty() {
+        return None;
+    }
+    let mut holding_by_symbol: HashMap<String, bool> = HashMap::new();
+    let mut chosen_by_symbol: HashMap<String, crate::jepa_core::ThreeAction> = HashMap::new();
+    for dec in &aras_decision.decisions {
+        holding_by_symbol.insert(dec.symbol.clone(), dec.current_weight > 0.005);
+        chosen_by_symbol.insert(
+            dec.symbol.clone(),
+            chosen_three_action(dec.should_trade, dec.trade_delta),
+        );
+    }
+    let mut syms: Vec<&String> = candles_1h_map.keys().collect();
+    syms.sort();
+    let bundles: Vec<CoinMarketBundle> = syms
+        .into_iter()
+        .filter_map(|sym| {
+            let bars = candles_1h_map.get(sym)?;
+            if bars.len() < 16 {
+                return None;
+            }
+            let news_score = news_lookup
+                .get(sym)
+                .map(news_signal_to_score)
+                .unwrap_or(0.0);
+            Some(CoinMarketBundle {
+                symbol: sym.clone(),
+                horizon: "1h".to_string(),
+                bars_1h: bars.clone(),
+                bars_15m: Vec::new(),
+                bars_4h: Vec::new(),
+                btc_bars_1h: btc_candles_1h.to_vec(),
+                news_sentiment_score: news_score,
+                cmm_signal: cmm_lookup.get(sym).cloned(),
+            })
+        })
+        .collect();
+    if bundles.is_empty() {
+        return None;
+    }
+    let stance_weights = brain.aras_core_status().online_stance_weights;
+    let eval = evaluate_gp_qd_shadow_sleeves(
+        &archive,
+        &bundles,
+        &holding_by_symbol,
+        &chosen_by_symbol,
+        stance_weights,
+    );
+    if eval.picks.is_empty() {
+        None
+    } else {
+        Some(eval)
     }
 }
 

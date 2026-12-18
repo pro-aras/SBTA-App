@@ -4629,7 +4629,7 @@ fn default_stance_weights() -> [f64; 5] {
     [0.2; 5]
 }
 
-const ONLINE_STANCE_NAMES: [&str; 5] = [
+pub const ONLINE_STANCE_NAMES: [&str; 5] = [
     "Cash Preservation",
     "Defensive Low-Vol",
     "Balanced StepJEPA",
