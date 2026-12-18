@@ -714,10 +714,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             let mut ep_tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 ep_tick.tick().await;
-                let Some(earliest_due) = st_fast_ep.ledger.earliest_due_jepa_episode_iso() else {
-                    continue;
-                };
-                if Utc::now().to_rfc3339() < earliest_due {
+                let now_rfc = Utc::now().to_rfc3339();
+                let jepa_due = st_fast_ep
+                    .ledger
+                    .earliest_due_jepa_episode_iso()
+                    .map(|earliest| now_rfc >= earliest)
+                    .unwrap_or(false);
+                let life_due = st_fast_ep
+                    .ledger
+                    .earliest_due_life_receipt_iso()
+                    .map(|earliest| now_rfc >= earliest)
+                    .unwrap_or(false);
+                if !jepa_due && !life_due {
                     continue;
                 }
                 let is_testnet = st_fast_ep

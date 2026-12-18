@@ -31,13 +31,17 @@ use crate::fact_math_guard::{
 };
 use crate::jepa_core::{
     compute_realized_action_net_bps, default_live_jepa_path, run_single_factor_post_mortem,
-    save_jepa_atomic, verify_shadow_and_promote_multiscale, ActionPrimitive, CausalHypothesis,
-    CounterfactualDecision, JepaEvolutionReport, JepaTrainingSample, MarkovRegimeView,
-    MultiScaleTrainSeries, JEPA_NUM_REGIMES, JEPA_OBS_DIM,
+    save_jepa_atomic, score_three_actions, verify_shadow_and_promote_multiscale, ActionPrimitive,
+    CausalHypothesis, CounterfactualDecision, JepaEvolutionReport, JepaTrainingSample,
+    MarkovRegimeView, MultiScaleTrainSeries, ThreeActionScore, JEPA_NUM_REGIMES, JEPA_OBS_DIM,
 };
 use crate::ledger::{
     ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb, PositionMetaRow,
     SyncOrigin,
+};
+use crate::life_log::{
+    chosen_three_action, outcome_event, receipt_event, ReceiptDraft, LIFE_LOG_RECEIPT_HORIZON_SEC,
+    LIFE_LOG_RECEIPT_THROTTLE_SECS,
 };
 use crate::shariah::{
     evaluate_pre_trade_veto, normalize_symbol, PreTradeVetoRequest, UnwindEvent,
@@ -715,6 +719,7 @@ impl SpotEngine {
         brain: &BrainEngine,
         is_testnet: bool,
     ) -> usize {
+        let _ = Self::resolve_due_life_receipts(ledger, is_testnet).await;
         let now_iso = Utc::now().to_rfc3339();
         let due = match ledger.list_due_jepa_episodes(&now_iso, 24) {
             Ok(v) if !v.is_empty() => v,
@@ -826,6 +831,80 @@ impl SpotEngine {
                         );
                     }
                 }
+            }
+        }
+        resolved_cnt
+    }
+
+    /// Resolves matured life-log decision receipts by appending realized `outcome` events.
+    /// Shadow-first memory: never changes allocation, sizing, or execution gates.
+    pub async fn resolve_due_life_receipts(ledger: &LedgerDb, is_testnet: bool) -> usize {
+        let now_iso = Utc::now().to_rfc3339();
+        let due = match ledger.list_due_life_receipts(&now_iso, 32) {
+            Ok(v) if !v.is_empty() => v,
+            _ => return 0,
+        };
+        let mut syms: Vec<String> = vec!["BTCUSDT".to_string()];
+        for rec in &due {
+            let s = rec.symbol.to_ascii_uppercase();
+            if !s.is_empty() && !syms.contains(&s) {
+                syms.push(s);
+            }
+        }
+        let sym_refs: Vec<&str> = syms.iter().map(String::as_str).collect();
+        let tickers = fetch_live_tickers(&sym_refs, is_testnet).await;
+        let px_map: HashMap<String, f64> = tickers
+            .into_iter()
+            .filter(|t| t.price > 0.0)
+            .map(|t| (t.symbol.to_ascii_uppercase(), t.price))
+            .collect();
+        let btc_exit_px = px_map.get("BTCUSDT").copied().unwrap_or(0.0);
+        let mut resolved_cnt = 0usize;
+        for rec in due {
+            let Some(&exit_px) = px_map.get(&rec.symbol.to_ascii_uppercase()) else {
+                continue;
+            };
+            if rec.price_usd <= 0.0 || exit_px <= 0.0 {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&rec.payload_json) else {
+                continue;
+            };
+            let shadow_action = parsed
+                .get("shadow_action")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let holding = parsed
+                .pointer("/seen/holding")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let btc_entry_px = parsed
+                .pointer("/seen/btc_price_usd")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let Some(comp) = crate::life_log::compute_outcome(
+                &rec.action,
+                shadow_action.as_deref(),
+                holding,
+                rec.price_usd,
+                exit_px,
+                btc_entry_px,
+                btc_exit_px,
+            ) else {
+                continue;
+            };
+            let late_by_sec = chrono::DateTime::parse_from_rfc3339(&rec.due_iso)
+                .map(|d| (Utc::now() - d.with_timezone(&Utc)).num_seconds().max(0))
+                .unwrap_or(0);
+            let ev = outcome_event(
+                &rec,
+                &comp,
+                &Utc::now().to_rfc3339(),
+                exit_px,
+                late_by_sec,
+            );
+            if ledger.append_life_log(&ev).is_ok() {
+                resolved_cnt += 1;
             }
         }
         resolved_cnt
@@ -1932,6 +2011,128 @@ impl SpotEngine {
             .is_some();
         let execution_armed =
             profile.onboarding_completed && !profile.bot_paused && !is_advisory && has_trade_capable_key;
+
+        // Append one causal decision receipt per symbol to the unified append-only life log.
+        // Shadow-only: JEPA scores HOLD/SELL/BUY deterministically from the current latent state;
+        // this never changes Aras Core's chosen action, sizing, risk gates, or execution.
+        {
+            let jepa_weights = brain.jepa_weights_snapshot();
+            let model_version = format!(
+                "aras_core.gen{}.jepa.gen{}.shadow.v1",
+                aras_decision.generation, jepa_weights.generation
+            );
+            let due_iso_life = (Utc::now()
+                + chrono::Duration::seconds(LIFE_LOG_RECEIPT_HORIZON_SEC as i64))
+            .to_rfc3339();
+            let cycle_id = format!("cycle-{}-{}", cycles, now_iso);
+            for dec in &aras_decision.decisions {
+                let chosen = chosen_three_action(dec.should_trade, dec.trade_delta);
+                if ledger.has_recent_life_receipt(
+                    &dec.symbol,
+                    chosen.code(),
+                    LIFE_LOG_RECEIPT_THROTTLE_SECS,
+                ) {
+                    continue;
+                }
+                let holding = dec.current_weight > 0.005;
+                let entry_px = ticker_map.get(&dec.symbol).map(|x| x.0).unwrap_or(0.0);
+                let news_seen = news_lookup.get(&dec.symbol).map(|n| {
+                    serde_json::json!({
+                        "news_type": n.news_type,
+                        "intensity": n.intensity,
+                        "decay_hours": n.decay_hours,
+                        "direction": n.direction,
+                        "action_bias": n.action_bias,
+                        "shariah_alert": n.shariah_alert,
+                    })
+                });
+                let mut seen = serde_json::json!({
+                    "price_usd": entry_px,
+                    "btc_price_usd": btc_px,
+                    "holding": holding,
+                    "current_weight": dec.current_weight,
+                    "raw_target_weight": dec.raw_target_weight,
+                    "executable_weight": dec.executable_weight,
+                    "q50_24h": dec.q50_24h,
+                    "q10_24h": dec.q10_24h,
+                    "q90_24h": dec.q90_24h,
+                    "p_dd_24h": dec.p_dd_24h,
+                    "relative_strength_rank": dec.relative_strength_rank,
+                    "realized_vol_24h": dec.realized_vol_24h,
+                    "spread_bps": dec.spread_bps,
+                    "exposure_governor": aras_decision.exposure_governor,
+                    "cash_weight": aras_decision.cash_weight,
+                    "free_cash_frac": aras_decision.free_cash_frac,
+                    "market_dd_hazard_ema": aras_decision.market_dd_hazard_ema,
+                    "regime": aras_decision.predicted_regime.label(),
+                    "regime_probs": aras_decision.regime_probs,
+                    "news": news_seen,
+                });
+                let mut scores: Option<ThreeActionScore> = None;
+                if entry_px > 0.0 {
+                    if let Some(bars_1h) = candles_1h_map.get(&dec.symbol) {
+                        if bars_1h.len() >= 16 && btc_candles_1h.len() >= 5 {
+                            if let Some((obs_vec, z_t)) = brain.step_jepa_symbol_bars(
+                                ledger,
+                                &dec.symbol,
+                                bars_1h,
+                                &btc_candles_1h,
+                                news_lookup.get(&dec.symbol),
+                                None,
+                            ) {
+                                if let Some(obj) = seen.as_object_mut() {
+                                    obj.insert(
+                                        "jepa_obs".to_string(),
+                                        serde_json::json!(obs_vec.to_vec()),
+                                    );
+                                    if let Some(last) = bars_1h.last() {
+                                        obj.insert(
+                                            "bars_last_ts_ms".to_string(),
+                                            serde_json::json!(last.ts_ms),
+                                        );
+                                    }
+                                }
+                                scores = Some(score_three_actions(
+                                    &jepa_weights,
+                                    &z_t,
+                                    LIFE_LOG_RECEIPT_HORIZON_SEC,
+                                    holding,
+                                ));
+                            }
+                        }
+                    }
+                }
+                let size_usd = if dec.should_trade {
+                    dec.trade_delta.abs() * total_eq_usd
+                } else {
+                    0.0
+                };
+                let draft = ReceiptDraft {
+                    symbol: &dec.symbol,
+                    cycle_id: &cycle_id,
+                    ts_iso: &now_iso,
+                    due_iso: &due_iso_life,
+                    model_version: &model_version,
+                    chosen,
+                    chosen_action_code: canonical_episode_action(
+                        dec.should_trade,
+                        dec.trade_delta,
+                        dec.executable_weight,
+                        dec.current_weight,
+                    ),
+                    scores,
+                    entry_px_usd: entry_px,
+                    size_usd,
+                    size_weight_delta: dec.trade_delta,
+                    execution_armed,
+                    blocked_reason: dec.blocked_reason.as_deref(),
+                    rationale: &dec.rationale,
+                    seen,
+                };
+                let _ = ledger.append_life_log(&receipt_event(&draft));
+            }
+        }
+
         let mut any_order_placed = false;
 
         if execution_armed {
