@@ -617,6 +617,13 @@ pub struct LifeLogEvent {
     pub payload_json: String,
 }
 
+/// One `decision_receipt` event joined with its latest child `outcome` event (if resolved).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifeLogReceiptOutcome {
+    pub receipt: LifeLogEvent,
+    pub outcome: Option<LifeLogEvent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutedSpotTradeRow {
     pub id: i64,
@@ -7170,6 +7177,73 @@ impl LedgerDb {
         .map_err(|e| format!("count life_log failed: {e}"))
     }
 
+    /// Decision receipts joined with their latest child `outcome` (if any), newest receipt
+    /// first and bounded to `limit`. Read-only; standard SQL (no dialect-only functions or
+    /// float comparisons). Used by the read-only life-log scorecard.
+    pub fn list_life_log_receipt_outcomes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<LifeLogReceiptOutcome>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT r.id, r.ts_iso, r.cycle_id, r.kind, r.symbol, r.action, r.model_version,
+                        r.parent_id, r.due_iso, r.price_usd, r.payload_json,
+                        o.id, o.ts_iso, o.cycle_id, o.kind, o.symbol, o.action, o.model_version,
+                        o.parent_id, o.due_iso, o.price_usd, o.payload_json
+                 FROM life_log r
+                 LEFT JOIN life_log o
+                   ON o.id = (
+                       SELECT MAX(o2.id) FROM life_log o2
+                       WHERE o2.kind = 'outcome' AND o2.parent_id = r.id
+                   )
+                 WHERE r.kind = 'decision_receipt'
+                 ORDER BY r.id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare life_log receipt/outcome failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 5000) as i64], |r| {
+                let receipt = LifeLogEvent {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    cycle_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    symbol: r.get(4)?,
+                    action: r.get(5)?,
+                    model_version: r.get(6)?,
+                    parent_id: r.get(7)?,
+                    due_iso: r.get(8)?,
+                    price_usd: r.get(9)?,
+                    payload_json: r.get(10)?,
+                };
+                let outcome_id: Option<i64> = r.get(11)?;
+                let outcome = match outcome_id {
+                    Some(id) => Some(LifeLogEvent {
+                        id,
+                        ts_iso: r.get(12)?,
+                        cycle_id: r.get(13)?,
+                        kind: r.get(14)?,
+                        symbol: r.get(15)?,
+                        action: r.get(16)?,
+                        model_version: r.get(17)?,
+                        parent_id: r.get(18)?,
+                        due_iso: r.get(19)?,
+                        price_usd: r.get(20)?,
+                        payload_json: r.get(21)?,
+                    }),
+                    None => None,
+                };
+                Ok(LifeLogReceiptOutcome { receipt, outcome })
+            })
+            .map_err(|e| format!("query life_log receipt/outcome failed: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect life_log receipt/outcome failed: {e}"))
+    }
+
     pub fn upsert_jepa_hypothesis(&self, hyp: &CausalHypothesis) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
         let guard = self
@@ -9819,6 +9893,106 @@ mod tests {
             serde_json::from_str(&mirror[0].payload_json).map_err(|e| e.to_string())?;
         assert_eq!(mp["source"], "decisions");
         assert_eq!(mp["veto_code"], "HALAL_PASS");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn life_log_receipt_outcome_query_joins_latest_outcome_and_bounds_limit() -> Result<(), String>
+    {
+        let dir =
+            std::env::temp_dir().join(format!("sbta_life_log_pairs_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+
+        let mk_receipt = |idx: i64| NewLifeLogEvent {
+            ts_iso: "2026-12-18T10:00:00+00:00".to_string(),
+            cycle_id: format!("cycle-{idx}"),
+            kind: "decision_receipt".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            action: "HOLD".to_string(),
+            model_version: "aras_core.gen2.jepa.gen3.shadow.v1".to_string(),
+            parent_id: None,
+            due_iso: "2026-12-18T14:00:00+00:00".to_string(),
+            price_usd: 100.0,
+            payload_json: format!(
+                r#"{{"scorer":"jepa_predictor_v1","chosen_action":"HOLD","shadow_action":"SELL","scores_bps":{{"hold":1,"sell":2,"buy":0}},"seen":{{"holding":true,"regime":"TrendUp"}},"n":{idx}}}"#
+            ),
+        };
+        let mk_outcome = |parent: i64, regret: i64| NewLifeLogEvent {
+            ts_iso: "2026-12-18T14:00:05+00:00".to_string(),
+            cycle_id: format!("cycle-{parent}"),
+            kind: "outcome".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            action: "SELL".to_string(),
+            model_version: "aras_core.gen2.jepa.gen3.shadow.v1".to_string(),
+            parent_id: Some(parent),
+            due_iso: String::new(),
+            price_usd: 90.0,
+            payload_json: format!(
+                r#"{{"chosen_was_best":false,"chosen_regret_bps":{regret},"shadow_was_best":true,"shadow_regret_bps":0}}"#
+            ),
+        };
+
+        let r1 = db.append_life_log(&mk_receipt(1))?;
+        let r2 = db.append_life_log(&mk_receipt(2))?;
+        let r3 = db.append_life_log(&mk_receipt(3))?;
+        let r4 = db.append_life_log(&mk_receipt(4))?;
+        let o1 = db.append_life_log(&mk_outcome(r1, 100))?;
+        let o3_first = db.append_life_log(&mk_outcome(r3, 40))?;
+        let o3_latest = db.append_life_log(&mk_outcome(r3, 41))?;
+        assert!(o3_latest > o3_first);
+        // Non-receipt events and orphan outcomes must never appear in the joined window.
+        db.append_life_log(&NewLifeLogEvent {
+            ts_iso: "2026-12-18T14:00:06+00:00".to_string(),
+            cycle_id: "cycle-x".to_string(),
+            kind: "action".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            action: "SPOT_BUY".to_string(),
+            model_version: "aras_core.gen2.jepa.gen3.shadow.v1".to_string(),
+            parent_id: None,
+            due_iso: String::new(),
+            price_usd: 100.0,
+            payload_json: "{}".to_string(),
+        })?;
+        db.append_life_log(&NewLifeLogEvent {
+            ts_iso: "2026-12-18T14:00:07+00:00".to_string(),
+            cycle_id: "cycle-y".to_string(),
+            kind: "outcome".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            action: "SELL".to_string(),
+            model_version: "orphan".to_string(),
+            parent_id: None,
+            due_iso: String::new(),
+            price_usd: 90.0,
+            payload_json: "{}".to_string(),
+        })?;
+
+        let rows = db.list_life_log_receipt_outcomes(10)?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows.iter().map(|x| x.receipt.id).collect::<Vec<_>>(),
+            vec![r4, r3, r2, r1]
+        );
+        assert!(rows[0].outcome.is_none());
+        let o3 = rows[1].outcome.as_ref().expect("latest outcome for r3");
+        assert_eq!(o3.id, o3_latest);
+        assert_eq!(o3.parent_id, Some(r3));
+        assert!(o3.payload_json.contains("\"chosen_regret_bps\":41"));
+        assert!(rows[2].outcome.is_none());
+        let o1_row = rows[3].outcome.as_ref().expect("outcome for r1");
+        assert_eq!(o1_row.id, o1);
+        assert_eq!(o1_row.parent_id, Some(r1));
+
+        let bounded = db.list_life_log_receipt_outcomes(2)?;
+        assert_eq!(bounded.len(), 2);
+        assert_eq!(bounded[0].receipt.id, r4);
+        assert_eq!(bounded[1].receipt.id, r3);
+        assert_eq!(
+            db.list_life_log_receipt_outcomes(0)?.len(),
+            1,
+            "zero limit clamps to one row like other bounded life-log queries"
+        );
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
