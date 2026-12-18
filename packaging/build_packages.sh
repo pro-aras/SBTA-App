@@ -314,10 +314,10 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Added a Live Engine Heartbeat bar and real-time activity trace showing every market scan, Shariah verification, portfolio evaluation, and scheduled countdown as it happens",
-    "Added a live 5-stage Market-to-Decision pipeline on Overview along with per-coin engine posture badges and signal strength meters on active positions and watchlist rows",
-    "Added real-time visibility across every screen: Live Pre-Trade Shariah Shield, Activity Cycle Monitor with causal decision X-ray, Storm Cash Shield, Capital-Aware Slot Visualizer, Open Prediction Receipts, and the 5-Judge Evolution Gate",
-    "Added a Live News Reflex Shield, Two-Layer Reconciliation split bar on Statement, and transparent On-Device AI Power State showing when private local AI rests quietly to save battery and memory"
+    "Added a private on-device decision journal that records each portfolio decision together with its real outcome, so SBTA can review and learn from its own experience",
+    "Added a read-only performance scorecard comparing the Aras AI's shadow suggestions with the actions actually chosen, visible only in the private ledger",
+    "Added shadow-only evaluation for calibrated market context and evolved strategy candidates so both can be measured alongside the live engine without changing your allocations, sizing, or protections",
+    "Strengthened fail-closed safeguards around strategy promotion and improved causal records for on-device learning"
   ],
   "artifacts": [
     {
