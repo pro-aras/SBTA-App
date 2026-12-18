@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 14;
+pub const TARGET_SCHEMA_VERSION: i32 = 15;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +583,40 @@ pub struct DecisionRow {
     pub latency_us: i64,
 }
 
+/// Input for one append-only unified life-log event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewLifeLogEvent {
+    pub ts_iso: String,
+    pub cycle_id: String,
+    /// `decision_receipt` | `outcome` | `action` | `legacy_decision`
+    pub kind: String,
+    pub symbol: String,
+    /// Canonical HOLD/SELL/BUY for receipts; action code (e.g. SPOT_BUY) for actions.
+    pub action: String,
+    pub model_version: String,
+    pub parent_id: Option<i64>,
+    /// ISO horizon maturity for decision receipts; empty otherwise.
+    pub due_iso: String,
+    /// Observed price at decision/outcome time (USD).
+    pub price_usd: f64,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifeLogEvent {
+    pub id: i64,
+    pub ts_iso: String,
+    pub cycle_id: String,
+    pub kind: String,
+    pub symbol: String,
+    pub action: String,
+    pub model_version: String,
+    pub parent_id: Option<i64>,
+    pub due_iso: String,
+    pub price_usd: f64,
+    pub payload_json: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutedSpotTradeRow {
     pub id: i64,
@@ -814,6 +848,7 @@ impl LedgerDb {
         db.seed_defaults_if_empty()?;
         db.repair_full_ledger_sums_if_needed()?;
         db.backfill_executed_spot_trades_if_empty()?;
+        db.backfill_life_log_from_decisions_if_empty()?;
         Ok(db)
     }
 
@@ -4074,6 +4109,32 @@ impl LedgerDb {
             )
             .map_err(|e| format!("failed recording decision: {e}"))?;
         let id = guard.last_insert_rowid();
+        // Mirror every recorded decision/action into the unified append-only life log.
+        let mirror_payload = serde_json::json!({
+            "source": "decisions",
+            "decision_id": id,
+            "mode": mode,
+            "headline": headline,
+            "why_acted": why_acted,
+            "what_aras_saw": what_aras_saw,
+            "guard_placed": guard_placed,
+            "risk_note": risk_note,
+            "veto_code": veto_code,
+            "latency_us": latency_us,
+        })
+        .to_string();
+        let mirror_symbol = if symbol.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_symbol(symbol)
+        };
+        let _ = guard.execute(
+            "INSERT INTO life_log(
+                ts_iso, cycle_id, kind, symbol, action, model_version,
+                parent_id, due_iso, price_usd, payload_json
+             ) VALUES (?1, '', 'action', ?2, ?3, 'action_record_v1', NULL, '', 0.0, ?4)",
+            params![now, mirror_symbol, action, mirror_payload],
+        );
         Ok(DecisionRow {
             id,
             ts_iso: now,
@@ -6904,6 +6965,211 @@ impl LedgerDb {
         (total.max(0) as usize, resolved.max(0) as usize)
     }
 
+    /// Appends one immutable event to the unified life log. Returns the row id.
+    pub fn append_life_log(&self, ev: &NewLifeLogEvent) -> Result<i64, String> {
+        let sym = if ev.symbol.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_symbol(&ev.symbol)
+        };
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        guard
+            .execute(
+                "INSERT INTO life_log(
+                    ts_iso, cycle_id, kind, symbol, action, model_version,
+                    parent_id, due_iso, price_usd, payload_json
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    ev.ts_iso,
+                    ev.cycle_id,
+                    ev.kind,
+                    sym,
+                    ev.action,
+                    ev.model_version,
+                    ev.parent_id,
+                    ev.due_iso,
+                    ev.price_usd,
+                    ev.payload_json,
+                ],
+            )
+            .map_err(|e| format!("insert life_log failed: {e}"))?;
+        Ok(guard.last_insert_rowid())
+    }
+
+    pub fn list_life_log(&self, limit: usize) -> Result<Vec<LifeLogEvent>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, cycle_id, kind, symbol, action, model_version,
+                        parent_id, due_iso, price_usd, payload_json
+                 FROM life_log ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare life_log failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 5000) as i64], |r| {
+                Ok(LifeLogEvent {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    cycle_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    symbol: r.get(4)?,
+                    action: r.get(5)?,
+                    model_version: r.get(6)?,
+                    parent_id: r.get(7)?,
+                    due_iso: r.get(8)?,
+                    price_usd: r.get(9)?,
+                    payload_json: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("query life_log failed: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect life_log failed: {e}"))
+    }
+
+    pub fn list_life_log_by_kind(
+        &self,
+        kind: &str,
+        limit: usize,
+    ) -> Result<Vec<LifeLogEvent>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT id, ts_iso, cycle_id, kind, symbol, action, model_version,
+                        parent_id, due_iso, price_usd, payload_json
+                 FROM life_log WHERE kind = ?1 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare life_log by kind failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![kind, limit.clamp(1, 5000) as i64], |r| {
+                Ok(LifeLogEvent {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    cycle_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    symbol: r.get(4)?,
+                    action: r.get(5)?,
+                    model_version: r.get(6)?,
+                    parent_id: r.get(7)?,
+                    due_iso: r.get(8)?,
+                    price_usd: r.get(9)?,
+                    payload_json: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("query life_log by kind failed: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect life_log by kind failed: {e}"))
+    }
+
+    /// Decision receipts whose horizon has matured and which still have no `outcome` child.
+    pub fn list_due_life_receipts(
+        &self,
+        now_iso: &str,
+        limit: usize,
+    ) -> Result<Vec<LifeLogEvent>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT l.id, l.ts_iso, l.cycle_id, l.kind, l.symbol, l.action, l.model_version,
+                        l.parent_id, l.due_iso, l.price_usd, l.payload_json
+                 FROM life_log l
+                 WHERE l.kind = 'decision_receipt'
+                   AND l.due_iso != ''
+                   AND l.due_iso <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM life_log o
+                       WHERE o.kind = 'outcome' AND o.parent_id = l.id
+                   )
+                 ORDER BY l.due_iso ASC, l.id ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("prepare due life receipts failed: {e}"))?;
+        let rows = stmt
+            .query_map(params![now_iso, limit.clamp(1, 100) as i64], |r| {
+                Ok(LifeLogEvent {
+                    id: r.get(0)?,
+                    ts_iso: r.get(1)?,
+                    cycle_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    symbol: r.get(4)?,
+                    action: r.get(5)?,
+                    model_version: r.get(6)?,
+                    parent_id: r.get(7)?,
+                    due_iso: r.get(8)?,
+                    price_usd: r.get(9)?,
+                    payload_json: r.get(10)?,
+                })
+            })
+            .map_err(|e| format!("query due life receipts failed: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("collect due life receipts failed: {e}"))
+    }
+
+    /// Fast indexed lookup so the 2s watcher can resolve matured receipts without network I/O.
+    pub fn earliest_due_life_receipt_iso(&self) -> Option<String> {
+        let guard = self.conn.lock().ok()?;
+        guard
+            .query_row(
+                "SELECT l.due_iso FROM life_log l
+                 WHERE l.kind = 'decision_receipt'
+                   AND l.due_iso != ''
+                   AND NOT EXISTS (
+                       SELECT 1 FROM life_log o
+                       WHERE o.kind = 'outcome' AND o.parent_id = l.id
+                   )
+                 ORDER BY l.due_iso ASC, l.id ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn has_recent_life_receipt(&self, symbol: &str, action: &str, within_secs: i64) -> bool {
+        let sym = normalize_symbol(symbol);
+        let cutoff = (Utc::now() - Duration::seconds(within_secs.max(15))).to_rfc3339();
+        let Ok(guard) = self.conn.lock() else {
+            return false;
+        };
+        let cnt: i64 = guard
+            .query_row(
+                "SELECT COUNT(1) FROM life_log
+                 WHERE kind = 'decision_receipt' AND symbol = ?1 AND action = ?2 AND ts_iso >= ?3",
+                params![sym, action, cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        cnt > 0
+    }
+
+    pub fn life_log_count(&self, kind: Option<&str>) -> Result<i64, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        match kind {
+            Some(k) => guard.query_row(
+                "SELECT COUNT(1) FROM life_log WHERE kind = ?1",
+                params![k],
+                |r| r.get(0),
+            ),
+            None => guard.query_row("SELECT COUNT(1) FROM life_log", [], |r| r.get(0)),
+        }
+        .map_err(|e| format!("count life_log failed: {e}"))
+    }
+
     pub fn upsert_jepa_hypothesis(&self, hyp: &CausalHypothesis) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
         let guard = self
@@ -7848,7 +8114,119 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v13->v14 failed: {e}"))?;
     }
+    if current_ver < 15 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS life_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_iso TEXT NOT NULL,
+                cycle_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                symbol TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                model_version TEXT NOT NULL DEFAULT '',
+                parent_id INTEGER,
+                due_iso TEXT NOT NULL DEFAULT '',
+                price_usd REAL NOT NULL DEFAULT 0.0,
+                payload_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE INDEX IF NOT EXISTS idx_life_log_ts
+                ON life_log(ts_iso DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_life_log_symbol_ts
+                ON life_log(symbol, ts_iso DESC);
+            CREATE INDEX IF NOT EXISTS idx_life_log_kind_due
+                ON life_log(kind, due_iso);
+            CREATE INDEX IF NOT EXISTS idx_life_log_parent
+                ON life_log(parent_id);
+            PRAGMA user_version = 15;",
+        )
+        .map_err(|e| format!("migration v14->v15 failed: {e}"))?;
+    }
     Ok(())
+}
+
+/// One-time continuity backfill: when `life_log` is empty but legacy `decisions` exist,
+/// import every recorded decision as an append-only `legacy_decision` event so the
+/// unified life memory begins from the first recorded action.
+impl LedgerDb {
+    fn backfill_life_log_from_decisions_if_empty(&self) -> Result<(), String> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let life_count: i64 = guard
+            .query_row("SELECT COUNT(1) FROM life_log", [], |r| r.get(0))
+            .map_err(|e| format!("count life_log failed: {e}"))?;
+        if life_count > 0 {
+            return Ok(());
+        }
+        let rows: Vec<DecisionRow> = {
+            let mut stmt = guard
+                .prepare(
+                    "SELECT id, ts_iso, symbol, action, mode, headline, why_acted,
+                            what_aras_saw, guard_placed, risk_note, veto_code, latency_us
+                     FROM decisions ORDER BY id ASC",
+                )
+                .map_err(|e| format!("prepare legacy decisions for life_log failed: {e}"))?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok(DecisionRow {
+                        id: r.get(0)?,
+                        ts_iso: r.get(1)?,
+                        symbol: r.get(2)?,
+                        action: r.get(3)?,
+                        mode: r.get(4)?,
+                        headline: r.get(5)?,
+                        why_acted: r.get(6)?,
+                        what_aras_saw: r.get(7)?,
+                        guard_placed: r.get(8)?,
+                        risk_note: r.get(9)?,
+                        veto_code: r.get(10)?,
+                        latency_us: r.get(11)?,
+                    })
+                })
+                .map_err(|e| format!("query legacy decisions for life_log failed: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("collect legacy decisions for life_log failed: {e}"))?
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = guard
+            .transaction()
+            .map_err(|e| format!("start life_log backfill tx failed: {e}"))?;
+        for row in rows {
+            let payload = serde_json::json!({
+                "source": "decisions",
+                "decision_id": row.id,
+                "mode": row.mode,
+                "headline": row.headline,
+                "why_acted": row.why_acted,
+                "what_aras_saw": row.what_aras_saw,
+                "guard_placed": row.guard_placed,
+                "risk_note": row.risk_note,
+                "veto_code": row.veto_code,
+                "latency_us": row.latency_us,
+            })
+            .to_string();
+            let sym = if row.symbol.trim().is_empty() {
+                String::new()
+            } else {
+                normalize_symbol(&row.symbol)
+            };
+            tx.execute(
+                "INSERT INTO life_log(
+                    ts_iso, cycle_id, kind, symbol, action, model_version,
+                    parent_id, due_iso, price_usd, payload_json
+                 ) VALUES (?1, '', 'legacy_decision', ?2, ?3, 'legacy_decisions_v1',
+                           NULL, '', 0.0, ?4)",
+                params![row.ts_iso, sym, row.action, payload],
+            )
+            .map_err(|e| format!("backfill life_log failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit life_log backfill failed: {e}"))
+    }
 }
 
 /// Extracts the first `*USDT` symbol token (e.g. `SPYBUSDT`, `BTCUSDT`) from free text.
@@ -9257,7 +9635,7 @@ mod tests {
 
         // 2. Re-open: triggers lossless v12 -> v13 -> v14 migration with .bak safety copy.
         let migrated = LedgerDb::open(&dir)?;
-        assert_eq!(migrated.schema_version()?, 14);
+        assert_eq!(migrated.schema_version()?, TARGET_SCHEMA_VERSION);
         assert!(dir.join("ledger.sqlite3.bak").exists());
 
         // 3. Verify all pre-existing data survived identically.
@@ -9304,6 +9682,143 @@ mod tests {
         assert_eq!(evo_rows[0].generation, 2);
         assert!(evo_rows[0].promoted);
         assert!(evo_rows[0].probation_active);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v14_to_v15_migration_creates_life_log_and_backfills_legacy_decisions() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_v15_life_log_{}", rand::random::<u64>()));
+        {
+            let db = LedgerDb::open(&dir)?;
+            db.record_decision(
+                "BTCUSDT",
+                "SPOT_BUY",
+                "live",
+                "Spot Buy BTCUSDT",
+                "Aras Core increased target.",
+                "Saw q50 positive.",
+                "1x spot only.",
+                "Bounded size.",
+                "HALAL_PASS",
+                55,
+            )?;
+            // Simulate a v14 database before the v15 migration existed.
+            let guard = db
+                .conn
+                .lock()
+                .map_err(|_| "ledger mutex poisoned".to_string())?;
+            guard
+                .execute_batch(
+                    "DROP TABLE life_log;
+                     PRAGMA user_version = 14;",
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let migrated = LedgerDb::open(&dir)?;
+        assert_eq!(migrated.schema_version()?, 15);
+        let rows = migrated.list_life_log(10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "legacy_decision");
+        assert_eq!(rows[0].symbol, "BTCUSDT");
+        assert_eq!(rows[0].action, "SPOT_BUY");
+        assert_eq!(rows[0].model_version, "legacy_decisions_v1");
+        let payload: serde_json::Value =
+            serde_json::from_str(&rows[0].payload_json).map_err(|e| e.to_string())?;
+        assert_eq!(payload["decision_id"], 1);
+        assert_eq!(payload["veto_code"], "HALAL_PASS");
+        drop(migrated);
+
+        // Re-open is idempotent: backfill never duplicates existing memory.
+        let reopened = LedgerDb::open(&dir)?;
+        assert_eq!(reopened.list_life_log(10)?.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn life_log_appends_receipts_and_resolves_due_outcomes_once() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_life_log_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+        assert_eq!(db.schema_version()?, TARGET_SCHEMA_VERSION);
+        assert_eq!(db.life_log_count(None)?, 0);
+
+        let rec_ts = Utc::now().to_rfc3339();
+        let due_iso = (Utc::now() + Duration::hours(4)).to_rfc3339();
+        let rec_id = db.append_life_log(&NewLifeLogEvent {
+            ts_iso: rec_ts,
+            cycle_id: "cycle-1".to_string(),
+            kind: "decision_receipt".to_string(),
+            symbol: "ethusdt".to_string(),
+            action: "BUY".to_string(),
+            model_version: "aras_core.gen2.jepa.gen3.shadow.v1".to_string(),
+            parent_id: None,
+            due_iso: due_iso.clone(),
+            price_usd: 2500.0,
+            payload_json:
+                r#"{"scorer":"jepa_predictor_v1","chosen_action":"BUY","shadow_action":"BUY","scores_bps":{"hold":4,"sell":-10,"buy":8},"seen":{"holding":false}}"#
+                    .to_string(),
+        })?;
+        assert!(rec_id > 0);
+        let rows = db.list_life_log(10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].symbol, "ETHUSDT");
+        assert_eq!(rows[0].kind, "decision_receipt");
+        assert!(db.has_recent_life_receipt("ETHUSDT", "BUY", 3600));
+        assert!(!db.has_recent_life_receipt("ETHUSDT", "HOLD", 3600));
+        assert_eq!(db.earliest_due_life_receipt_iso().as_deref(), Some(due_iso.as_str()));
+        assert!(db.list_due_life_receipts("2000-01-01T00:00:00+00:00", 10)?.is_empty());
+        assert_eq!(db.list_due_life_receipts(&due_iso, 10)?.len(), 1);
+
+        let out_id = db.append_life_log(&NewLifeLogEvent {
+            ts_iso: (Utc::now() + Duration::seconds(1)).to_rfc3339(),
+            cycle_id: "cycle-1".to_string(),
+            kind: "outcome".to_string(),
+            symbol: "ETHUSDT".to_string(),
+            action: "BUY".to_string(),
+            model_version: "aras_core.gen2.jepa.gen3.shadow.v1".to_string(),
+            parent_id: Some(rec_id),
+            due_iso: String::new(),
+            price_usd: 2600.0,
+            payload_json: r#"{"market_ret_bps":400,"shadow_was_best":true}"#.to_string(),
+        })?;
+        assert!(out_id > rec_id);
+        assert!(
+            db.list_due_life_receipts(&(Utc::now() + Duration::hours(2)).to_rfc3339(), 10)?
+                .is_empty(),
+            "resolved receipt must not be graded twice"
+        );
+        assert_eq!(db.earliest_due_life_receipt_iso(), None);
+        assert_eq!(db.life_log_count(Some("outcome"))?, 1);
+
+        // Append-only: parent receipt is preserved unchanged after outcome append.
+        let receipts = db.list_life_log_by_kind("decision_receipt", 10)?;
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].id, rec_id);
+        assert_eq!(receipts[0].action, "BUY");
+
+        // record_decision mirrors every action into the life log.
+        db.record_decision(
+            "SOLUSDT",
+            "SPOT_BUY",
+            "testnet",
+            "Spot Buy SOLUSDT",
+            "why",
+            "saw",
+            "guard",
+            "risk",
+            "HALAL_PASS",
+            42,
+        )?;
+        let mirror = db.list_life_log_by_kind("action", 10)?;
+        assert_eq!(mirror.len(), 1);
+        assert_eq!(mirror[0].symbol, "SOLUSDT");
+        assert_eq!(mirror[0].action, "SPOT_BUY");
+        let mp: serde_json::Value =
+            serde_json::from_str(&mirror[0].payload_json).map_err(|e| e.to_string())?;
+        assert_eq!(mp["source"], "decisions");
+        assert_eq!(mp["veto_code"], "HALAL_PASS");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

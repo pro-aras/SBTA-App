@@ -12,6 +12,7 @@ pub mod harness;
 pub mod ip_monitor;
 pub mod jepa_core;
 pub mod ledger;
+pub mod life_log;
 pub mod live_feeds;
 pub mod money;
 pub mod server;

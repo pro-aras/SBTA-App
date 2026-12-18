@@ -1674,6 +1674,112 @@ pub fn predict_action_outcome(
 }
 
 // =========================================================================
+// Deterministic Shadow Three-Action Scorer (HOLD / SELL / BUY)
+// =========================================================================
+
+/// Live shadow horizon for three-action life-log receipts (4h, matching
+/// committed efference receipts so later outcomes grade against the same window).
+pub const JEPA_THREE_ACTION_HORIZON_SEC: u64 = 14_400;
+
+/// Decision-risk penalty applied to predicted drawdown of each action, matching
+/// the continuation-value penalty (`0.35 * pred_dd_bps`) in the planner.
+pub const JEPA_THREE_ACTION_DD_PENALTY: f64 = 0.35;
+
+/// Canonical three-way life action: Hold, Sell, Buy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ThreeAction {
+    Hold,
+    Sell,
+    Buy,
+}
+
+impl ThreeAction {
+    pub const ALL: [ThreeAction; 3] = [ThreeAction::Hold, ThreeAction::Sell, ThreeAction::Buy];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            ThreeAction::Hold => "HOLD",
+            ThreeAction::Sell => "SELL",
+            ThreeAction::Buy => "BUY",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "HOLD" | "HOLD_SPOT" => Some(ThreeAction::Hold),
+            "SELL" | "EXIT_SPOT" | "SPOT_SELL" | "SPOT_TRIM" | "TRIM_35" | "TRIM_50" => {
+                Some(ThreeAction::Sell)
+            }
+            "BUY" | "SPOT_BUY" | "BUY_SMALL" | "BUY_FULL" => Some(ThreeAction::Buy),
+            _ => None,
+        }
+    }
+
+    /// Maps the three-way action to the concrete JEPA action primitive it represents.
+    pub fn primitive(self, is_holding: bool) -> ActionPrimitive {
+        match self {
+            ThreeAction::Hold if is_holding => ActionPrimitive::Hold,
+            ThreeAction::Hold => ActionPrimitive::WaitCash,
+            ThreeAction::Sell => ActionPrimitive::ExitSpot,
+            ThreeAction::Buy => ActionPrimitive::BuyFull,
+        }
+    }
+}
+
+/// Deterministic three-action shadow scores and the action they select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreeActionScore {
+    pub horizon_sec: u64,
+    pub hold_bps: i64,
+    pub sell_bps: i64,
+    pub buy_bps: i64,
+    pub shadow_action: ThreeAction,
+}
+
+/// Deterministic argmax with inaction-first tie-break (`HOLD` > `SELL` > `BUY`).
+pub fn pick_best_three_action(hold_bps: i64, sell_bps: i64, buy_bps: i64) -> ThreeAction {
+    let mut best = ThreeAction::Hold;
+    let mut best_bps = hold_bps;
+    if sell_bps > best_bps {
+        best = ThreeAction::Sell;
+        best_bps = sell_bps;
+    }
+    if buy_bps > best_bps {
+        best = ThreeAction::Buy;
+    }
+    best
+}
+
+/// Pure deterministic JEPA shadow scorer for HOLD / SELL / BUY at `horizon_sec`.
+/// Uses one-step action-conditioned predictor outputs with the same drawdown
+/// risk penalty as the planner's continuation value. Mutates no engine state
+/// and never feeds back into live allocation or execution.
+pub fn score_three_actions(
+    weights: &JepaWeights,
+    z_t: &[f32; JEPA_LATENT_DIM],
+    horizon_sec: u64,
+    is_holding: bool,
+) -> ThreeActionScore {
+    let h = horizon_sec.clamp(JEPA_MIN_HORIZON_SEC, JEPA_MAX_HORIZON_SEC);
+    let pi = &weights.hmm.probs;
+    let utility = |action: ActionPrimitive| -> i64 {
+        let p = predict_action_outcome(&weights.predictor, z_t, pi, action, h);
+        (p.pred_ret_bps - JEPA_THREE_ACTION_DD_PENALTY * p.pred_dd_bps).round() as i64
+    };
+    let hold_bps = utility(ThreeAction::Hold.primitive(is_holding));
+    let sell_bps = utility(ThreeAction::Sell.primitive(is_holding));
+    let buy_bps = utility(ThreeAction::Buy.primitive(is_holding));
+    ThreeActionScore {
+        horizon_sec: h,
+        hold_bps,
+        sell_bps,
+        buy_bps,
+        shadow_action: pick_best_three_action(hold_bps, sell_bps, buy_bps),
+    }
+}
+
+// =========================================================================
 // Counterfactual Branching Actor + Bellman No-Trade Zone + Fractional Kelly
 // =========================================================================
 
@@ -4725,5 +4831,53 @@ mod tests {
         assert_eq!(preserved.weights.generation, 99);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_action_shadow_scorer_is_deterministic_and_tie_breaks_toward_inaction() {
+        assert_eq!(pick_best_three_action(5, 5, 5), ThreeAction::Hold);
+        assert_eq!(pick_best_three_action(-1, 3, 3), ThreeAction::Sell);
+        assert_eq!(pick_best_three_action(-1, -2, 4), ThreeAction::Buy);
+        assert_eq!(ThreeAction::from_code("SPOT_SELL"), Some(ThreeAction::Sell));
+        assert_eq!(ThreeAction::from_code("BUY_SMALL"), Some(ThreeAction::Buy));
+        assert_eq!(ThreeAction::from_code("HOLD_SPOT"), Some(ThreeAction::Hold));
+        assert_eq!(ThreeAction::from_code("WAIT_CASH"), None);
+        assert_eq!(
+            ThreeAction::Hold.primitive(false),
+            ActionPrimitive::WaitCash
+        );
+        assert_eq!(ThreeAction::Hold.primitive(true), ActionPrimitive::Hold);
+        assert_eq!(ThreeAction::Sell.primitive(true), ActionPrimitive::ExitSpot);
+        assert_eq!(ThreeAction::Buy.primitive(false), ActionPrimitive::BuyFull);
+
+        let weights = JepaWeights::new_initialized(17);
+        let z_t = [0.037_f32; JEPA_LATENT_DIM];
+        let holding = score_three_actions(&weights, &z_t, JEPA_THREE_ACTION_HORIZON_SEC, true);
+        let holding_again =
+            score_three_actions(&weights, &z_t, JEPA_THREE_ACTION_HORIZON_SEC, true);
+        assert_eq!(
+            holding, holding_again,
+            "pure deterministic scorer must be reproducible"
+        );
+        assert_eq!(holding.horizon_sec, JEPA_THREE_ACTION_HORIZON_SEC);
+        assert_eq!(
+            holding.sell_bps,
+            -((SPOT_ROUNDTRIP_FEE_BPS as f64) * 0.5).round() as i64,
+            "ExitSpot realizes only the half-fee cash cost in the predictor"
+        );
+        assert_eq!(
+            holding.shadow_action,
+            pick_best_three_action(holding.hold_bps, holding.sell_bps, holding.buy_bps)
+        );
+
+        let flat = score_three_actions(&weights, &z_t, JEPA_THREE_ACTION_HORIZON_SEC, false);
+        assert_eq!(
+            flat.hold_bps, 0,
+            "WaitCash earns zero and carries zero drawdown risk"
+        );
+        assert_eq!(
+            flat.shadow_action,
+            pick_best_three_action(flat.hold_bps, flat.sell_bps, flat.buy_bps)
+        );
     }
 }
