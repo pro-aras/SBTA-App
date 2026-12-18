@@ -1046,7 +1046,7 @@ impl SpotEngine {
             .collect();
 
         let incumbent = brain.jepa_weights_snapshot();
-        let (final_weights, final_hyps, report) = tokio::task::spawn_blocking(move || {
+        let (final_weights, final_hyps, mut report) = tokio::task::spawn_blocking(move || {
             verify_shadow_and_promote_multiscale(
                 &incumbent,
                 &panel_aligned,
@@ -1064,29 +1064,45 @@ impl SpotEngine {
 
         let now_iso = Utc::now().to_rfc3339();
         let _ = ledger.set_meta("jepa_last_evolve_iso", &now_iso);
-        let _ = ledger.insert_jepa_evolution_log(&report);
 
         if report.promoted {
             let live_path = default_live_jepa_path();
-            if save_jepa_atomic(&final_weights, &live_path).is_ok() {
-                brain.reload_jepa_weights(final_weights, live_path);
+            match save_jepa_atomic(&final_weights, &live_path) {
+                Ok(_) => {
+                    brain.reload_jepa_weights(final_weights, live_path);
+                    for h in &final_hyps {
+                        let _ = ledger.upsert_jepa_hypothesis(h);
+                    }
+                    let _ = ledger.set_meta("jepa_last_persist_error", "");
+                    let _ = ledger.record_decision(
+                        "PORTFOLIO",
+                        "GUARD_PLACED",
+                        &profile.account_environment,
+                        &format!("Aras AI Model Upgraded to Gen {}", report.generation),
+                        &report.summary_note,
+                        "Passed all 5 out-of-sample verification checks net of exchange fees.",
+                        "Sealed temporal holdout + random-shift null control + cross-pair stability + lesion check.",
+                        "Previous checkpoint preserved safely for instant fallback.",
+                        "HALAL_PASS",
+                        60,
+                    );
+                }
+                Err(e) => {
+                    // Fail closed: never reload, record a promotion, or report success when the
+                    // new checkpoint could not be persisted atomically. The old live checkpoint
+                    // remains active and `.prev` is untouched.
+                    report.promoted = false;
+                    report.ok = false;
+                    report.summary_note = format!(
+                        "Promotion aborted: shadow-verified checkpoint could not be persisted atomically ({e}); previous active checkpoint retained."
+                    );
+                    let _ = ledger.set_meta("jepa_last_persist_error", &e);
+                    let _ = ledger.insert_jepa_evolution_log(&report);
+                    return Err(format!("JEPA promotion persistence failed: {e}"));
+                }
             }
-            for h in &final_hyps {
-                let _ = ledger.upsert_jepa_hypothesis(h);
-            }
-            let _ = ledger.record_decision(
-                "PORTFOLIO",
-                "GUARD_PLACED",
-                &profile.account_environment,
-                &format!("Aras AI Model Upgraded to Gen {}", report.generation),
-                &report.summary_note,
-                "Passed all 5 out-of-sample verification checks net of exchange fees.",
-                "Sealed temporal holdout + random-shift null control + cross-pair stability + lesion check.",
-                "Previous checkpoint preserved safely for instant fallback.",
-                "HALAL_PASS",
-                60,
-            );
         }
+        let _ = ledger.insert_jepa_evolution_log(&report);
         brain.refresh_live_context(ledger, vault, "jepa_evolution");
         Ok(report)
     }
@@ -2897,6 +2913,24 @@ mod tests {
             assert_eq!(label, expected);
             assert_eq!(ActionPrimitive::from_code(label).code(), expected);
         }
+    }
+
+    #[test]
+    fn promotion_persistence_is_fail_closed_in_jepa_and_aras_core() {
+        let jepa_src = include_str!("spot_engine.rs");
+        let aras_src = include_str!("brain.rs");
+        assert!(
+            jepa_src.contains("return Err(format!(\"JEPA promotion persistence failed"),
+            "JEPA must abort promotion when checkpoint persistence fails"
+        );
+        assert!(
+            aras_src.contains("return Err(format!(\"Aras Core promotion persistence failed"),
+            "Aras Core must abort promotion when checkpoint persistence fails"
+        );
+        assert!(
+            aras_src.contains("guard.probation.state = prev_probation;"),
+            "Aras Core must roll back in-memory probation if persistence fails"
+        );
     }
 
     #[test]

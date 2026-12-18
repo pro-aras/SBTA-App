@@ -803,34 +803,49 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                             "Running 5-judge out-of-sample verification in shadow mode.",
                             3,
                         );
-                        if SpotEngine::run_jepa_shadow_improvement(
+                        match SpotEngine::run_jepa_shadow_improvement(
                             &st_engine.ledger,
                             &st_engine.vault,
                             &st_engine.brain,
                         )
                         .await
-                        .is_ok()
                         {
-                            st_engine.brain.finish_live_stage(
-                                "Completed shadow evolution 5-judge check.",
-                                "evolve",
-                                "Shadow Evolution Checked",
-                                "ok",
-                            );
-                            st_engine.brain.invalidate_briefing_cache();
-                            st_engine.refresh_ecosystem("jepa_evolution");
-                            st_engine.broadcast_event(json!({
-                                "type": "state_changed",
-                                "reason": "jepa_evolution",
-                                "ts_iso": Utc::now().to_rfc3339()
-                            }));
-                        } else {
-                            st_engine.brain.finish_live_stage(
-                                "Kept verified active portfolio brain.",
-                                "evolve",
-                                "Shadow Evolution Skipped",
-                                "hold",
-                            );
+                            Ok(_) => {
+                                record_scheduler_job(
+                                    &st_engine.ledger,
+                                    "jepa_shadow_improvement",
+                                    true,
+                                    None,
+                                );
+                                st_engine.brain.finish_live_stage(
+                                    "Completed shadow evolution 5-judge check.",
+                                    "evolve",
+                                    "Shadow Evolution Checked",
+                                    "ok",
+                                );
+                                st_engine.brain.invalidate_briefing_cache();
+                                st_engine.refresh_ecosystem("jepa_evolution");
+                                st_engine.broadcast_event(json!({
+                                    "type": "state_changed",
+                                    "reason": "jepa_evolution",
+                                    "ts_iso": Utc::now().to_rfc3339()
+                                }));
+                            }
+                            Err(e) => {
+                                record_scheduler_job(
+                                    &st_engine.ledger,
+                                    "jepa_shadow_improvement",
+                                    false,
+                                    Some(&e),
+                                );
+                                eprintln!("[scheduler] jepa_shadow_improvement failed: {e}");
+                                st_engine.brain.finish_live_stage(
+                                    "Kept verified active portfolio brain.",
+                                    "evolve",
+                                    "Shadow Evolution Skipped",
+                                    "hold",
+                                );
+                            }
                         }
                     }
                 }
@@ -866,31 +881,61 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                                 core_bars.insert(sym.clone(), bars);
                             }
                         }
-                        if let Ok(Some(_)) = crate::spot_engine::maybe_run_aras_core_evolution(
+                        match crate::spot_engine::maybe_run_aras_core_evolution(
                             &st_engine.ledger,
                             &st_engine.brain,
                             &core_bars,
                         ) {
-                            st_engine.brain.finish_live_stage(
-                                "Portfolio evolution evaluation complete",
-                                "EVOLUTION",
-                                "Portfolio Evolution Checked",
-                                "OK",
-                            );
-                            st_engine.brain.invalidate_briefing_cache();
-                            st_engine.refresh_ecosystem("aras_core_evolution");
-                            st_engine.broadcast_event(json!({
-                                "type": "state_changed",
-                                "reason": "aras_core_evolution",
-                                "ts_iso": Utc::now().to_rfc3339()
-                            }));
-                        } else {
-                            st_engine.brain.finish_live_stage(
-                                "Portfolio evolution check deferred",
-                                "EVOLUTION",
-                                "Portfolio Evolution Checked",
-                                "SKIPPED",
-                            );
+                            Ok(Some(_)) => {
+                                record_scheduler_job(
+                                    &st_engine.ledger,
+                                    "aras_core_evolution",
+                                    true,
+                                    None,
+                                );
+                                st_engine.brain.finish_live_stage(
+                                    "Portfolio evolution evaluation complete",
+                                    "EVOLUTION",
+                                    "Portfolio Evolution Checked",
+                                    "OK",
+                                );
+                                st_engine.brain.invalidate_briefing_cache();
+                                st_engine.refresh_ecosystem("aras_core_evolution");
+                                st_engine.broadcast_event(json!({
+                                    "type": "state_changed",
+                                    "reason": "aras_core_evolution",
+                                    "ts_iso": Utc::now().to_rfc3339()
+                                }));
+                            }
+                            Ok(None) => {
+                                record_scheduler_job(
+                                    &st_engine.ledger,
+                                    "aras_core_evolution",
+                                    true,
+                                    Some("deferred"),
+                                );
+                                st_engine.brain.finish_live_stage(
+                                    "Portfolio evolution check deferred",
+                                    "EVOLUTION",
+                                    "Portfolio Evolution Checked",
+                                    "SKIPPED",
+                                );
+                            }
+                            Err(e) => {
+                                record_scheduler_job(
+                                    &st_engine.ledger,
+                                    "aras_core_evolution",
+                                    false,
+                                    Some(&e),
+                                );
+                                eprintln!("[scheduler] aras_core_evolution failed: {e}");
+                                st_engine.brain.finish_live_stage(
+                                    "Portfolio evolution check deferred",
+                                    "EVOLUTION",
+                                    "Portfolio Evolution Checked",
+                                    "SKIPPED",
+                                );
+                            }
                         }
                     }
                 }
@@ -923,26 +968,32 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 };
                 let _sync_guard = st_engine.exchange_sync_lock.lock().await;
                 let _jepa_guard = st_engine.jepa_resolve_lock.lock().await;
-                if SpotEngine::run_cycle(&st_engine.ledger, &st_engine.vault, &st_engine.brain)
+                match SpotEngine::run_cycle(&st_engine.ledger, &st_engine.vault, &st_engine.brain)
                     .await
-                    .is_ok()
                 {
-                    drop(_jepa_guard);
-                    drop(_sync_guard);
-                    let auto_cal =
-                        resolve_current_calibration(&st_engine.ledger, &st_engine.vault);
-                    st_engine.brain.sync_aras_operational_memory(
-                        &st_engine.ledger,
-                        &st_engine.vault,
-                        &auto_cal,
-                    );
-                    st_engine.brain.invalidate_briefing_cache();
-                    st_engine.refresh_ecosystem("engine_cycle");
-                    st_engine.broadcast_event(json!({
-                        "type": "state_changed",
-                        "reason": "engine_cycle",
-                        "ts_iso": Utc::now().to_rfc3339()
-                    }));
+                    Ok(_) => {
+                        record_scheduler_job(&st_engine.ledger, "engine_cycle", true, None);
+                        drop(_jepa_guard);
+                        drop(_sync_guard);
+                        let auto_cal =
+                            resolve_current_calibration(&st_engine.ledger, &st_engine.vault);
+                        st_engine.brain.sync_aras_operational_memory(
+                            &st_engine.ledger,
+                            &st_engine.vault,
+                            &auto_cal,
+                        );
+                        st_engine.brain.invalidate_briefing_cache();
+                        st_engine.refresh_ecosystem("engine_cycle");
+                        st_engine.broadcast_event(json!({
+                            "type": "state_changed",
+                            "reason": "engine_cycle",
+                            "ts_iso": Utc::now().to_rfc3339()
+                        }));
+                    }
+                    Err(e) => {
+                        record_scheduler_job(&st_engine.ledger, "engine_cycle", false, Some(&e));
+                        eprintln!("[scheduler] engine_cycle failed: {e}");
+                    }
                 }
             }
         });
@@ -1134,6 +1185,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             security_middleware,
         ))
         .with_state(state)
+}
+
+/// Persists the last run/outcome of a background scheduler job into `app_meta` so failures are
+/// observable even when the UI only reads state later. Never changes trading behavior.
+fn record_scheduler_job(ledger: &LedgerDb, job: &str, ok: bool, detail: Option<&str>) {
+    let payload = json!({
+        "job": job,
+        "ok": ok,
+        "last_run_iso": Utc::now().to_rfc3339(),
+        "detail": detail.map(|d| d.chars().take(500).collect::<String>()).unwrap_or_default(),
+    });
+    let _ = ledger.set_meta(&format!("scheduler_job_v1:{job}"), &payload.to_string());
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -4690,6 +4753,26 @@ mod tests {
             .default_headers(headers)
             .build()
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn scheduler_job_status_is_persisted_on_success_and_failure() {
+        let dir = std::env::temp_dir().join(format!("sbta_sched_status_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ledger = LedgerDb::open(&dir).expect("ledger open");
+        record_scheduler_job(&ledger, "engine_cycle", false, Some("boom"));
+        let raw = ledger.get_meta("scheduler_job_v1:engine_cycle", "");
+        let v: Value = serde_json::from_str(&raw).expect("job status json");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["detail"], "boom");
+        assert!(v["last_run_iso"].is_string());
+        record_scheduler_job(&ledger, "engine_cycle", true, None);
+        let v2: Value =
+            serde_json::from_str(&ledger.get_meta("scheduler_job_v1:engine_cycle", ""))
+                .expect("job status json");
+        assert_eq!(v2["ok"], true);
+        assert_eq!(v2["detail"], "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1340,9 +1340,11 @@ impl BrainEngine {
             let dd_delta_pct = (rep.oos_cand_max_dd - rep.oos_inc_max_dd) * 100.0;
             let mut prob_now = false;
             let mut next_gen = current_gen;
+            let mut persist_error: Option<String> = None;
             if let Ok(mut guard) = self.aras_core.lock() {
                 guard.falsified_ledger = lce.falsified_ledger;
-                if matches!(
+                let prev_probation = guard.probation.state.clone();
+                let started_probation = matches!(
                     guard.probation.state,
                     ProbationState::Idle
                         | ProbationState::Promoted { .. }
@@ -1350,17 +1352,47 @@ impl BrainEngine {
                 ) && guard
                     .probation
                     .start_probation(best_cand.clone(), panel.len(), 72, 150.0, 0.12)
-                    .is_ok()
-                {
+                    .is_ok();
+                if started_probation {
                     prob_now = true;
                 } else {
                     prob_now = matches!(guard.probation.state, ProbationState::ActiveProbation { .. });
                 }
-                next_gen = guard.weights.generation;
                 if guard.live_path.is_some() {
-                    let _ = guard.save_live();
+                    if let Err(e) = guard.save_live() {
+                        // Fail closed: if the checkpoint cannot be persisted, restore the prior
+                        // probation state so in-memory behavior matches the on-disk checkpoint.
+                        if started_probation {
+                            guard.probation.state = prev_probation;
+                            prob_now = false;
+                        }
+                        persist_error = Some(e);
+                    }
                 }
+                next_gen = guard.weights.generation;
             }
+            if let Some(e) = persist_error {
+                let _ = ledger.set_meta("aras_core_last_persist_error", &e);
+                let cause_plain = humanize_loss_cause(best_cand.target_cause);
+                let failed_entry = format!(
+                    "Shadow verification passed for {} across {} sealed validation periods, but promotion was aborted because the checkpoint could not be persisted atomically ({e}); active rules and probation remain unchanged.",
+                    cause_plain,
+                    rep.n_folds
+                );
+                let _ = ledger.record_aras_core_evolution(
+                    current_gen,
+                    &best_cand.id,
+                    best_cand.target_cause.label(),
+                    false,
+                    false,
+                    rep.mean_daily_edge_bps,
+                    dd_delta_pct,
+                    p_max,
+                    &failed_entry,
+                );
+                return Err(format!("Aras Core promotion persistence failed: {e}"));
+            }
+            let _ = ledger.set_meta("aras_core_last_persist_error", "");
             let cause_plain = humanize_loss_cause(best_cand.target_cause);
             let entry = format!(
                 "Tested a targeted safeguard for {} across {} sealed validation periods. It beat all four strict verification checks (+{:.2}% daily improvement, {:.2}% drawdown change) and entered supervised 25% probation.",

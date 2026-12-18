@@ -4297,6 +4297,22 @@ mod tests {
     }
 
     #[test]
+    fn save_jepa_atomic_fails_closed_when_destination_unwritable() {
+        let dir = std::env::temp_dir().join(format!("sbta_jepa_fail_{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, b"x").expect("seed file");
+        let dest = file_as_dir.join("weights.bin");
+        let weights = JepaWeights::new_initialized(7);
+        let err = save_jepa_atomic(&weights, &dest);
+        assert!(
+            err.is_err(),
+            "atomic save must return Err when destination cannot be created"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn crc32c_binary_roundtrip_and_corruption_fail_closed() {
         let w = JepaWeights::new_initialized(42);
         let bytes = encode_jepa_binary(&w).expect("encode");
