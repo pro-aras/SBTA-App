@@ -1780,11 +1780,21 @@ impl SpotEngine {
 
         // Record live 4h Aras Core prediction receipts into `jepa_efference_episodes`
         // (strictly throttled per coin per hour) so Open Prediction Receipts grade against real outcomes.
+        // Every receipt stores its causal observation vector and JEPA counterfactual branches so
+        // post-mortems and replay training have reproducible provenance (no empty placeholders).
         {
             let now_dt = Utc::now();
             let due_4h = (now_dt + chrono::Duration::hours(4)).to_rfc3339();
             let reg_idx = aras_decision.predicted_regime.index() as i64;
             let reg_lbl = aras_decision.predicted_regime.label().to_string();
+            let active_jepa_hyps: Vec<CausalHypothesis> = ledger
+                .list_jepa_hypotheses(32)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| h.status == "active" && h.is_domain_valid())
+                .collect();
+            let max_coin_alloc_bps =
+                (aras_constraints.max_coin_pct.clamp(0.0, 1.0) * 10_000.0).round() as i64;
             let mut logged_receipts = 0usize;
             for dec in &aras_decision.decisions {
                 if logged_receipts >= 6 {
@@ -1803,34 +1813,69 @@ impl SpotEngine {
                 if entry_px <= 0.0 || btc_px <= 0.0 {
                     continue;
                 }
-                let action_lbl = if dec.should_trade && dec.trade_delta > 0.005 {
-                    "SPOT_BUY"
-                } else if dec.should_trade && dec.trade_delta < -0.005 {
-                    "SPOT_TRIM"
-                } else if dec.current_weight > 0.005 {
-                    "HOLD_SPOT"
-                } else {
-                    "WAIT_CASH"
+                // A receipt is only reproducible when its causal input bars exist.
+                let Some(bars_1h) = candles_1h_map.get(&dec.symbol) else {
+                    continue;
                 };
-                if ledger.has_recent_jepa_episode(&dec.symbol, action_lbl, 3_600) {
+                if bars_1h.len() < 16 || btc_candles_1h.len() < 5 {
                     continue;
                 }
+                let action_code = canonical_episode_action(
+                    dec.should_trade,
+                    dec.trade_delta,
+                    dec.executable_weight,
+                    dec.current_weight,
+                );
+                if ledger.has_recent_jepa_episode(&dec.symbol, action_code, 3_600) {
+                    continue;
+                }
+                let news_sig = news_lookup.get(&dec.symbol);
+                // Steps (or warm-starts) the JEPA recurrent state once per new 1h bar and returns
+                // the causal observation vector plus the latent used for the counterfactual plan.
+                let Some((obs_vec, z_t)) = brain.step_jepa_symbol_bars(
+                    ledger,
+                    &dec.symbol,
+                    bars_1h,
+                    &btc_candles_1h,
+                    news_sig,
+                    None,
+                ) else {
+                    continue;
+                };
+                let Ok(obs_json) = serde_json::to_string(&obs_vec.to_vec()) else {
+                    continue;
+                };
+                let Some(cf) = brain.plan_jepa_counterfactual(
+                    &dec.symbol,
+                    &obs_vec,
+                    &z_t,
+                    dec.current_weight > 0.005,
+                    (dec.current_weight.clamp(0.0, 1.0) * 10_000.0).round() as i64,
+                    max_coin_alloc_bps,
+                    compute_atr_bps(bars_1h),
+                    &active_jepa_hyps,
+                ) else {
+                    continue;
+                };
+                let Ok(branches_json) = serde_json::to_string(&cf.branches) else {
+                    continue;
+                };
                 let ep = crate::ledger::NewJepaEfferenceEpisode {
                     committed_iso: now_iso.clone(),
                     due_iso: due_4h.clone(),
                     symbol: dec.symbol.clone(),
                     horizon_sec: 14_400,
                     horizon_hours: 4,
-                    chosen_action: action_lbl.to_string(),
+                    chosen_action: action_code.to_string(),
                     entry_px_usd: entry_px,
                     btc_entry_px_usd: btc_px,
-                    obs_json: "[]".to_string(),
+                    obs_json,
                     regime_idx: reg_idx,
                     regime_label: reg_lbl.clone(),
                     pred_ret_bps: (dec.q50_24h * 10_000.0).round() as i64,
                     pred_dd_bps: (dec.p_dd_24h * 10_000.0).round() as i64,
                     pred_sigma_bps: (dec.realized_vol_24h * 24.0_f64.sqrt() * 10_000.0).round() as i64,
-                    branches_json: "[]".to_string(),
+                    branches_json,
                 };
                 if ledger.insert_jepa_efference_episode(&ep).is_ok() {
                     logged_receipts += 1;
@@ -2795,6 +2840,34 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// Maps an Aras Core allocation decision to the canonical `ActionPrimitive` code stored in
+/// `jepa_efference_episodes.chosen_action`, so the resolver's `from_code` decoding is exact.
+fn canonical_episode_action(
+    should_trade: bool,
+    trade_delta: f64,
+    executable_weight: f64,
+    current_weight: f64,
+) -> &'static str {
+    let action = if should_trade && trade_delta > 0.005 {
+        if trade_delta >= 0.10 {
+            ActionPrimitive::BuyFull
+        } else {
+            ActionPrimitive::BuySmall
+        }
+    } else if should_trade && trade_delta < -0.005 {
+        if executable_weight <= 1e-6 {
+            ActionPrimitive::ExitSpot
+        } else {
+            ActionPrimitive::Trim50
+        }
+    } else if current_weight > 0.005 {
+        ActionPrimitive::Hold
+    } else {
+        ActionPrimitive::WaitCash
+    };
+    action.code()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2808,6 +2881,75 @@ mod tests {
         let p = std::env::temp_dir().join(format!("sbta_spot_engine_{tag}_{nanos}"));
         let _ = std::fs::create_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn canonical_episode_action_codes_roundtrip_through_jepa_action_decoder() {
+        let cases = [
+            (canonical_episode_action(true, 0.02, 0.02, 0.0), "BUY_SMALL"),
+            (canonical_episode_action(true, 0.25, 0.25, 0.0), "BUY_FULL"),
+            (canonical_episode_action(true, -0.05, 0.20, 0.25), "TRIM_50"),
+            (canonical_episode_action(true, -0.20, 0.0, 0.20), "EXIT_SPOT"),
+            (canonical_episode_action(false, 0.0, 0.0, 0.30), "HOLD"),
+            (canonical_episode_action(false, 0.0, 0.0, 0.0), "WAIT_CASH"),
+        ];
+        for (label, expected) in cases {
+            assert_eq!(label, expected);
+            assert_eq!(ActionPrimitive::from_code(label).code(), expected);
+        }
+    }
+
+    #[test]
+    fn jepa_episode_provenance_is_non_empty_from_causal_bars() {
+        let dir = tmp_dir("prov");
+        let ledger = match LedgerDb::open(&dir) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("ledger open failed: {e}");
+            }
+        };
+        let brain = crate::brain::BrainEngine::new();
+        let mk = |base: f64, drift: f64| -> Vec<CandlePoint> {
+            (0..80)
+                .map(|i| {
+                    let open = base * (1.0 + drift * i as f64);
+                    let close = open * (1.0 + if i % 2 == 0 { 0.003 } else { -0.001 });
+                    CandlePoint {
+                        ts_ms: 1_760_000_000_000 + i * 3_600_000,
+                        open,
+                        high: open.max(close) * 1.002,
+                        low: open.min(close) * 0.998,
+                        close,
+                        volume: 1000.0 + i as f64 * 5.0,
+                    }
+                })
+                .collect()
+        };
+        let bars = mk(2000.0, 0.0005);
+        let btc = mk(50_000.0, 0.0002);
+        let (obs, z) = brain
+            .step_jepa_symbol_bars(&ledger, "ETHUSDT", &bars, &btc, None, None)
+            .expect("jepa step must succeed on causal bars");
+        let obs_json = serde_json::to_string(&obs.to_vec()).expect("obs json");
+        let parsed: Vec<f32> = serde_json::from_str(&obs_json).expect("parse obs");
+        assert!(parsed.len() >= 12, "observation must cover the causal feature set");
+        assert!(
+            parsed.iter().any(|v| v.is_finite() && v.abs() > 1e-6),
+            "observation must not be an all-zero placeholder"
+        );
+        let cf = brain
+            .plan_jepa_counterfactual("ETHUSDT", &obs, &z, false, 0, 1000, 180, &[])
+            .expect("counterfactual plan");
+        let branches_json = serde_json::to_string(&cf.branches).expect("branches json");
+        let branches: Vec<serde_json::Value> =
+            serde_json::from_str(&branches_json).expect("parse branches");
+        assert!(!branches.is_empty(), "counterfactual branches must be recorded");
+        assert!(
+            branches[0].get("horizon_sec").is_some(),
+            "branch provenance must include horizon_sec"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

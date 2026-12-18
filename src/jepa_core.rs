@@ -233,10 +233,10 @@ impl ActionPrimitive {
     pub fn from_code(s: &str) -> Self {
         match s.trim().to_ascii_uppercase().as_str() {
             "BUY_SMALL" => ActionPrimitive::BuySmall,
-            "BUY_FULL" | "BUY_SPOT" => ActionPrimitive::BuyFull,
-            "HOLD" => ActionPrimitive::Hold,
+            "BUY_FULL" | "BUY_SPOT" | "SPOT_BUY" => ActionPrimitive::BuyFull,
+            "HOLD" | "HOLD_SPOT" => ActionPrimitive::Hold,
             "TRIM_35" => ActionPrimitive::Trim35,
-            "TRIM_50" | "TRIM" => ActionPrimitive::Trim50,
+            "TRIM_50" | "TRIM" | "SPOT_TRIM" => ActionPrimitive::Trim50,
             "TRAIL_TIGHT" => ActionPrimitive::TrailTight,
             "EXIT_SPOT" | "SELL" => ActionPrimitive::ExitSpot,
             _ => ActionPrimitive::WaitCash,
@@ -4280,6 +4280,20 @@ mod tests {
             });
         }
         out
+    }
+
+    #[test]
+    fn episode_action_codes_map_canonically_and_accept_legacy_spot_labels() {
+        assert_eq!(ActionPrimitive::from_code("BUY_FULL").code(), "BUY_FULL");
+        assert_eq!(ActionPrimitive::from_code("SPOT_BUY").code(), "BUY_FULL");
+        assert_eq!(ActionPrimitive::from_code("SPOT_TRIM").code(), "TRIM_50");
+        assert_eq!(ActionPrimitive::from_code("HOLD_SPOT").code(), "HOLD");
+        assert_eq!(ActionPrimitive::from_code("WAIT_CASH").code(), "WAIT_CASH");
+        assert_ne!(
+            compute_realized_action_net_bps(ActionPrimitive::from_code("SPOT_BUY"), 100, 0),
+            0,
+            "legacy spot labels must not decode to zero-reward WaitCash"
+        );
     }
 
     #[test]
