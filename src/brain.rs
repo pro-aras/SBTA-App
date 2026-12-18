@@ -8,7 +8,7 @@
 //! - Real Live News Radar via CoinDesk, CoinTelegraph, Decrypt & Binance CMS Announcements
 
 use crate::algo_evo::{
-    detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, ALGO_FAMILIES, HORIZONS,
+    detect_active_news_regime, run_evolution_cycle, EvolutionCycleOutcome, HORIZONS,
 };
 use crate::aras_core::{
     build_sim_panel_from_bars, load_embedded_aras_core, ArasCoreAllocationDecision,
@@ -24,7 +24,7 @@ use crate::binance::{
 use crate::cmm::{CmmEngine, CmmStatus, CmmStepSignal};
 use crate::fact_math_guard::audit_reply_grounding;
 use crate::harness::{
-    AlgoProposalJson, HarnessBenchmark, HarnessCompletion, HarnessModelCatalogResponse,
+    HarnessBenchmark, HarnessCompletion, HarnessModelCatalogResponse,
     HarnessStatus, ModelSetupStatus, NewsClassificationJson, PositionDecisionJson, QwenHarness,
     StreamChunk, ThinkingMode, TradePlanJson,
 };
@@ -4213,15 +4213,7 @@ impl BrainEngine {
         &self,
         ledger: &LedgerDb,
         vault: &VaultManager,
-    ) -> Result<
-        (
-            String,
-            EvolutionCycleOutcome,
-            Option<AlgoProposalJson>,
-            SleepStatusView,
-        ),
-        String,
-    > {
+    ) -> Result<(String, EvolutionCycleOutcome, SleepStatusView), String> {
         let audit = ledger.get_shariah_audit()?;
         let news = self.get_live_news_feed(ledger, false).await;
         let incumbents = ledger.list_algo_genomes()?;
@@ -4273,17 +4265,15 @@ impl BrainEngine {
         }
 
         let active_regime = detect_active_news_regime(&news.items);
-        let qwen_proposal = self
-            .propose_algo_qwen35(active_regime, &green_fallback, live_bars.len())
-            .await;
 
+        // AlgoEvo challenger generation is strictly deterministic (ALGO_FAMILIES mutations);
+        // no LLM proposal/parameter input is accepted into strategy search or evaluation.
         let outcome = run_evolution_cycle(
             &incumbents,
             &green_fallback,
             &red_symbols,
             &news.items,
             cycle_step,
-            qwen_proposal.as_ref(),
             &live_bars,
         );
 
@@ -4332,26 +4322,7 @@ impl BrainEngine {
             slot.crc32c_hex
         );
         let status = ledger.get_sleep_status()?;
-        Ok((summary, outcome, qwen_proposal, status))
-    }
-
-    async fn propose_algo_qwen35(
-        &self,
-        active_regime: &str,
-        green_symbols: &[String],
-        live_series_count: usize,
-    ) -> Option<AlgoProposalJson> {
-        let sys = "You are Aras AI, SBTA's quantitative Spot-only algorithm proposer. Emit strictly valid JSON matching the schema with Spot-only risk bounds and a short plain-English rationale sentence.";
-        let usr = format!(
-            "Active news regime: {active_regime}. Halal GREEN coins: [{}]. Live Binance OHLCV series loaded: {live_series_count}. Choose the strongest Spot-only algorithm family from [{}] and integer bps parameters (entry_bps 20-120, stop_loss_bps 120-400, take_profit_bps 280-1200, max_alloc_bps 500-1500).",
-            green_symbols.join(", "),
-            ALGO_FAMILIES.join(", ")
-        );
-        self.harness
-            .propose_algorithm_json(sys, &usr)
-            .await
-            .ok()
-            .map(|(p, _)| p)
+        Ok((summary, outcome, status))
     }
 }
 
@@ -6189,6 +6160,20 @@ fn humanize_aras_regime(label: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strategy_evolution_brain_has_no_llm_proposal_hook() {
+        let src = include_str!("brain.rs");
+        for needle in [
+            ["propose_algo_", "qwen35"].concat(),
+            ["propose_algorithm_", "json"].concat(),
+        ] {
+            assert!(
+                !src.contains(&needle),
+                "LLM strategy hook `{needle}` must not exist in brain.rs"
+            );
+        }
+    }
 
     #[test]
     fn greetings_never_trigger_web_search_and_injection_sanitizer_works() {

@@ -24,7 +24,6 @@ use crate::binance::CandlePoint;
 use crate::brain::NewsItem;
 use crate::cmm::CmmStepSignal;
 use crate::fact_math_guard::aggregate_news_for_symbol;
-use crate::harness::AlgoProposalJson;
 use crate::shariah::{evaluate_pre_trade_veto, PreTradeVetoRequest};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -3685,7 +3684,6 @@ pub fn run_evolution_cycle(
     red_symbols: &[String],
     news_items: &[NewsItem],
     cycle_step: u64,
-    llm_proposal: Option<&AlgoProposalJson>,
     live_bars: &HashMap<(String, String), Vec<i64>>,
 ) -> EvolutionCycleOutcome {
     let active_regime = detect_active_news_regime(news_items).to_string();
@@ -3767,29 +3765,6 @@ pub fn run_evolution_cycle(
 
         let mut best_cand: Option<(AlgoGenome, OosMetrics)> = None;
         let mut candidates: Vec<AlgoGenome> = Vec::new();
-        if let Some(prop) = llm_proposal {
-            let sl = prop.stop_loss_bps.clamp(110, 480);
-            let tp = prop.take_profit_bps.clamp(sl + 80, 1600);
-            candidates.push(AlgoGenome {
-                symbol: inc.symbol.clone(),
-                horizon: inc.horizon.clone(),
-                news_regime: inc.news_regime.clone(),
-                algo_family: prop.algo_family.clone(),
-                entry_bps: prop.entry_bps.clamp(18, 140),
-                stop_loss_bps: sl,
-                take_profit_bps: tp,
-                max_alloc_bps: prop.max_alloc_bps.clamp(400, 1800),
-                generation: inc.generation + 1,
-                oos_net_return_bps: 0,
-                oos_sharpe_bps: 0,
-                max_drawdown_bps: 0,
-                win_rate_bps: 0,
-                sample_trades: 0,
-                crc32c_hex: String::new(),
-                status: "CHALLENGER".to_string(),
-                updated_iso: now.clone(),
-            });
-        }
         for (f_idx, family) in ALGO_FAMILIES.iter().enumerate() {
             let entry_delta = (((cycle_step as i64 + f_idx as i64) % 5) - 2) * 8;
             let stop_delta = (((cycle_step as i64 + f_idx as i64) % 3) - 1) * 20;
@@ -4478,11 +4453,31 @@ mod tests {
             sentiment: "positive".into(),
             sanitized: true,
         }];
-        let out = run_evolution_cycle(&seeds, &greens, &reds, &news, 1, None, &HashMap::new());
+        let out = run_evolution_cycle(&seeds, &greens, &reds, &news, 1, &HashMap::new());
         assert_eq!(out.promoted_count, 0, "empty live_bars must never fabricate promotions");
         assert!(out
             .audit_trail
             .iter()
             .any(|a| a.symbol == "SUIUSDT" && !a.promoted && a.reason.contains("Shariah Veto")));
+    }
+
+    #[test]
+    fn evolution_cycle_is_llm_free_by_construction() {
+        let src = include_str!("algo_evo.rs");
+        let forbidden = [
+            ["Algo", "ProposalJson"].concat(),
+            ["propose_", "algorithm_json"].concat(),
+            ["llm_", "proposal"].concat(),
+        ];
+        for needle in &forbidden {
+            assert!(
+                !src.contains(needle),
+                "LLM strategy hook `{needle}` must not exist in AlgoEvo"
+            );
+        }
+        assert!(
+            src.contains("for (f_idx, family) in ALGO_FAMILIES.iter().enumerate()"),
+            "deterministic family mutation generation must remain the challenger source"
+        );
     }
 }

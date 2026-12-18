@@ -3814,7 +3814,7 @@ async fn api_sleep_status(State(st): State<Arc<AppState>>) -> Response {
 
 async fn api_sleep_run(State(st): State<Arc<AppState>>) -> Response {
     match st.brain.run_nightly_sleep(&st.ledger, &st.vault).await {
-        Ok((summary, outcome, proposal, status)) => {
+        Ok((summary, outcome, status)) => {
             st.broadcast_event(json!({
                 "type": "state_changed",
                 "reason": "sleep_run",
@@ -3824,7 +3824,6 @@ async fn api_sleep_run(State(st): State<Arc<AppState>>) -> Response {
                 "ok": true,
                 "cycle_summary": summary,
                 "evolution_outcome": outcome,
-                "qwen35_proposal": proposal,
                 "status": status
             }))
             .into_response()
@@ -4691,6 +4690,16 @@ mod tests {
             .default_headers(headers)
             .build()
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn sleep_run_response_does_not_expose_llm_strategy_proposal() {
+        let src = include_str!("server.rs");
+        let needle = ["qwen35_", "proposal"].concat();
+        assert!(
+            !src.contains(&needle),
+            "sleep/run must not expose an LLM strategy proposal field"
+        );
     }
 
     #[tokio::test]
