@@ -1,0 +1,58 @@
+diff --git a/ui/index.html b/ui/index.html
+index ace47c1..ca802aa 100644
+--- a/ui/index.html
++++ b/ui/index.html
+@@ -12145,7 +12145,8 @@ html[data-theme="light"] .judge-card.fail {
+           paused: 'Paused',
+           daily_stop_paused: 'Daily Stop Active',
+           drawdown_paused: 'Drawdown Guard',
+-          awaiting_api_key: 'Awaiting Key'
++          awaiting_api_key: 'Awaiting Key',
++          reconciliation_required: 'Reconciliation Required'
+         };
+         const stateLbl = stateLblMap[eng.execution_state] || humanizeLabel(eng.execution_state || 'standby');
+         const acSt = app.state.aras_core?.status || null;
+@@ -12169,7 +12170,9 @@ html[data-theme="light"] .judge-card.fail {
+           : `${Number(eng.red_unwound_count || 0)} unwound cleanly`;
+         const lastLesson = (eng.recent_lessons && eng.recent_lessons[0]) ? eng.recent_lessons[0].lesson : '';
+         $('#engineLessonNote').textContent = cleanText(
+-          lastLesson || (paused ? `Connected to ${envLbl} (paused). Resume automation in Account when ready.` : `Aras Core manages target weights automatically on ${envLbl} while enforcing all Shariah and user risk limits.`)
++          eng.reconciliation_required
++            ? (eng.reconciliation_detail || 'Reconciliation required: an exchange fill was not recorded durably. New orders are blocked until this is resolved.')
++            : (lastLesson || (paused ? `Connected to ${envLbl} (paused). Resume automation in Account when ready.` : `Aras Core manages target weights automatically on ${envLbl} while enforcing all Shariah and user risk limits.`))
+         );
+       }
+ 
+@@ -16167,6 +16170,9 @@ html[data-theme="light"] .judge-card.fail {
+   }
+ 
+   function connectWs() {
++    if (app.ws && (app.ws.readyState === WebSocket.OPEN || app.ws.readyState === WebSocket.CONNECTING)) {
++      return;
++    }
+     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+     try {
+       const ws = new WebSocket(withSbtaTokenUrl(`${proto}//${location.host}/ws`));
+@@ -16202,6 +16208,7 @@ html[data-theme="light"] .judge-card.fail {
+         } catch {}
+       };
+       ws.onclose = () => {
++        if (app.ws === ws) app.ws = null;
+         setTimeout(() => {
+           if (!document.hidden) connectWs();
+         }, 5000);
+@@ -16209,6 +16216,14 @@ html[data-theme="light"] .judge-card.fail {
+     } catch {}
+   }
+ 
++  document.addEventListener('visibilitychange', () => {
++    if (document.hidden) return;
++    if (!app.ws || app.ws.readyState > 1) {
++      connectWs();
++      loadState().catch(() => {});
++    }
++  });
++
+   window.addEventListener('resize', () => {
+     closeActiveDropdown(false);
+     closeNotifDropdown(false);

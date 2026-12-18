@@ -1,0 +1,236 @@
+diff --git a/src/spot_engine.rs b/src/spot_engine.rs
+index 4dc9cfb..10b3ae6 100644
+--- a/src/spot_engine.rs
++++ b/src/spot_engine.rs
+@@ -135,6 +135,29 @@ pub struct SpotEngineStatus {
+     pub cooldown_symbols: Vec<String>,
+     pub recent_lessons: Vec<ExperienceLesson>,
+     pub evolution: EvolutionArchiveSummary,
++    pub reconciliation_required: bool,
++    pub reconciliation_detail: String,
++}
++
++/// Fail-closed reconciliation gate: set whenever an exchange fill was observed but its durable
++/// ledger or position-meta write failed. While set, `run_cycle` refuses to place new orders.
++pub const RECONCILIATION_REQUIRED_META_KEY: &str = "engine_reconciliation_required";
++pub const RECONCILIATION_DETAIL_META_KEY: &str = "engine_reconciliation_detail";
++
++fn mark_reconciliation_required(
++    ledger: &LedgerDb,
++    symbol: &str,
++    side: &str,
++    order_id: &str,
++    stage: &str,
++    err: &str,
++) {
++    let detail = format!(
++        "reconciliation_required: {side} {symbol} order #{order_id} filled on exchange but {stage} failed: {err}"
++    );
++    let _ = ledger.set_meta(RECONCILIATION_REQUIRED_META_KEY, "1");
++    let _ = ledger.set_meta(RECONCILIATION_DETAIL_META_KEY, &detail);
++    eprintln!("[spot_engine] {detail}");
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -598,8 +621,12 @@ impl SpotEngine {
+         let cmm_trained = ledger.get_meta("engine_last_cmm_trained", "false") == "true";
+         let daily_stop_hit = ledger.get_meta("engine_daily_stop_hit", "0") == "1";
+         let dd_pause_hit = ledger.get_meta("engine_dd_pause_hit", "0") == "1";
++        let reconciliation_required = ledger.get_meta(RECONCILIATION_REQUIRED_META_KEY, "0") == "1";
++        let reconciliation_detail = ledger.get_meta(RECONCILIATION_DETAIL_META_KEY, "");
+ 
+-        let execution_state = if !api_key_connected {
++        let execution_state = if reconciliation_required {
++            "reconciliation_required".to_string()
++        } else if !api_key_connected {
+             "awaiting_api_key".to_string()
+         } else if ai_mode == "advisory" {
+             "advisory_only".to_string()
+@@ -644,6 +671,8 @@ impl SpotEngine {
+             cooldown_symbols,
+             recent_lessons,
+             evolution: archive.to_summary(),
++            reconciliation_required,
++            reconciliation_detail,
+         })
+     }
+ 
+@@ -1271,6 +1300,15 @@ impl SpotEngine {
+         let fx_now = brain.cached_fx_or_default();
+         let usd_to_aed = *fx_now.rates.get("AED").unwrap_or(&3.6725);
+         let profile = ledger.get_profile().unwrap_or_default();
++        if ledger.get_meta(RECONCILIATION_REQUIRED_META_KEY, "0") == "1" {
++            let detail = ledger.get_meta(
++                RECONCILIATION_DETAIL_META_KEY,
++                "exchange fill was not recorded durably",
++            );
++            return Err(format!(
++                "reconciliation_required: trading blocked until unresolved exchange fill is reconciled ({detail})"
++            ));
++        }
+         let is_testnet = profile.account_environment != "live";
+         let ai_mode = normalize_ai_mode(
+             &profile.ai_mode,
+@@ -2059,7 +2097,7 @@ impl SpotEngine {
+                         } else {
+                             cur_px
+                         };
+-                        let _ = ledger.record_executed_spot_sell(
++                        if let Err(e) = ledger.record_executed_spot_sell(
+                             &sym,
+                             rec.executed_qty,
+                             rec.net_quote_qty,
+@@ -2067,7 +2105,20 @@ impl SpotEngine {
+                             fill_px,
+                             usd_to_aed,
+                             &format!("{} (Order #{})", dec.rationale, rec.order_id),
+-                        );
++                        ) {
++                            mark_reconciliation_required(
++                                ledger,
++                                &sym,
++                                "SELL",
++                                &rec.order_id,
++                                "ledger.record_executed_spot_sell",
++                                &e,
++                            );
++                            return Err(format!(
++                                "reconciliation_required: SELL {sym} order #{} filled but ledger persistence failed: {e}",
++                                rec.order_id
++                            ));
++                        }
+ 
+                         if let Some(mut meta) = meta_opt {
+                             let gross_bps = if meta.anchor_px_usd > 0.0 {
+@@ -2086,11 +2137,37 @@ impl SpotEngine {
+                             let remaining_managed =
+                                 (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
+                             if remaining_managed <= 1e-10 {
+-                                let _ = ledger.delete_position_meta(&sym);
++                                if let Err(e) = ledger.delete_position_meta(&sym) {
++                                    mark_reconciliation_required(
++                                        ledger,
++                                        &sym,
++                                        "SELL",
++                                        &rec.order_id,
++                                        "delete_position_meta",
++                                        &e,
++                                    );
++                                    return Err(format!(
++                                        "reconciliation_required: SELL {sym} order #{} filled but position meta delete failed: {e}",
++                                        rec.order_id
++                                    ));
++                                }
+                             } else {
+                                 meta.sbta_managed_qty = remaining_managed;
+                                 meta.updated_iso = now_iso.clone();
+-                                let _ = ledger.upsert_position_meta(&meta);
++                                if let Err(e) = ledger.upsert_position_meta(&meta) {
++                                    mark_reconciliation_required(
++                                        ledger,
++                                        &sym,
++                                        "SELL",
++                                        &rec.order_id,
++                                        "upsert_position_meta",
++                                        &e,
++                                    );
++                                    return Err(format!(
++                                        "reconciliation_required: SELL {sym} order #{} filled but position meta update failed: {e}",
++                                        rec.order_id
++                                    ));
++                                }
+                             }
+                             if is_full_exit {
+                                 let (alpha_bps, verdict) =
+@@ -2323,7 +2400,7 @@ impl SpotEngine {
+                                 .as_ref()
+                                 .map(|m| m.user_opted_in)
+                                 .unwrap_or(false);
+-                            let _ = ledger.record_executed_spot_buy(
++                            if let Err(e) = ledger.record_executed_spot_buy(
+                                 &sym,
+                                 rec.net_base_qty,
+                                 rec.net_quote_qty,
+@@ -2333,8 +2410,21 @@ impl SpotEngine {
+                                 sl_bps,
+                                 tp_bps,
+                                 &format!("{} (Order #{})", dec.rationale, rec.order_id),
+-                            );
+-                            let _ = ledger.upsert_position_meta(&PositionMetaRow {
++                            ) {
++                                mark_reconciliation_required(
++                                    ledger,
++                                    &sym,
++                                    "BUY",
++                                    &rec.order_id,
++                                    "ledger.record_executed_spot_buy",
++                                    &e,
++                                );
++                                return Err(format!(
++                                    "reconciliation_required: BUY {sym} order #{} filled but ledger persistence failed: {e}",
++                                    rec.order_id
++                                ));
++                            }
++                            if let Err(e) = ledger.upsert_position_meta(&PositionMetaRow {
+                                 symbol: sym.clone(),
+                                 anchor_px_usd: fill_px,
+                                 peak_px_usd: fill_px,
+@@ -2356,7 +2446,20 @@ impl SpotEngine {
+                                 updated_iso: now_iso.clone(),
+                                 sbta_managed_qty: prev_managed + rec.net_base_qty,
+                                 user_opted_in: prev_opted_in,
+-                            });
++                            }) {
++                                mark_reconciliation_required(
++                                    ledger,
++                                    &sym,
++                                    "BUY",
++                                    &rec.order_id,
++                                    "upsert_position_meta",
++                                    &e,
++                                );
++                                return Err(format!(
++                                    "reconciliation_required: BUY {sym} order #{} filled but position meta write failed: {e}",
++                                    rec.order_id
++                                ));
++                            }
+                             let _ = ledger.record_decision(
+                                 &sym,
+                                 "SPOT_BUY",
+@@ -2915,6 +3018,36 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn reconciliation_required_blocks_run_cycle_before_any_network_or_order() {
++        let dir = tmp_dir("reconcile_block");
++        let ledger = LedgerDb::open(&dir).expect("ledger open");
++        let vault = crate::vault::VaultManager::open_at(dir.clone()).expect("vault open");
++        let brain = crate::brain::BrainEngine::new();
++        mark_reconciliation_required(
++            &ledger,
++            "SUIUSDT",
++            "BUY",
++            "12345",
++            "ledger.record_executed_spot_buy",
++            "disk full",
++        );
++        assert_eq!(
++            ledger.get_meta(RECONCILIATION_REQUIRED_META_KEY, "0"),
++            "1"
++        );
++        assert!(ledger
++            .get_meta(RECONCILIATION_DETAIL_META_KEY, "")
++            .contains("SUIUSDT"));
++        let res = SpotEngine::run_cycle(&ledger, &vault, &brain).await;
++        let err = res.expect_err("reconciliation_required must block run_cycle");
++        assert!(
++            err.contains("reconciliation_required"),
++            "error must name the reconciliation gate: {err}"
++        );
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
+     #[test]
+     fn promotion_persistence_is_fail_closed_in_jepa_and_aras_core() {
+         let jepa_src = include_str!("spot_engine.rs");
