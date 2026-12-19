@@ -8831,7 +8831,12 @@ html[data-theme="light"] .judge-card.fail {
       .replace(/\bric\s*=\s*/gi, 'rank IC ')
       .replace(/\bic\s*=\s*/gi, 'IC ')
       .replace(/\blesion\s*=\s*/gi, 'lesion control ')
+      .replace(/\blesion\b(?!\s+control)/gi, 'lesion control')
       .replace(/\bJ1\.\.5\s*=\s*/gi, 'judges 1–5: ')
+      .replace(/\bbinance_sapi_live\b|\bbinance_spot_readonly_verified\b|\blive_binance_testnet_verified\b/gi, 'Binance')
+      .replace(/\bbinance_testnet\b/gi, 'Binance Testnet')
+      .replace(/\bawaiting_market_candles\b/gi, 'Awaiting market candles')
+      .replace(/\bshariah_live\b/gi, 'Shariah live')
       .replace(/\bdrawdown_crash\b/g, 'Defensive Downtrend')
       .replace(/\bregime_beta_crash\b/g, 'market downtrend risk')
       .replace(/\bregime beta crash\b/g, 'market downtrend risk')
@@ -9039,7 +9044,10 @@ html[data-theme="light"] .judge-card.fail {
       balance_mismatch_inflow: 'Deposit Detected'
     };
     if (map[raw]) return map[raw];
-    return cleanText(String(raw)).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+    const rawStr = String(raw);
+    const humanized = humanizeRawTokens(rawStr);
+    if (humanized !== rawStr) return cleanText(humanized);
+    return cleanText(rawStr).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
   }
 
   function fmtLocalTime(iso) {
