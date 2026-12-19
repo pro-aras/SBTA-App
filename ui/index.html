@@ -6283,6 +6283,140 @@ html[data-theme="light"] .live-gate-strip.tone-neg {
 .slot-swatch.seg-3 { background: var(--ch-warn); }
 .slot-swatch.seg-cash { background: var(--ch-axis); opacity: 0.55; }
 
+/* Performance view tabs + Research Lab (mockup 02) */
+.perf-view-tabs { margin-top: -4px; }
+.perf-beta {
+  font-style: normal;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--c-info);
+  margin-left: 4px;
+  vertical-align: 1px;
+}
+.perf-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-grid);
+}
+.perf-panel[hidden] { display: none; }
+.lab-strategy-table td.strong { font-weight: 650; }
+.lab-collecting {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lab-collecting-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+.lab-bar {
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--bg-well);
+  overflow: hidden;
+}
+.lab-bar .bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ch-info);
+}
+.lab-collecting-foot {
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.tech-details {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-well);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--c-ink-2);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.tech-details[hidden] { display: none; }
+.perf-tech {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  padding: 0 16px;
+  box-shadow: var(--card-specular);
+}
+.perf-tech summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--c-ink-2);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.perf-tech summary::-webkit-details-marker { display: none; }
+.perf-tech summary::after {
+  content: 'Show';
+  font-size: 11px;
+  color: var(--c-ink-3);
+  font-weight: 600;
+}
+.perf-tech[open] summary::after { content: 'Hide'; }
+.perf-tech-body {
+  padding: 0 0 12px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--c-ink-2);
+  overflow-wrap: anywhere;
+}
+.perf-tech-body .kv-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 3px 0;
+  border-bottom: 1px dashed var(--border);
+}
+.perf-tech-body .kv-row:last-child { border-bottom: none; }
+.empty-lab {
+  padding: 14px;
+  border-radius: var(--r-md);
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.empty-lab strong {
+  font-size: 12.5px;
+  color: var(--c-ink);
+}
+.empty-lab span {
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  line-height: 1.5;
+}
+.empty-lab .lab-bar { margin-top: 4px; }
+.lab-empty-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 .judge-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -6879,6 +7013,13 @@ html[data-theme="light"] .judge-card.fail {
             </div>
           </div>
 
+          <div class="seg-tabs has-slider perf-view-tabs" id="perfViewTabs" role="tablist" aria-label="Performance view">
+            <span class="seg-slider" aria-hidden="true"></span>
+            <button type="button" class="active" role="tab" id="perfTabReport" aria-selected="true" aria-controls="perfReportPanel" data-perf-tab="report">Your Report</button>
+            <button type="button" role="tab" id="perfTabLab" aria-selected="false" aria-controls="perfLabPanel" data-perf-tab="lab">Research Lab <em class="perf-beta">Beta</em></button>
+          </div>
+
+          <div id="perfReportPanel" class="perf-panel" role="tabpanel" aria-labelledby="perfTabReport">
           <div class="grid-4" id="perfKpiGrid">
             <div class="stat-tile">
               <div class="tile-head">
@@ -6939,6 +7080,51 @@ html[data-theme="light"] .judge-card.fail {
 
           <div id="perfTradesSlot"></div>
 
+          <details class="perf-tech" id="perfReportTech">
+            <summary>Technical details</summary>
+            <div class="perf-tech-body" id="perfReportTechBody"></div>
+          </details>
+          </div>
+
+          <div id="perfLabPanel" class="perf-panel" role="tabpanel" aria-labelledby="perfTabLab" hidden>
+          <div class="card" id="researchLabSummaryCard">
+            <div class="card-head">
+              <div>
+                <h2 class="card-title">Research Lab</h2>
+                <span class="card-meta">What the engine is testing — kept separate from your personal results</span>
+              </div>
+              <div class="chip-bar">
+                <span class="pill pill-pos" id="labGenPill">Generation 1 · verified</span>
+                <span class="pill pill-neutral" id="labNextGenPill">Next: Generation 2 · not started</span>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table lab-strategy-table">
+                <thead>
+                  <tr>
+                    <th>Strategy</th>
+                    <th>Designed regime</th>
+                    <th>State</th>
+                  </tr>
+                </thead>
+                <tbody id="labStrategyRows"></tbody>
+              </table>
+            </div>
+            <div class="lab-collecting" id="labCollectingBox">
+              <div class="row-between">
+                <strong class="lab-collecting-title">Out-of-sample verification — collecting</strong>
+                <span class="pill pill-warn" id="labActiveRegimePill">Active regime: Defensive Downtrend</span>
+              </div>
+              <p class="card-meta" id="labCollectingCopy">Results will appear only when the verification window is complete.</p>
+              <div class="lab-bar" aria-hidden="true"><div class="bar-fill" id="labCollectingBar" style="width:0%"></div></div>
+              <div class="row-between lab-collecting-foot">
+                <span class="card-meta" id="labCollectingDates"></span>
+                <button type="button" class="btn btn-sm btn-ghost" id="labTechToggleBtn" aria-expanded="false" aria-controls="labTechDetails">Technical details</button>
+              </div>
+              <div id="labTechDetails" class="tech-details" hidden></div>
+            </div>
+          </div>
+
           <div class="card" id="strategyDiscoveryCard">
             <div class="card-head">
               <div>
@@ -6990,26 +7176,20 @@ html[data-theme="light"] .judge-card.fail {
             <p id="engineLessonNote" class="card-meta body-copy-sm">Connect a verified Binance API key to sync balances, protect open holdings, and run live strategy discovery.</p>
           </div>
 
-          <div class="card">
+          <div class="card" id="algoChampionsCard">
             <div class="card-head">
-              <h2 class="card-title">Out-of-Sample Strategy Champions</h2>
-              <span class="card-meta" id="algoRegimeMeta">Halal Spot backtests</span>
+              <div>
+                <h2 class="card-title">Out-of-Sample Strategy Champions</h2>
+                <span class="card-meta" id="algoRegimeMeta">Walk-forward verification of Halal Spot strategies</span>
+              </div>
             </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Coin</th>
-                    <th>Horizon</th>
-                    <th>Strategy</th>
-                    <th class="text-right">OOS Return</th>
-                    <th class="text-right">Max Drawdown</th>
-                    <th class="text-right">Win Rate</th>
-                  </tr>
-                </thead>
-                <tbody id="algoTableBody"></tbody>
-              </table>
+            <div id="algoChampionsSlot">
+              <div class="empty-lab">
+                <strong>Walk-forward results — collecting</strong>
+                <span>Candidate backtest rows appear here only when the verification window completes. No placeholder rows are shown in the meantime.</span>
+              </div>
             </div>
+          </div>
           </div>
         </section>
 
@@ -8234,6 +8414,7 @@ html[data-theme="light"] .judge-card.fail {
     updateRestarting: false,
     activePage: 'overview',
     activeAccountTab: 'profile',
+    activePerfTab: 'report',
     posFilter: null,
     tradesFilter: 'ALL',
     tradesCache: null,
@@ -8327,8 +8508,35 @@ html[data-theme="light"] .judge-card.fail {
       .replace(/\u2013/g, ' - ');
   }
 
+  function humanizeRawTokens(str) {
+    return String(str == null ? '' : str)
+      .replace(/\bp_holm\s*=\s*([0-9.]+)\s*\[\s*p_trade\s*=\s*([0-9.]+)\s*,\s*p_ret\s*=\s*([0-9.]+)\s*,\s*p_risk\s*=\s*([0-9.]+)\s*\]/gi, 'Holm-adjusted significance $1 (trade $2, return $3, risk $4)')
+      .replace(/\bp_holm\b/gi, 'Holm-adjusted significance')
+      .replace(/\bp_trade\b/gi, 'trade significance')
+      .replace(/\bp_ret\b/gi, 'return significance')
+      .replace(/\bp_risk\b/gi, 'risk significance')
+      .replace(/\boos_rmse\b\s*=?\s*/gi, 'out-of-sample error ')
+      .replace(/\bstd_min\b\s*=?\s*/gi, 'volatility floor ')
+      .replace(/\bric\s*=\s*/gi, 'rank IC ')
+      .replace(/\bic\s*=\s*/gi, 'IC ')
+      .replace(/\blesion\s*=\s*/gi, 'lesion control ')
+      .replace(/\bJ1\.\.5\s*=\s*/gi, 'judges 1–5: ')
+      .replace(/\bdrawdown_crash\b/g, 'Defensive Downtrend')
+      .replace(/\bregime_beta_crash\b/g, 'market downtrend risk')
+      .replace(/\bregime beta crash\b/g, 'market downtrend risk')
+      .replace(/\bpremature_whipsaw_stop\b/g, 'early pullback exit')
+      .replace(/\badverse_entry_spike\b/g, 'chasing price spikes')
+      .replace(/\bfee_spread_churn\b/g, 'frequent trading costs')
+      .replace(/\bweak_relative_strength\b/g, 'lagging coin selection')
+      .replace(/\bliquidity_slippage\b/g, 'wide spread entry')
+      .replace(/\binside_rebalance_band\b/g, 'Inside rebalance tolerance')
+      .replace(/\bwarming_up_causal_features\b/g, 'Collecting market history')
+      .replace(/\bmydatashare_bot\b/g, 'Telegram alerts bot')
+      .replace(/\bnormal_downtrend\b/g, 'Normal Downtrend');
+  }
+
   function cleanText(str) {
-    return stripModelLeaks(str)
+    return humanizeRawTokens(stripModelLeaks(str)
       .replace(/\*\*/g, '')
       .replace(/\*/g, '')
       .replace(/`/g, '')
@@ -8337,13 +8545,13 @@ html[data-theme="light"] .judge-card.fail {
       .replace(/\bbullish_macro\b/g, 'Bullish Macro')
       .replace(/\bvolatility_shock\b/g, 'Volatility Shock')
       .replace(/\bshariah_caution\b/g, 'Shariah Caution')
-      .replace(/\badopted_holding\b/g, 'Adopted Holding')
+      .replace(/\badopted_holding\b/g, 'Adopted Holding'))
       .replace(/[ \t]{2,}/g, ' ')
       .trim();
   }
 
   function renderCleanProse(raw) {
-    let s = stripModelLeaks(raw)
+    let s = humanizeRawTokens(stripModelLeaks(raw))
       .replace(/\bneutral_range\b/g, 'Neutral Range')
       .replace(/\bbullish_macro\b/g, 'Bullish Macro')
       .replace(/\bvolatility_shock\b/g, 'Volatility Shock')
@@ -9615,6 +9823,7 @@ html[data-theme="light"] .judge-card.fail {
     syncSegSlider($('#themeSeg'));
     syncSegSlider($('#accountTabs'));
     syncSegSlider($('#activityTabs'));
+    syncSegSlider($('#perfViewTabs'));
   }
 
   // Delegated Material 3 Expressive State-Layer Press Ripple
@@ -12738,6 +12947,140 @@ html[data-theme="light"] .judge-card.fail {
   }
 
   // ======================== 4. PERFORMANCE & CANVAS CHART ========================
+  const LAB_REGIME_ROWS = [
+    { key: 'defensive', label: 'Defensive Downtrend', desc: 'Defensive downtrend · drawdown protection' },
+    { key: 'trend_up', label: 'Trending Up', desc: 'Risk-on expansion' },
+    { key: 'range', label: 'Balanced Range', desc: 'Sideways rebalance tolerance' },
+    { key: 'chop', label: 'Volatile Chop', desc: 'Choppy volatility guard' }
+  ];
+
+  function regimeFamilyKey(raw) {
+    const k = String(raw || '').trim().toLowerCase();
+    if (k === 'drawdown_crash' || k === 'defensive downtrend' || k.includes('drawdown') || k.includes('crash')) return 'defensive';
+    if (k === 'trend_up' || k === 'trending up' || k.includes('trend') || k.includes('bull')) return 'trend_up';
+    if (k === 'high_vol_chop' || k === 'volatile chop' || k.includes('chop') || k.includes('vol')) return 'chop';
+    return 'range';
+  }
+
+  function switchPerfTab(tab) {
+    const next = tab === 'lab' ? 'lab' : 'report';
+    app.activePerfTab = next;
+    $$('[data-perf-tab]').forEach(btn => {
+      const on = btn.dataset.perfTab === next;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    const report = $('#perfReportPanel');
+    const lab = $('#perfLabPanel');
+    if (report) report.hidden = next !== 'report';
+    if (lab) lab.hidden = next !== 'lab';
+    requestAnimationFrame(() => {
+      syncSegSlider($('#perfViewTabs'));
+      if (next === 'report') drawPerformanceChart();
+    });
+  }
+
+  function renderResearchLabSummary() {
+    if (!app.state) return;
+    const st = app.state;
+    const ac = st.aras_core || {};
+    const coreSt = ac.status || {};
+    const lt = getLiveTelemetry(st);
+    const p = st.performance || {};
+
+    const trained = Boolean(coreSt.trained);
+    const generation = Math.max(1, Number(coreSt.generation || 1));
+    const genPill = $('#labGenPill');
+    if (genPill) {
+      genPill.className = `pill ${trained ? 'pill-pos' : 'pill-warn'}`;
+      genPill.textContent = `Generation ${generation} · ${trained ? 'verified' : 'calibrating'}`;
+    }
+    const nextGenPill = $('#labNextGenPill');
+    if (nextGenPill) {
+      nextGenPill.className = `pill ${coreSt.probation_active ? 'pill-warn' : 'pill-neutral'}`;
+      nextGenPill.textContent = coreSt.probation_active
+        ? `Generation ${generation + 1} · probation ${Math.round(Number(coreSt.probation_weight_pct || 25))}%`
+        : `Next: Generation ${generation + 1} · not started`;
+    }
+
+    const activeKey = regimeFamilyKey(coreSt.regime_label);
+    const activeRow = LAB_REGIME_ROWS.find(r => r.key === activeKey) || LAB_REGIME_ROWS[0];
+    const activePill = $('#labActiveRegimePill');
+    if (activePill) {
+      activePill.className = 'pill pill-warn';
+      activePill.textContent = `Active regime: ${activeRow.label}`;
+    }
+    const rowsEl = $('#labStrategyRows');
+    if (rowsEl) {
+      rowsEl.innerHTML = LAB_REGIME_ROWS.map(r => {
+        const isActive = r.key === activeRow.key;
+        return `
+          <tr>
+            <td data-label="Strategy" class="strong">${esc(r.label)}</td>
+            <td data-label="Designed regime">${esc(r.desc)}</td>
+            <td data-label="State"><span class="pill ${isActive ? 'pill-pos' : 'pill-neutral'}">${isActive ? 'Active now' : 'Research only'}</span></td>
+          </tr>`;
+      }).join('');
+    }
+
+    const snaps = Array.isArray(p.snapshots) ? p.snapshots : [];
+    const snapDates = snaps.map(s => Date.parse(s.ts_iso || '')).filter(n => Number.isFinite(n) && n > 0);
+    const nowMs = Date.now();
+    const firstMs = snapDates.length ? Math.min(...snapDates) : nowMs;
+    const daysCollected = Math.max(1, Math.min(30, Math.floor((nowMs - firstMs) / 86400000)));
+    const windowStart = new Date(firstMs).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const windowEnd = new Date(nowMs).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const pctDays = Math.round((daysCollected / 30) * 100);
+
+    const copyEl = $('#labCollectingCopy');
+    if (copyEl) {
+      copyEl.textContent = `Results will appear only when the 30-day verification window is complete. ${daysCollected} of 30 days collected (${windowStart} – ${windowEnd}). No placeholder rows are shown in the meantime.`;
+    }
+    const barEl = $('#labCollectingBar');
+    if (barEl) barEl.style.width = `${Math.min(100, Math.max(4, pctDays))}%`;
+    const datesEl = $('#labCollectingDates');
+    if (datesEl) {
+      const evo = st.spot_engine && st.spot_engine.evolution ? st.spot_engine.evolution : null;
+      const folds = evo && Number(evo.oos_folds_total || 0) > 0
+        ? ` · Walk-forward windows passed: ${Number(evo.oos_folds_passed || 0)}/${Number(evo.oos_folds_total || 0)}`
+        : '';
+      datesEl.textContent = `${daysCollected} of 30 days collected${folds}`;
+    }
+
+    const techDetails = $('#labTechDetails');
+    if (techDetails) {
+      const board = lt.evolution_board || {};
+      const lines = [];
+      if (board.summary) lines.push(`Shadow evolution record: ${board.summary}`);
+      if (board.focus_weakness) lines.push(`focus_weakness: ${board.focus_weakness}`);
+      if (coreSt.regime_label) lines.push(`regime_label: ${coreSt.regime_label}`);
+      if (coreSt.generation != null) lines.push(`aras_core.generation: ${coreSt.generation}`);
+      if (coreSt.probation_active != null) lines.push(`probation_active: ${coreSt.probation_active} (${Number(coreSt.probation_weight_pct || 0)}%)`);
+      if (Array.isArray(coreSt.regime_probs)) lines.push(`regime_probs: [${coreSt.regime_probs.join(', ')}]`);
+      if (st.spot_engine && st.spot_engine.evolution) {
+        const evo = st.spot_engine.evolution;
+        if (evo.data_status) lines.push(`evolution.data_status: ${evo.data_status}`);
+        if (evo.champion_formula) lines.push(`champion_formula: ${evo.champion_formula}`);
+        if (evo.status_note) lines.push(`status_note: ${evo.status_note}`);
+      }
+      const algoCount = Array.isArray(app.algorithms) ? app.algorithms.length : 0;
+      if (algoCount) lines.push(`candidate_backtest_rows_loaded: ${algoCount} (hidden until verification completes)`);
+      techDetails.textContent = lines.join('\n') || 'No additional verification data yet.';
+    }
+  }
+
+  $$('[data-perf-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchPerfTab(btn.dataset.perfTab));
+  });
+  $('#labTechToggleBtn')?.addEventListener('click', (ev) => {
+    const box = $('#labTechDetails');
+    if (!box) return;
+    const open = box.hidden;
+    box.hidden = !open;
+    ev.currentTarget.setAttribute('aria-expanded', open ? 'true' : 'false');
+    ev.currentTarget.textContent = open ? 'Hide technical details' : 'Technical details';
+  });
+
   function renderPerformance() {
     if (!app.state || !app.state.performance) return;
     const p = app.state.performance;
@@ -12758,6 +13101,24 @@ html[data-theme="light"] .judge-card.fail {
     $('#perfWeeklySummary').innerHTML = renderCleanProse(p.weekly_summary || 'Connect Binance and run sync to start tracking performance.');
     const tradesLabel = (p.total_trades || 0) > 0 ? `${p.total_trades} Spot trades` : '0 trades';
     $('#perfStatsMeta').textContent = `${p.total_decisions || 0} decisions · ${tradesLabel}`;
+
+    const snaps = Array.isArray(p.snapshots) ? p.snapshots : [];
+    const techBody = $('#perfReportTechBody');
+    if (techBody) {
+      const rows = [
+        ['twr_pct', fmtPct(p.twr_pct)],
+        ['btc_benchmark_pct', fmtPct(p.btc_benchmark_pct)],
+        ['max_drawdown_pct', `${perfDdAbs.toFixed(2)}%`],
+        ['active_drawdown_pct', fmtPct(p.active_drawdown_pct)],
+        ['total_decisions', String(p.total_decisions ?? 0)],
+        ['total_trades', String(p.total_trades ?? 0)],
+        ['blocked_risks', String(p.blocked_risks ?? 0)],
+        ['quarantined_or_dust_red_count', String(p.quarantined_or_dust_red_count ?? 0)],
+        ['snapshots_in_api_window', String(snaps.length)],
+        ['first_snapshot', snaps.length ? (snaps[0].ts_iso || '—') : '—']
+      ];
+      techBody.innerHTML = rows.map(([k, v]) => `<div class="kv-row"><span>${esc(k)}</span><span>${esc(String(v))}</span></div>`).join('');
+    }
 
     const perfTradesSlot = $('#perfTradesSlot');
     if (perfTradesSlot) {
@@ -12816,8 +13177,8 @@ html[data-theme="light"] .judge-card.fail {
         $('#engEquitySub').textContent = 'Connect API key to sync';
         $('#engStateVal').textContent = 'Standby';
         $('#engStateSub').textContent = '0 cycles · 0 orders';
-        $('#engGenVal').textContent = `Gen ${eng.evolution?.generation || 1}`;
-        $('#engGenSub').textContent = `${Number(eng.evolution?.total_promotions || 0)} promoted rules`;
+        $('#engGenVal').textContent = 'Gen 1';
+        $('#engGenSub').textContent = 'Verified baseline rules';
         $('#engShariahVal').textContent = 'Clean';
         $('#engShariahSub').textContent = '0 non-compliant holdings';
         $('#engineLessonNote').textContent = 'Connect your Binance API key above to sync real balances and run live strategy execution.';
@@ -12842,11 +13203,11 @@ html[data-theme="light"] .judge-card.fail {
         $('#engEquitySub').textContent = `${fmtMoney(usdToDisplayNum(Number(eng.free_cash_usd || 0), cur), cur)} free cash · ${Number(eng.active_positions_count || 0)} open`;
         $('#engStateVal').textContent = stateLbl;
         $('#engStateSub').textContent = `${eng.cycles_completed || 0} cycles · ${eng.orders_executed || 0} orders`;
-        const acGen = Number(acSt?.generation ?? eng.evolution?.generation ?? 1);
+        const acGen = Math.max(1, Number(acSt?.generation ?? 1));
         $('#engGenVal').textContent = `Gen ${acGen}`;
         $('#engGenSub').textContent = acSt?.probation_active
           ? `Probation ${Math.round(Number(acSt.probation_weight_pct || 25))}% · ${(eng.cooldown_symbols || []).length} on cooldown`
-          : `${acSt?.trained ? 'Verified active' : 'Calibrating'} · ${(eng.cooldown_symbols || []).length} on cooldown`;
+          : `${acSt?.trained ? `Gen ${acGen} verified` : 'Calibrating'} · ${(eng.cooldown_symbols || []).length} on cooldown`;
         const heldRed = Number(eng.held_red_count || 0);
         const shEl = $('#engShariahVal');
         shEl.textContent = heldRed > 0 ? `${heldRed} Review` : '100% Halal';
@@ -12927,7 +13288,7 @@ html[data-theme="light"] .judge-card.fail {
           const expPct = Number(st.exposure_governor_pct || 0);
           const crashRiskPct = Number(st.market_dd_hazard_ema || 0) * 100;
           const regimeName = formatArasRegime(st.regime_label);
-          const genNum = Number(st.generation || 1);
+          const genNum = Math.max(1, Number(st.generation || 1));
           const probActive = Boolean(st.probation_active);
           const probPct = Math.round(Number(st.probation_weight_pct || 25));
 
@@ -12962,8 +13323,30 @@ html[data-theme="light"] .judge-card.fail {
             return Number(b.raw_target_weight || 0) - Number(a.raw_target_weight || 0);
           });
 
+          const hasAllocation = decisions.some(d =>
+            Number(d.raw_target_weight || 0) > 0.0001 ||
+            Number(d.executable_weight || 0) > 0.0001 ||
+            Number(d.current_weight || 0) > 0.0001 ||
+            Boolean(d.should_trade)
+          );
+          const reasonCounts = {};
+          decisions.forEach(d => {
+            const raw = String(d.blocked_reason || '').trim();
+            if (!raw) return;
+            const lbl = cleanText(raw);
+            if (!lbl) return;
+            reasonCounts[lbl] = (reasonCounts[lbl] || 0) + 1;
+          });
+          const topReasons = Object.entries(reasonCounts).sort((a, b) => b[1] - a[1]).slice(0, 3);
+          const allocEmptyHtml = `
+            <div class="empty-lab sub-mt-4">
+              <strong>No capital allocated — defensive posture</strong>
+              <span>Target weights are 0% while the engine stays defensive${alloc ? ` (cash reserve ${(Number(alloc.cash_weight || 0) * 100).toFixed(1)}%)` : ''}.</span>
+              ${topReasons.length ? `<div class="lab-empty-reasons">${topReasons.map(([lbl, cnt]) => `<span class="pill pill-neutral">${esc(lbl)} · ${cnt} coins</span>`).join('')}</div>` : ''}
+            </div>`;
+
           const allocRowsHtml = decisions.length
-            ? `<div class="table-wrap sub-mt-4">
+            ? (hasAllocation ? `<div class="table-wrap sub-mt-4">
                 <table class="data-table">
                   <thead>
                     <tr>
@@ -13006,7 +13389,7 @@ html[data-theme="light"] .judge-card.fail {
                     }).join('')}
                   </tbody>
                 </table>
-              </div>`
+              </div>` : allocEmptyHtml)
             : '<div class="card-meta">Target coin weights populate automatically after your connected Binance account completes its first live market scan.</div>';
 
           // Capital-Aware Slot Visualizer Bar (shows real executable coin weights + parked cash reserve)
@@ -13203,6 +13586,8 @@ html[data-theme="light"] .judge-card.fail {
       }
     }
 
+    renderResearchLabSummary();
+    requestAnimationFrame(() => syncSegSlider($('#perfViewTabs')));
     drawPerformanceChart();
   }
 
@@ -13286,26 +13671,12 @@ html[data-theme="light"] .judge-card.fail {
     try {
       const res = await apiJson('/api/algorithms');
       app.algorithms = res.algorithms || [];
-      $('#algoRegimeMeta').textContent = `Generation ${res.evolution_generation || 1} · Regime: ${humanizeLabel(res.active_news_regime || 'calm_range')}`;
-      const tbody = $('#algoTableBody');
-      if (!app.algorithms.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="muted empty-cell">No strategies backtested yet.</td></tr>';
-        return;
+      const meta = $('#algoRegimeMeta');
+      if (meta) {
+        const n = app.algorithms.length;
+        meta.textContent = `Walk-forward verification of Halal Spot strategies${n ? ` · ${n} candidate rows held back until verification completes` : ''}`;
       }
-      tbody.innerHTML = app.algorithms.slice(0, 12).map(a => {
-        const ret = (a.oos_net_return_bps || 0) / 100;
-        const dd = (a.max_drawdown_bps || 0) / 100;
-        const wr = (a.win_rate_bps || 0) / 100;
-        return `
-          <tr>
-            <td data-label="Coin"><div class="coin-cell">${coinIconSvg(a.symbol, 24)}<strong>${esc(a.symbol.replace(/USDT$/, ''))}</strong></div></td>
-            <td data-label="Horizon" class="mono">${esc(a.horizon)}</td>
-            <td data-label="Strategy">${esc(humanizeLabel(a.algo_family))}</td>
-            <td data-label="OOS Return" class="text-right mono ${ret >= 0 ? 'pos' : 'neg'}">${esc(fmtPct(ret))}</td>
-            <td data-label="Max Drawdown" class="text-right mono">${dd > 0.004 ? `-${dd.toFixed(2)}%` : '0.00%'}</td>
-            <td data-label="Win Rate" class="text-right mono">${wr.toFixed(1)}%</td>
-          </tr>`;
-      }).join('');
+      renderResearchLabSummary();
     } catch {}
   }
 
