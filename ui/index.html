@@ -1218,8 +1218,8 @@ body.privacy-blur .blur-sensitive {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 30px;
-  padding: 0 11px;
+  min-height: 36px;
+  padding: 0 14px;
   border-radius: var(--r-pill);
   border: 1px solid var(--border);
   background: var(--bg-card);
@@ -1355,21 +1355,23 @@ body.privacy-blur .blur-sensitive {
   min-width: 0;
 }
 .input-secret-wrap .input {
-  padding-right: 40px;
+  padding-right: 48px;
 }
 .secret-eye-btn {
   position: absolute;
-  right: 6px;
+  right: 4px;
   top: 50%;
   transform: translateY(-50%);
-  width: 28px;
-  height: 28px;
+  width: 40px;
+  height: 40px;
   border-radius: var(--r-sm);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--c-ink-3);
   background: transparent;
+  flex-shrink: 0;
+  white-space: nowrap;
   transition: color 140ms var(--e-std), background-color 140ms var(--e-std);
 }
 .secret-eye-btn:hover {
@@ -2592,6 +2594,114 @@ html[data-theme="light"] .trade-side-badge.side-sell {
   -webkit-box-orient: vertical;
   overflow: hidden;
   max-width: 280px;
+}
+.trades-mobile-list { display: none; }
+.trades-card-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.trades-load-more { width: 100%; min-height: 36px; }
+.trades-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.trades-foot-link {
+  background: transparent;
+  border: none;
+  padding: 6px 2px;
+  min-height: 36px;
+  color: var(--c-pos);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.trades-foot-link:hover { text-decoration: underline; }
+.m-trade-row {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  padding: 9px 10px;
+  cursor: pointer;
+}
+.m-trade-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+  min-width: 0;
+}
+.m-trade-sym {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--c-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-trade-pair {
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--c-ink-3);
+}
+.m-trade-time {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  white-space: nowrap;
+}
+.m-trade-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr 1fr;
+  gap: 7px;
+}
+.m-trade-grid .tg-k {
+  font-size: 10px;
+  color: var(--c-ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  font-weight: 700;
+}
+.m-trade-grid .tg-v {
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+.m-trade-why {
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  line-height: 1.45;
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.m-trade-why p, .m-trade-why ul { margin: 0; display: inline; }
+.m-trade-why li { display: inline; }
+
+/* Screening pagination */
+.screening-pager {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding-top: 12px;
+}
+.screening-more-btn { width: 100%; min-height: 36px; }
+.screening-pager-meta {
+  text-align: center;
+  font-size: 11.5px;
+  line-height: 1.4;
 }
 
 /* ======================== NATIVE 3-STEP SOFTWARE UPDATER ======================== */
@@ -3917,8 +4027,9 @@ html[data-theme="light"] .verify-check-card.is-fail {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-height: 34px;
-  padding: 0 11px;
+  min-height: 40px;
+  min-width: 40px;
+  padding: 0 12px;
   border-radius: var(--r-pill);
   border: 1px solid transparent;
   background: transparent;
@@ -3953,8 +4064,8 @@ html[data-theme="light"] .verify-check-card.is-fail {
 }
 
 .onb-step-icon {
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: transparent;
   color: transparent;
@@ -4503,10 +4614,23 @@ html[data-theme="light"] .verify-check-card.is-fail {
 .coin-news-sub { font-size: 11.5px; }
 
 /* Responsive Breakpoints */
+@media (pointer: coarse) {
+  .onb-step-pill { min-height: 44px; min-width: 44px; }
+  .onb-step-icon { width: 28px; height: 28px; }
+  .secret-eye-btn { width: 44px; height: 44px; }
+  .input-secret-wrap .input { padding-right: 52px; }
+  .excluded-coin-chip .btn-sm, .btn-sm[data-restore-coin] { min-height: 44px; }
+  .trades-foot-link { min-height: 44px; }
+}
 @media (max-width: 860px) {
   .nav-menu-btn { display: inline-flex; min-width: 44px; min-height: 44px; }
   .notif-btn { width: 40px; height: 40px; }
   .btn, .btn-sm, .chip, .seg-btn, .trades-filter-btn, .modal-close { min-height: 44px; }
+  .onb-step-pill { min-height: 44px; min-width: 44px; }
+  .onb-step-icon { width: 28px; height: 28px; }
+  .secret-eye-btn { width: 44px; height: 44px; }
+  .input-secret-wrap .input { padding-right: 52px; }
+  .excluded-coin-chip .btn-sm, .btn-sm[data-restore-coin] { min-height: 44px; }
   .nav-btn { min-height: 44px; }
   .account-btn { min-height: 48px; }
   .sidebar {
@@ -4583,6 +4707,13 @@ html[data-theme="light"] .verify-check-card.is-fail {
     text-align: right;
   }
   .trade-side-cell { align-items: flex-end; }
+  .trades-table-wrap { display: none; }
+  .trades-mobile-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .trades-load-more, .trades-foot-link, .screening-more-btn { min-height: 44px; }
 }
 
 .onb-pillars {
@@ -5172,11 +5303,15 @@ html[data-theme="light"] .ip-alert-ico {
   white-space: nowrap;
 }
 .excluded-coin-chip .btn-sm {
-  min-height: 24px;
-  padding: 0 10px;
-  font-size: 11px;
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 11.5px;
   border-radius: var(--r-pill);
   flex-shrink: 0;
+}
+.btn-sm[data-restore-coin] {
+  min-height: 36px;
+  padding: 0 12px;
 }
 .profile-fields-2col {
   display: grid;
@@ -7165,6 +7300,7 @@ html[data-theme="light"] .judge-card.fail {
                 <tbody id="screeningTableBody"></tbody>
               </table>
             </div>
+            <div id="screeningPagerSlot"></div>
           </div>
         </section>
 
@@ -8728,10 +8864,12 @@ html[data-theme="light"] .judge-card.fail {
     activePerfTab: 'report',
     posFilter: null,
     tradesFilter: 'ALL',
+    tradesShown: {},
     tradesCache: null,
     coinBriefCache: {},
     screeningFilter: 'ALL',
     screeningQuery: '',
+    screeningShown: 20,
     newsFilter: 'all',
     themePref: localStorage.getItem('sbta_theme') || 'dark',
     coinModalSym: null,
@@ -11899,16 +12037,27 @@ html[data-theme="light"] .judge-card.fail {
     return { rows, buysCount, sellsCount, openPnlUsd, realizedPnlUsd, totalTrades };
   }
 
+  const TRADES_PAGE_STEP = 10;
+  function tradesDefaultLimit(idPrefix) {
+    return idPrefix === 'perf' ? 20 : 12;
+  }
+
   function buildExecutedTradesCardHtml(st, { idPrefix = 'ov', limit = 12 } = {}) {
     const data = getExecutedTradesData(st);
     const amb = getAmbientPulse(st);
     const filter = app.tradesFilter || 'ALL';
-    const filtered = data.rows.filter(r => {
+    const filteredAll = data.rows.filter(r => {
       const side = String(r.side || '').toUpperCase();
       if (filter === 'BUY') return side === 'BUY';
       if (filter === 'SELL') return side === 'SELL';
       return true;
-    }).slice(0, limit);
+    });
+    const baseLimit = Math.max(1, Number(limit) || tradesDefaultLimit(idPrefix));
+    const savedShown = app.tradesShown && Number(app.tradesShown[idPrefix]);
+    const shownLimit = Math.max(baseLimit, Number.isFinite(savedShown) && savedShown > 0 ? savedShown : baseLimit);
+    const filtered = filteredAll.slice(0, shownLimit);
+    const moreCount = Math.min(TRADES_PAGE_STEP, Math.max(0, filteredAll.length - filtered.length));
+    const shownLabel = `${filtered.length} of ${filteredAll.length}${filter === 'ALL' ? ' recent' : ''}`;
 
     const openDisp = usdToDisplayNum(data.openPnlUsd);
     const realDisp = usdToDisplayNum(data.realizedPnlUsd);
@@ -11916,8 +12065,55 @@ html[data-theme="light"] .judge-card.fail {
     const realCls = signedPnlClass(realDisp);
     const subtitleHtml = renderCleanProse(amb.trades_insight || 'Executed 1x Halal Spot buys and sells with signed P&L.');
 
+    const tradeRowModel = (t) => {
+      const side = String(t.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+      const isSell = side === 'SELL';
+      const sym = String(t.symbol || 'USDT').toUpperCase();
+      const base = sym.replace(/USDT$/, '');
+      const kindRaw = String(t.action_kind || '');
+      const showKindTag = kindRaw && kindRaw !== 'SPOT_BUY' && kindRaw !== 'SPOT_SELL';
+      const fillPriceDisp = Number(t.fill_price_usd || 0) > 0 ? fmtMoney(usdToDisplayNum(t.fill_price_usd)) : '--';
+      const notionalDisp = Number.isFinite(Number(t.notional_usd)) && Number(t.notional_usd) > 0
+        ? fmtMoney(usdToDisplayNum(t.notional_usd))
+        : fmtSubfils(t.notional_subfils || 0);
+      const qtyStr = t.qty_fmt || (Number.isFinite(Number(t.qty)) ? Number(t.qty).toFixed(4) : '--');
+      const hasRealized = t.realized_pnl_usd != null && Number.isFinite(Number(t.realized_pnl_usd));
+      let pnlCellCls = 'muted';
+      let pnlCellTxt = isSell ? '--' : 'Spot Entry';
+      if (hasRealized) {
+        const pnlDisp = usdToDisplayNum(Number(t.realized_pnl_usd));
+        pnlCellCls = signedPnlClass(pnlDisp) || 'muted';
+        const bpsPart = (t.realized_pnl_bps != null && Number.isFinite(Number(t.realized_pnl_bps)))
+          ? ` (${Number(t.realized_pnl_bps) > 0 ? '+' : ''}${(Number(t.realized_pnl_bps) / 100).toFixed(2)}%)`
+          : '';
+        pnlCellTxt = `${fmtSignedMoney(pnlDisp)}${bpsPart}`;
+      }
+      const ratPlain = cleanText(t.rationale || (isSell ? 'Executed 1x Halal Spot sell.' : 'Executed 1x Halal Spot buy.'));
+      const ratHtml = renderCleanProse(t.rationale || ratPlain);
+      return { side, isSell, sym, base, kindRaw, showKindTag, fillPriceDisp, notionalDisp, qtyStr, pnlCellCls, pnlCellTxt, ratPlain, ratHtml, ts: t.ts_iso };
+    };
+
+    const rowModels = filtered.map(tradeRowModel);
+
+    const mobileList = rowModels.length > 0
+      ? `<div class="trades-mobile-list">${rowModels.map(m => `
+          <div class="m-trade-row clickable" data-open-coin="${esc(m.sym)}">
+            <div class="m-trade-top">
+              <span class="trade-side-badge ${m.isSell ? 'side-sell' : 'side-buy'}">${m.side}</span>
+              <span class="m-trade-sym">${esc(m.base)}<span class="m-trade-pair"> / USDT</span></span>
+              <span class="m-trade-time">${esc(fmtLocalTime(m.ts))}</span>
+            </div>
+            <div class="m-trade-grid">
+              <div><div class="tg-k">Qty @ price</div><div class="tg-v mono blur-sensitive">${esc(m.qtyStr)} @ ${esc(m.fillPriceDisp)}</div></div>
+              <div><div class="tg-k">Total</div><div class="tg-v mono blur-sensitive">${esc(m.notionalDisp)}</div></div>
+              <div><div class="tg-k">P&amp;L</div><div class="tg-v mono blur-sensitive ${m.pnlCellCls}">${esc(m.pnlCellTxt)}</div></div>
+            </div>
+            <div class="m-trade-why aras-prose">${m.ratHtml}</div>
+          </div>`).join('')}</div>`
+      : '';
+
     const tableBody = filtered.length > 0
-      ? `<div class="table-wrap">
+      ? `<div class="table-wrap trades-table-wrap">
           <table class="data-table trades-table">
             <thead>
               <tr>
@@ -11930,59 +12126,41 @@ html[data-theme="light"] .judge-card.fail {
                 <th>Aras AI Rationale</th>
               </tr>
             </thead>
-            <tbody>${filtered.map(t => {
-              const side = String(t.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
-              const isSell = side === 'SELL';
-              const sym = String(t.symbol || 'USDT').toUpperCase();
-              const base = sym.replace(/USDT$/, '');
-              const kindRaw = String(t.action_kind || '');
-              const showKindTag = kindRaw && kindRaw !== 'SPOT_BUY' && kindRaw !== 'SPOT_SELL';
-              const fillPriceDisp = Number(t.fill_price_usd || 0) > 0 ? fmtMoney(usdToDisplayNum(t.fill_price_usd)) : '--';
-              const notionalDisp = Number.isFinite(Number(t.notional_usd)) && Number(t.notional_usd) > 0
-                ? fmtMoney(usdToDisplayNum(t.notional_usd))
-                : fmtSubfils(t.notional_subfils || 0);
-              const qtyStr = t.qty_fmt || (Number.isFinite(Number(t.qty)) ? Number(t.qty).toFixed(4) : '--');
-              const hasRealized = t.realized_pnl_usd != null && Number.isFinite(Number(t.realized_pnl_usd));
-              let pnlCellCls = 'muted';
-              let pnlCellTxt = isSell ? '--' : 'Spot Entry';
-              if (hasRealized) {
-                const pnlDisp = usdToDisplayNum(Number(t.realized_pnl_usd));
-                pnlCellCls = signedPnlClass(pnlDisp) || 'muted';
-                const bpsPart = (t.realized_pnl_bps != null && Number.isFinite(Number(t.realized_pnl_bps)))
-                  ? ` (${Number(t.realized_pnl_bps) > 0 ? '+' : ''}${(Number(t.realized_pnl_bps) / 100).toFixed(2)}%)`
-                  : '';
-                pnlCellTxt = `${fmtSignedMoney(pnlDisp)}${bpsPart}`;
-              }
-              const ratPlain = cleanText(t.rationale || (isSell ? 'Executed 1x Halal Spot sell.' : 'Executed 1x Halal Spot buy.'));
-              const ratHtml = renderCleanProse(t.rationale || ratPlain);
-              return `
-                <tr class="clickable" data-open-coin="${esc(sym)}">
+            <tbody>${rowModels.map(m => `
+                <tr class="clickable" data-open-coin="${esc(m.sym)}">
                   <td data-label="Side">
                     <div class="trade-side-cell">
-                      <span class="trade-side-badge ${isSell ? 'side-sell' : 'side-buy'}">${side}</span>
-                      ${showKindTag ? `<span class="trade-kind-tag">${esc(humanizeLabel(kindRaw))}</span>` : ''}
+                      <span class="trade-side-badge ${m.isSell ? 'side-sell' : 'side-buy'}">${m.side}</span>
+                      ${m.showKindTag ? `<span class="trade-kind-tag">${esc(humanizeLabel(m.kindRaw))}</span>` : ''}
                     </div>
                   </td>
                   <td data-label="Asset">
                     <div class="coin-cell">
-                      ${coinIconSvg(sym, 24)}
+                      ${coinIconSvg(m.sym, 24)}
                       <div class="coin-pair-meta">
-                        <strong>${esc(base)}</strong>
-                        <span class="card-meta">${esc(sym)}</span>
+                        <strong>${esc(m.base)}</strong>
+                        <span class="card-meta">${esc(m.sym)}</span>
                       </div>
                     </div>
                   </td>
                   <td data-label="Qty & Fill Price" class="text-right mono blur-sensitive">
-                    <div>${esc(qtyStr)}</div>
-                    <div class="card-meta meta-2xs">@ ${esc(fillPriceDisp)}</div>
+                    <div>${esc(m.qtyStr)}</div>
+                    <div class="card-meta meta-2xs">@ ${esc(m.fillPriceDisp)}</div>
                   </td>
-                  <td data-label="Total Value" class="text-right mono blur-sensitive">${esc(notionalDisp)}</td>
-                  <td data-label="P&L" class="text-right mono blur-sensitive ${pnlCellCls}">${esc(pnlCellTxt)}</td>
-                  <td data-label="Time" class="mono meta-xs">${esc(fmtLocalTime(t.ts_iso))}</td>
-                  <td data-label="Rationale"><span class="trade-rationale-clamp aras-prose" title="${esc(ratPlain)}">${ratHtml}</span></td>
-                </tr>`;
-            }).join('')}</tbody>
+                  <td data-label="Total Value" class="text-right mono blur-sensitive">${esc(m.notionalDisp)}</td>
+                  <td data-label="P&L" class="text-right mono blur-sensitive ${m.pnlCellCls}">${esc(m.pnlCellTxt)}</td>
+                  <td data-label="Time" class="mono meta-xs">${esc(fmtLocalTime(m.ts))}</td>
+                  <td data-label="Rationale"><span class="trade-rationale-clamp aras-prose" title="${esc(m.ratPlain)}">${m.ratHtml}</span></td>
+                </tr>`).join('')}</tbody>
           </table>
+        </div>
+        ${mobileList}
+        <div class="trades-card-foot">
+          ${moreCount > 0 ? `<button type="button" class="btn btn-sm trades-load-more" data-load-more-trades>Load ${moreCount} more trades · ${esc(shownLabel)}</button>` : ''}
+          <div class="trades-foot-row">
+            <span class="card-meta">Full history lives in Activity → Trade Journal</span>
+            <button type="button" class="trades-foot-link" data-action="go-activity-trades">Open →</button>
+          </div>
         </div>`
       : `<div class="compact-empty-row">
           <span>${filter === 'ALL'
@@ -12032,13 +12210,36 @@ html[data-theme="light"] .judge-card.fail {
       </div>`;
   }
 
+  function scrollToActivityTrades() {
+    switchPage('activity');
+    const tab = $('[data-act-tab="trades"]');
+    if (tab) tab.click();
+  }
+
   function bindExecutedTradesCard(container, onFilterChange) {
     if (!container) return;
+    const card = $('.trades-card', container) || container;
+    const idPrefix = String(card.id || '').startsWith('perf') ? 'perf' : 'ov';
     $$('[data-trades-filter]', container).forEach(btn => {
       btn.addEventListener('click', () => {
         app.tradesFilter = btn.dataset.tradesFilter || 'ALL';
+        app.tradesShown[idPrefix] = tradesDefaultLimit(idPrefix);
         if (typeof onFilterChange === 'function') onFilterChange();
       });
+    });
+    $$('[data-load-more-trades]', container).forEach(btn => {
+      btn.addEventListener('click', () => {
+        app.tradesShown[idPrefix] = Number(app.tradesShown[idPrefix] || tradesDefaultLimit(idPrefix)) + TRADES_PAGE_STEP;
+        if (typeof onFilterChange === 'function') onFilterChange();
+        requestAnimationFrame(() => {
+          const nextBtn = $(`#${idPrefix}ExecutedTradesCard [data-load-more-trades]`);
+          if (nextBtn) nextBtn.focus({ preventScroll: false });
+          else $(`#${idPrefix}ExecutedTradesCard`)?.scrollIntoView({ block: 'nearest' });
+        });
+      });
+    });
+    $$('[data-action="go-activity-trades"]', container).forEach(btn => {
+      btn.addEventListener('click', scrollToActivityTrades);
     });
     $$('[data-open-coin]', container).forEach(el => {
       el.addEventListener('click', () => openCoinDetail(el.dataset.openCoin));
@@ -12433,8 +12634,22 @@ html[data-theme="light"] .judge-card.fail {
     $$('[data-trades-filter]', stack).forEach(btn => {
       btn.addEventListener('click', () => {
         app.tradesFilter = btn.dataset.tradesFilter || 'ALL';
+        app.tradesShown.ov = tradesDefaultLimit('ov');
         renderOverview();
       });
+    });
+    $$('[data-load-more-trades]', stack).forEach(btn => {
+      btn.addEventListener('click', () => {
+        app.tradesShown.ov = Number(app.tradesShown.ov || tradesDefaultLimit('ov')) + TRADES_PAGE_STEP;
+        renderOverview();
+        requestAnimationFrame(() => {
+          const nextBtn = $('#ovExecutedTradesCard [data-load-more-trades]');
+          if (nextBtn) nextBtn.focus({ preventScroll: false });
+        });
+      });
+    });
+    $$('[data-action="go-activity-trades"]', stack).forEach(btn => {
+      btn.addEventListener('click', scrollToActivityTrades);
     });
 
     bindIpChangeBanner(stack, st);
@@ -13036,15 +13251,42 @@ html[data-theme="light"] .judge-card.fail {
       return a.symbol.localeCompare(b.symbol);
     });
 
+    const SCREENING_PAGE_SIZE = 20;
+    const pagerSlot = $('#screeningPagerSlot');
     const tbody = $('#screeningTableBody');
     if (!tokens.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="muted empty-cell">No coins match this filter.</td></tr>';
+      if (pagerSlot) pagerSlot.innerHTML = '';
       return;
     }
 
+    const shownLimit = Math.max(SCREENING_PAGE_SIZE, Number(app.screeningShown) || SCREENING_PAGE_SIZE);
+    const visibleTokens = tokens.slice(0, shownLimit);
+    const remainingCount = Math.max(0, tokens.length - visibleTokens.length);
     const heldRedSyms = new Set(getHeldRedPositions(app.state).map(p => String(p.symbol || '').toUpperCase()));
 
-    tbody.innerHTML = tokens.map(t => {
+    if (pagerSlot) {
+      const moreLabel = `Show ${Math.min(SCREENING_PAGE_SIZE, remainingCount)} more coins · ${visibleTokens.length} of ${tokens.length}`;
+      const metaLine = `${remainingCount > 0 ? `Showing ${visibleTokens.length} of ${tokens.length} · ` : `${tokens.length} shown · `}Pinned ${pinnedSet.size} · In Cycle ${cycleSet.size} · Paused ${excludedSet.size} · ${compliantCount} compliant of ${allTokens.length}`;
+      pagerSlot.innerHTML = `
+        <div class="screening-pager">
+          ${remainingCount > 0 ? `<button type="button" class="btn btn-sm screening-more-btn" id="screeningMoreBtn" data-screening-more>${esc(moreLabel)}</button>` : ''}
+          <div class="screening-pager-meta card-meta">${esc(metaLine)}</div>
+        </div>`;
+      const moreBtn = $('#screeningMoreBtn', pagerSlot);
+      if (moreBtn) {
+        moreBtn.addEventListener('click', () => {
+          app.screeningShown = shownLimit + SCREENING_PAGE_SIZE;
+          renderScreening();
+          requestAnimationFrame(() => {
+            const nextBtn = $('#screeningMoreBtn');
+            if (nextBtn) nextBtn.focus({ preventScroll: false });
+          });
+        });
+      }
+    }
+
+    tbody.innerHTML = visibleTokens.map(t => {
       const pillCls = t.consensus === 'GREEN' ? 'pill-pos' : t.consensus === 'RED' ? 'pill-neg' : 'pill-warn';
       const isExcluded = excludedSet.has(t.symbol);
       const isPinned = pinnedSet.has(t.symbol) || cycleSet.has(t.symbol);
@@ -13139,6 +13381,7 @@ html[data-theme="light"] .judge-card.fail {
   $$('[data-filter]', $('#screeningFilters')).forEach(btn => {
     btn.addEventListener('click', () => {
       app.screeningFilter = btn.dataset.filter;
+      app.screeningShown = 20;
       $$('[data-filter]', $('#screeningFilters')).forEach(b => b.classList.toggle('active', b === btn));
       renderScreening();
     });
@@ -13146,6 +13389,7 @@ html[data-theme="light"] .judge-card.fail {
 
   $('#screeningSearch').addEventListener('input', (e) => {
     app.screeningQuery = e.target.value;
+    app.screeningShown = 20;
     renderScreening();
   });
 
