@@ -4899,6 +4899,141 @@ html[data-theme="light"] .mismatch-prompt-banner {
   flex-wrap: wrap;
 }
 
+/* Compact one-line Public IP change alert (mockup 02) */
+.ip-alert {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-lg);
+  background: var(--bg-card);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  box-shadow: var(--card-specular);
+  background-clip: padding-box;
+}
+html[data-theme="light"] .ip-alert {
+  border-color: rgba(180, 83, 9, 0.28);
+}
+.ip-alert-ico {
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: #F59E0B;
+  color: #201800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1;
+}
+html[data-theme="light"] .ip-alert-ico {
+  background: #D97706;
+  color: #FFFFFF;
+}
+.ip-alert-copy {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.ip-alert-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--c-ink);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.ip-alert-sub {
+  font-size: 11px;
+  color: var(--c-ink-2);
+  line-height: 1.35;
+  margin-top: 1px;
+  overflow-wrap: anywhere;
+}
+.ip-alert-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ip-alert-menu-wrap {
+  position: relative;
+}
+.ip-alert-kebab {
+  min-width: 36px;
+  padding: 0 8px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+}
+.ip-alert-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 236px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ip-alert-menu[hidden] {
+  display: none;
+}
+.ip-alert-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.ip-alert-menu-item:hover,
+.ip-alert-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.ip-alert-menu-item.is-muted {
+  color: var(--c-ink-2);
+  font-weight: 500;
+}
+.ip-alert-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+@media (max-width: 760px) {
+  .ip-alert {
+    padding: 9px 10px;
+    gap: 8px;
+  }
+  .ip-alert-title {
+    font-size: 12px;
+  }
+  .ip-alert-sub {
+    font-size: 10.5px;
+  }
+  .ip-alert-actions {
+    gap: 5px;
+  }
+  .ip-alert-menu-item {
+    min-height: 44px;
+  }
+}
+
 /* Overview Dual Active Spot Positions + Monitored Watchlist sub-sections */
 .dual-pos-section {
   display: flex;
@@ -10043,8 +10178,22 @@ html[data-theme="light"] .judge-card.fail {
   $$('[data-close-modal]').forEach(btn => {
     btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
   });
+  function ipMenuIsOpen() {
+    return $$('.ip-alert-menu').some(m => !m.hidden);
+  }
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.ip-alert-menu-wrap')) closeIpAlertMenus();
+  });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (ipMenuIsOpen()) {
+        e.preventDefault();
+        e.stopPropagation();
+        const toggle = $('[data-action="toggle-ip-menu"][aria-expanded="true"]');
+        closeIpAlertMenus();
+        if (toggle) toggle.focus();
+        return;
+      }
       if (activeDropdown.host) {
         e.preventDefault();
         e.stopPropagation();
@@ -10168,6 +10317,15 @@ html[data-theme="light"] .judge-card.fail {
       return;
     }
     const key = String(targetKey || 'overview').toLowerCase();
+    if (key === 'ip_banner') {
+      switchPage('overview');
+      requestAnimationFrame(() => {
+        const banner = $('#overviewIpChangeBanner');
+        if (banner) highlightTargetElement(banner);
+        else openTelegramIpSettings();
+      });
+      return;
+    }
     if (key === 'ip_whitelist' || key === 'telegram' || key === 'exchange') {
       openTelegramIpSettings();
       return;
@@ -10230,6 +10388,9 @@ html[data-theme="light"] .judge-card.fail {
     const symMatch = String(`${(notif && notif.title) || ''} ${(notif && notif.message) || ''}`).match(/\b([A-Z]{2,10}USDT)\b/);
     const sym = symMatch ? symMatch[1] : '';
 
+    if (kind.includes('public_ip_changed')) {
+      return { key: 'ip_banner', label: 'View IP alert', symbol: '' };
+    }
     if (kind.includes('ip') || /\b(public ip|whitelist|telegram)\b/.test(hay)) {
       return { key: 'ip_whitelist', label: 'IP & Whitelist', symbol: '' };
     }
@@ -10515,6 +10676,11 @@ html[data-theme="light"] .judge-card.fail {
           const isActivePriority = !isHist && n.category === 'important' && !n.read;
           const isDanger = isActivePriority && (n.severity === 'danger' || n.severity === 'error');
           const dest = resolveNotificationTarget(n);
+          const ipAlertCompact = !isHist && String(n.kind || '').includes('public_ip_changed');
+          const ipNow = app.state && app.state.ip_monitor && app.state.ip_monitor.current_ip;
+          const notifMsg = ipAlertCompact
+            ? `Public IP ${ipNow || 'changed'} — open the alert on Overview to copy it or mark Binance updated.`
+            : cleanText(n.message);
           const statusPill = isHist
             ? `<span class="pill pill-pos pill-xs" title="${esc(humanizeLabel(n.resolution_kind || 'Resolved'))}">${esc(formatResolutionLabel(n.resolution_kind))}</span>`
             : n.category === 'important'
@@ -10536,7 +10702,7 @@ html[data-theme="light"] .judge-card.fail {
                 <span class="notif-item-title"><span class="status-dot ${sevDot}" aria-hidden="true"></span><span>${esc(cleanText(n.title))}</span></span>
                 <span class="notif-item-head-actions">${dismissBtn}${chevronSvg}</span>
               </div>
-              <div class="notif-item-msg">${esc(cleanText(n.message))}</div>
+              <div class="notif-item-msg">${esc(notifMsg)}</div>
               <div class="notif-item-meta">
                 <div class="notif-item-pills">
                   ${statusPill}
@@ -11727,31 +11893,7 @@ html[data-theme="light"] .judge-card.fail {
       });
     });
 
-    $$('[data-action="copy-new-ip"]', stack).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const ip = st.ip_monitor && st.ip_monitor.current_ip;
-        if (!ip) return;
-        try { await navigator.clipboard.writeText(ip); showToast(`Copied public IP ${ip}`, 'pos'); }
-        catch { showToast(`Current public IP: ${ip}`, 'pos'); }
-      });
-    });
-    $$('[data-action="ack-new-ip"]', stack).forEach(btn => {
-      btn.addEventListener('click', async () => {
-        btn.disabled = true;
-        try {
-          const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST', body: '{}' });
-          applyNotifResponseToState(res);
-          await loadState();
-          showToast((res.aras_ambient && res.aras_ambient.ai_reaction) || res.detail || 'Marked public IP as updated in Binance API Management', 'pos');
-        } catch (e) {
-          showToast(e.message, 'neg');
-          btn.disabled = false;
-        }
-      });
-    });
-    $$('[data-action="open-tg-ip"]', stack).forEach(btn => {
-      btn.addEventListener('click', openTelegramIpSettings);
-    });
+    bindIpChangeBanner(stack, st);
     $$('[data-action="open-unwind-red"]', stack).forEach(btn => {
       btn.addEventListener('click', openUnwindRedModal);
     });
@@ -11837,31 +11979,124 @@ html[data-theme="light"] .judge-card.fail {
       </div>`;
   }
 
+  const IP_ALERT_DISMISS_KEY = 'sbta_ip_alert_dismissed_for';
+
+  function getIpAlertDismissedIp() {
+    try { return localStorage.getItem(IP_ALERT_DISMISS_KEY) || ''; } catch { return ''; }
+  }
+
+  function dismissIpAlertFor(ip) {
+    try {
+      if (ip) localStorage.setItem(IP_ALERT_DISMISS_KEY, String(ip));
+      else localStorage.removeItem(IP_ALERT_DISMISS_KEY);
+    } catch {}
+  }
+
+  function closeIpAlertMenus() {
+    $$('.ip-alert-menu').forEach(menu => {
+      if (menu.hidden) return;
+      menu.hidden = true;
+      const btn = menu.closest('.ip-alert-menu-wrap')?.querySelector('[data-action="toggle-ip-menu"]');
+      if (btn) btn.setAttribute('aria-expanded', 'false');
+    });
+  }
+
   function buildIpChangeBannerHtml(st) {
     const ipm = st && st.ip_monitor;
     if (!ipm || !ipm.needs_binance_update || !ipm.current_ip) return '';
-    const prevTxt = ipm.whitelisted_ip ? ` (previous baseline ${ipm.whitelisted_ip})` : '';
-    const tgState = ipm.telegram_connected
-      ? `Telegram alert active (${ipm.telegram_bot_username || 'Bot'}).`
-      : 'Connect your Telegram ID to get instant alerts whenever your IP changes.';
+    if (getIpAlertDismissedIp() === String(ipm.current_ip)) return '';
+    const prev = ipm.previous_ip || ipm.whitelisted_ip || '';
+    const prevTxt = prev && prev !== ipm.current_ip ? `was ${esc(prev)} · ` : '';
     return `
-      <div class="mismatch-prompt-banner" role="alert" id="overviewIpChangeBanner">
-        <div class="mismatch-prompt-top">
-          <div class="mismatch-prompt-copy">
-            <span class="tile-ico warn"><svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm.9 11.4V9.2H9.1v4.2h1.8zm0-5.6V6.1H9.1v1.7h1.8z"/></svg></span>
-            <div class="min-w-0">
-              <div class="mismatch-prompt-title">Public IP Changed to <span class="mono">${esc(ipm.current_ip)}</span>${esc(prevTxt)}</div>
-              <div class="mismatch-prompt-body">If your Binance API key restricts trusted IPs, paste this new IP in Binance API Management so sync and Spot orders continue smoothly. ${esc(tgState)}</div>
+      <div class="ip-alert" role="alert" id="overviewIpChangeBanner" data-ip-change-alert="${esc(ipm.current_ip)}">
+        <span class="ip-alert-ico" aria-hidden="true">!</span>
+        <div class="ip-alert-copy">
+          <div class="ip-alert-title">Public IP changed — <span class="mono">${esc(ipm.current_ip)}</span></div>
+          <div class="ip-alert-sub">${prevTxt}sync &amp; Spot orders may need it trusted on Binance</div>
+        </div>
+        <div class="ip-alert-actions">
+          <button type="button" class="btn btn-sm btn-primary" data-action="copy-new-ip">Copy IP</button>
+          <div class="ip-alert-menu-wrap">
+            <button type="button" class="btn btn-sm ip-alert-kebab" data-action="toggle-ip-menu" aria-label="More IP actions" aria-haspopup="menu" aria-expanded="false" title="More IP actions">⋯</button>
+            <div class="ip-alert-menu" role="menu" hidden>
+              <button type="button" class="ip-alert-menu-item" role="menuitem" data-action="ack-new-ip">Mark Updated on Binance</button>
+              <button type="button" class="ip-alert-menu-item" role="menuitem" data-action="open-tg-ip">Telegram &amp; IP Settings</button>
+              <div class="ip-alert-menu-sep" role="separator"></div>
+              <button type="button" class="ip-alert-menu-item is-muted" role="menuitem" data-action="dismiss-ip-alert">Dismiss until IP changes again</button>
             </div>
           </div>
-          <span class="pill pill-warn">IP Update</span>
-        </div>
-        <div class="mismatch-prompt-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-action="copy-new-ip">Copy New IP</button>
-          <button type="button" class="btn btn-sm" data-action="ack-new-ip">Mark Updated on Binance</button>
-          <button type="button" class="btn btn-sm btn-ghost" data-action="open-tg-ip">Telegram &amp; IP Settings</button>
         </div>
       </div>`;
+  }
+
+  function bindIpChangeBanner(root, st) {
+    const banner = $('#overviewIpChangeBanner', root);
+    if (!banner) return;
+    const toggle = $('[data-action="toggle-ip-menu"]', banner);
+    const menu = $('.ip-alert-menu', banner);
+    if (toggle && menu) {
+      toggle.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = menu.hidden;
+        closeIpAlertMenus();
+        if (willOpen) {
+          menu.hidden = false;
+          toggle.setAttribute('aria-expanded', 'true');
+          const first = $('.ip-alert-menu-item', menu);
+          if (first) first.focus();
+        }
+      });
+      menu.addEventListener('click', (e) => e.stopPropagation());
+      menu.addEventListener('keydown', (e) => {
+        const items = $$('.ip-alert-menu-item', menu);
+        const idx = items.indexOf(document.activeElement);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          items[(idx + 1) % items.length]?.focus();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          items[(idx - 1 + items.length) % items.length]?.focus();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeIpAlertMenus();
+          toggle.focus();
+        } else if (e.key === 'Tab') {
+          closeIpAlertMenus();
+        }
+      });
+    }
+    $('[data-action="copy-new-ip"]', banner)?.addEventListener('click', async () => {
+      const ip = st.ip_monitor && st.ip_monitor.current_ip;
+      if (!ip) return;
+      try { await navigator.clipboard.writeText(ip); showToast(`Copied public IP ${ip}`, 'pos'); }
+      catch { showToast(`Current public IP: ${ip}`, 'pos'); }
+    });
+    $('[data-action="ack-new-ip"]', banner)?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      closeIpAlertMenus();
+      btn.disabled = true;
+      try {
+        const res = await apiJson('/api/ip-monitor/acknowledge', { method: 'POST', body: '{}' });
+        applyNotifResponseToState(res);
+        await loadState();
+        showToast((res.aras_ambient && res.aras_ambient.ai_reaction) || res.detail || 'Marked public IP as updated in Binance API Management', 'pos');
+      } catch (err) {
+        showToast(err.message, 'neg');
+        btn.disabled = false;
+      }
+    });
+    $('[data-action="open-tg-ip"]', banner)?.addEventListener('click', () => {
+      closeIpAlertMenus();
+      openTelegramIpSettings();
+    });
+    $('[data-action="dismiss-ip-alert"]', banner)?.addEventListener('click', () => {
+      const ip = st.ip_monitor && st.ip_monitor.current_ip;
+      closeIpAlertMenus();
+      dismissIpAlertFor(ip);
+      renderOverview();
+      showToast('IP alert hidden until your public IP changes again', 'neutral');
+    });
   }
 
   function getHeldRedPositions(st) {
@@ -14516,7 +14751,7 @@ html[data-theme="light"] .judge-card.fail {
     }
     if (tgTitle) {
       tgTitle.textContent = ipm.telegram_connected
-        ? `Connected: ${ipm.telegram_bot_username || 'Telegram Bot'} · Chat ID ${ipm.telegram_chat_hint || 'Saved'}`
+        ? `Connected: Telegram alerts bot · Chat ID ${ipm.telegram_chat_hint || 'Saved'}`
         : 'Telegram Alerts Not Connected Yet';
     }
 
@@ -16307,7 +16542,7 @@ html[data-theme="light"] .judge-card.fail {
               </div>
               <div class="head-actions">
                 ${ipm.current_ip ? '<button type="button" class="btn btn-sm" id="onbCopyIpBtn">Copy IP</button>' : ''}
-                <span class="pill ${ipm.telegram_connected ? 'pill-pos' : 'pill-warn'}">${ipm.telegram_connected ? `Connected (${esc(ipm.telegram_bot_username || 'Bot')} · ${esc(ipm.telegram_chat_hint || 'Saved')})` : 'Optional · Recommended'}</span>
+                <span class="pill ${ipm.telegram_connected ? 'pill-pos' : 'pill-warn'}">${ipm.telegram_connected ? `Telegram alerts bot · ${esc(ipm.telegram_chat_hint || 'Connected')}` : 'Optional · Recommended'}</span>
               </div>
             </div>
             <div class="grid-2">
