@@ -6417,6 +6417,148 @@ html[data-theme="light"] .live-gate-strip.tone-neg {
   margin-top: 2px;
 }
 
+/* Faith & Zakat overflow menu, Testnet locked states (mockup 02) */
+.zakat-menu-wrap {
+  position: relative;
+}
+.zakat-menu-btn {
+  min-width: 36px;
+  padding: 0 8px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+}
+.zakat-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 212px;
+  padding: 5px;
+  border-radius: 12px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.zakat-menu[hidden] { display: none; }
+.zakat-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--c-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.zakat-menu-item:hover,
+.zakat-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+.zakat-testnet-banner {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--ch-info);
+  background: color-mix(in srgb, var(--ch-info) 12%, var(--bg-elev));
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--c-ink-2);
+}
+.zakat-testnet-banner[hidden] { display: none; }
+.zakat-testnet-banner b { color: var(--c-ink); }
+.zakat-banner-ico {
+  flex-shrink: 0;
+  display: inline-flex;
+  color: var(--c-info);
+  margin-top: 1px;
+}
+.zakat-banner-ico svg { width: 15px; height: 15px; }
+#zakatTestnetTiles[hidden] { display: none; }
+.stat-tile.zakat-locked {
+  background: var(--bg-well);
+  border-style: dashed;
+}
+.stat-tile.zakat-locked .tile-head {
+  align-items: center;
+  gap: 8px;
+}
+.lock-chip {
+  margin-left: auto;
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--c-ink-3);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  line-height: 1.6;
+}
+.stat-tile.zakat-locked .zakat-practice-val { color: var(--c-ink-2); }
+.stat-tile.zakat-locked .zakat-na-val {
+  font-size: 17px;
+  color: var(--c-ink-2);
+}
+.stat-tile.zakat-locked .zakat-live-val {
+  font-size: 16px;
+  color: var(--c-info);
+}
+
+/* New Lunar Hawl confirmation modal (mockup 03) */
+.hawl-modal-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#newHawlImpact b { color: var(--c-ink); }
+.hawl-sum-rows {
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--bg-well);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.hawl-sum-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.hawl-sum-row:last-child { border-bottom: none; }
+.hawl-sum-row .k { color: var(--c-ink-3); }
+.hawl-sum-row .v { font-weight: 650; color: var(--c-ink); text-align: right; }
+.hawl-sum-row .v.old { color: var(--c-ink-3); font-weight: 500; }
+.hawl-sum-row .v.new { color: var(--c-warn); }
+.hawl-check-row {
+  font-size: 12px;
+  line-height: 1.45;
+  width: 100%;
+}
+@media (max-width: 760px) {
+  .zakat-menu-item { min-height: 44px; font-size: 13px; }
+  .zakat-menu-btn { min-width: 44px; min-height: 44px; }
+}
+
 .judge-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -7291,17 +7433,46 @@ html[data-theme="light"] .judge-card.fail {
                 <span class="pill pill-neutral" id="zakatEnvPill" hidden>Practice Only (Testnet)</span>
                 <span class="pill pill-neutral" id="zakatHawlPill">Day 1 of 354</span>
                 <span class="pill pill-neutral" id="zakatNisabPill">Silver 595g</span>
-                <button type="button" class="btn btn-sm btn-ghost" id="startNewHawlBtn" title="Reset Lunar Hawl Day 1 to today after reviewing Zakat">New Hawl</button>
+                <div class="zakat-menu-wrap">
+                  <button type="button" class="btn btn-sm zakat-menu-btn" id="zakatMenuBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="zakatOverflowMenu" aria-label="More Faith &amp; Zakat actions" title="More Faith &amp; Zakat actions">⋯</button>
+                  <div class="zakat-menu" id="zakatOverflowMenu" role="menu" aria-labelledby="zakatMenuBtn" hidden>
+                    <button type="button" class="zakat-menu-item" role="menuitem" id="openNewHawlMenuItem">Start a new Hawl…</button>
+                  </div>
+                </div>
               </div>
             </div>
-            <div class="tg-status-banner sub-mb-8" id="zakatTestnetNote" hidden>
-              <div class="min-w-0">
-                <div class="list-row-title">Practice Only (Testnet)</div>
-                <div class="card-meta sub-mt-2">Testnet practice balances are not zakatable.</div>
-              </div>
-              <span class="pill pill-neutral">Practice Only (Testnet)</span>
+            <div class="zakat-testnet-banner" id="zakatTestnetNote" hidden>
+              <span class="zakat-banner-ico" aria-hidden="true">
+                <svg viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 3.1a1.05 1.05 0 1 1 0 2.1 1.05 1.05 0 0 1 0-2.1zM8.8 8.6h2.4v5.3H8.8z"/></svg>
+              </span>
+              <span><b>Testnet practice account.</b> Balances here are simulated — Zakat is not calculated and nothing is owed. Connect a Live account to run the real Hawl and Nisab calculation.</span>
             </div>
-            <div class="grid-3">
+            <div class="grid-3" id="zakatTestnetTiles" hidden>
+              <div class="stat-tile zakat-locked">
+                <div class="tile-head">
+                  <span class="stat-label">Practice balance</span>
+                  <span class="lock-chip">Simulated</span>
+                </div>
+                <span class="stat-value zakat-practice-val" id="zakatPracticeBalVal">0.00</span>
+                <span class="stat-sub">Mirrors the testnet ledger. Not zakatable.</span>
+              </div>
+              <div class="stat-tile zakat-locked">
+                <div class="tile-head">
+                  <span class="stat-label">Zakat on Testnet</span>
+                  <span class="lock-chip">Inactive</span>
+                </div>
+                <span class="stat-value zakat-na-val">Not applicable</span>
+                <span class="stat-sub">No purification owed · calculator disabled until Live.</span>
+              </div>
+              <div class="stat-tile zakat-locked">
+                <div class="tile-head">
+                  <span class="stat-label">Zakat calculator</span>
+                </div>
+                <span class="stat-value zakat-live-val">Available on Live</span>
+                <span class="stat-sub">Nisab check, 2.5% rate and Hawl countdown will activate with a connected Live Spot wallet.</span>
+              </div>
+            </div>
+            <div class="grid-3" id="zakatLiveTiles">
               <div class="stat-tile">
                 <div class="tile-head">
                   <span class="stat-label">Zakatable Assets</span>
@@ -7329,7 +7500,7 @@ html[data-theme="light"] .judge-card.fail {
             </div>
             <!-- Interactive 354-Day Lunar Hawl Orbital Progress Ring + Nisab Threshold Visual -->
             <div id="stmtZakatMotion"></div>
-            <div class="divider-top sub-mt-10">
+            <div class="divider-top sub-mt-10" id="zakatRatesSection">
               <div class="row-between">
                 <div>
                   <span class="stat-label">Nisab Metal Reference Rates (Optional)</span>
@@ -8017,6 +8188,55 @@ html[data-theme="light"] .judge-card.fail {
         <button type="button" class="btn btn-primary safety-hold-btn" id="safetyHoldBtn" disabled>
           <span class="safety-hold-fill" id="safetyHoldFill"></span>
           <span class="hold-btn-label" id="safetyHoldLabel">Hold 1.5s to confirm</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Lunar Hawl Confirmation Modal -->
+  <div class="modal-backdrop" id="newHawlModal" role="dialog" aria-modal="true" aria-labelledby="newHawlModalTitle">
+    <div class="modal-panel narrow">
+      <div class="modal-head">
+        <div class="modal-head-brand">
+          <span class="tile-ico warn" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="currentColor"><path d="M15.6 12.4A7.2 7.2 0 0 1 7.6 4.4a7.5 7.5 0 1 0 8 8z"/></svg>
+          </span>
+          <div>
+            <h2 class="modal-title" id="newHawlModalTitle">Start a new Lunar Hawl?</h2>
+            <div class="card-meta" id="newHawlModalSub">Reset the 354-day Hawl counter</div>
+          </div>
+        </div>
+        <button type="button" class="modal-close" data-close-modal="newHawlModal" aria-label="Close">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" width="14" height="14"><path d="M4.2 4.2l7.6 7.6m0-7.6-7.6 7.6"/></svg>
+        </button>
+      </div>
+
+      <div class="hawl-modal-chips">
+        <span class="pill pill-info" id="newHawlModePill">Testnet Practice</span>
+        <span class="pill pill-warn" id="newHawlShiftPill">Day 1 of 354 → Day 1</span>
+      </div>
+
+      <p class="body-copy-sm" id="newHawlImpact">This resets the 354-day Hawl counter to today (Day 1) for this account. It does <b>not</b> place, pause, or sell any trades. On Testnet only practice tracking resets — no real Zakat is owed.</p>
+
+      <div class="hawl-sum-rows">
+        <div class="hawl-sum-row"><span class="k">Current cycle</span><span class="v old" id="newHawlCurrentVal">Day 1 of 354</span></div>
+        <div class="hawl-sum-row"><span class="k">New cycle</span><span class="v new" id="newHawlNextVal">Day 1 of 354 · starts today</span></div>
+        <div class="hawl-sum-row"><span class="k">Purification tracking</span><span class="v" id="newHawlPurifVal">Resets to $0.00</span></div>
+        <div class="hawl-sum-row"><span class="k">Orders, positions &amp; balances</span><span class="v">Unchanged</span></div>
+      </div>
+
+      <div class="safety-check-box">
+        <label class="checkbox-row hawl-check-row" for="newHawlConfirmCheck">
+          <input type="checkbox" id="newHawlConfirmCheck">
+          <span>I understand the Hawl day counter resets to Day 1</span>
+        </label>
+      </div>
+
+      <div class="modal-footer-2">
+        <button type="button" class="btn" data-close-modal="newHawlModal">Cancel</button>
+        <button type="button" class="btn btn-primary safety-hold-btn tone-warn" id="newHawlHoldBtn" disabled>
+          <span class="safety-hold-fill"></span>
+          <span class="hold-btn-label" id="newHawlHoldLabel">Hold 1.5s to start new Hawl</span>
         </button>
       </div>
     </div>
@@ -10375,6 +10595,10 @@ html[data-theme="light"] .judge-card.fail {
     closeNotifDropdown(false);
     closeTelemetryPopover(false);
     if (id === 'execSafetyModal' && typeof cancelSafetyHold === 'function') cancelSafetyHold();
+    if (id === 'newHawlModal' && typeof cancelNewHawlHold === 'function') {
+      cancelNewHawlHold();
+      restoreNewHawlFocus();
+    }
     const el = document.getElementById(id);
     if (el) el.classList.remove('open');
   }
@@ -10392,6 +10616,7 @@ html[data-theme="light"] .judge-card.fail {
   }
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.ip-alert-menu-wrap')) closeIpAlertMenus();
+    if (!e.target.closest('.zakat-menu-wrap')) closeZakatMenu();
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -10401,6 +10626,12 @@ html[data-theme="light"] .judge-card.fail {
         const toggle = $('[data-action="toggle-ip-menu"][aria-expanded="true"]');
         closeIpAlertMenus();
         if (toggle) toggle.focus();
+        return;
+      }
+      if (zakatMenuIsOpen()) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeZakatMenu(true);
         return;
       }
       if (activeDropdown.host) {
@@ -10421,7 +10652,12 @@ html[data-theme="light"] .judge-card.fail {
         closeTelemetryPopover(true);
         return;
       }
+      const hadNewHawlModal = typeof newHawlModalIsOpen === 'function' && newHawlModalIsOpen();
       $$('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+      if (hadNewHawlModal) {
+        cancelNewHawlHold();
+        restoreNewHawlFocus();
+      }
       closeMobileNav();
     }
   });
@@ -13826,7 +14062,7 @@ html[data-theme="light"] .judge-card.fail {
     const isTestnetZakat = getAccountEnvironment(st) === 'testnet' || Boolean(z.is_testnet);
     const isEstimate = hawlDay < hawlTotal || Boolean(z.is_estimate);
 
-    $('#zakatNisabPill').textContent = humanizeLabel(z.nisab_standard || 'silver_595g');
+    $('#zakatNisabPill').textContent = z.nisab_standard === 'gold_85g' ? 'Gold 85g' : 'Silver 595g';
     if ($('#zakatHawlPill')) $('#zakatHawlPill').textContent = `Day ${hawlDay} of ${hawlTotal}`;
     if ($('#zakatScopeNote')) {
       $('#zakatScopeNote').textContent = cleanText(z.scope_note || 'Calculated on your connected Binance Spot wallet only');
@@ -13834,23 +14070,30 @@ html[data-theme="light"] .judge-card.fail {
     if ($('#zakatEnvPill')) $('#zakatEnvPill').hidden = !isTestnetZakat;
     if ($('#zakatTestnetNote')) $('#zakatTestnetNote').hidden = !isTestnetZakat;
 
-    $('#zakatAssetsVal').textContent = fmtSubfils(z.zakatable_assets_subfils);
-    $('#zakatThresholdSub').textContent = isTestnetZakat
-      ? 'Testnet practice balances are not zakatable.'
-      : `Threshold: ${fmtSubfils(z.nisab_threshold_subfils)} (${z.above_nisab ? 'Above Nisab' : 'Below Nisab'})`;
+    // Testnet honesty: locked non-numeric states; Live unlocks the real calculator.
+    const testnetTiles = $('#zakatTestnetTiles');
+    const liveTiles = $('#zakatLiveTiles');
+    const zakatMotion = $('#stmtZakatMotion');
+    const zakatRates = $('#zakatRatesSection');
+    if (testnetTiles) testnetTiles.hidden = !isTestnetZakat;
+    if (liveTiles) liveTiles.hidden = isTestnetZakat;
+    if (zakatMotion) zakatMotion.hidden = isTestnetZakat;
+    if (zakatRates) zakatRates.hidden = isTestnetZakat;
 
     if (isTestnetZakat) {
-      if ($('#zakatDueLabel')) $('#zakatDueLabel').textContent = 'Practice Only (Testnet)';
-      $('#zakatDueVal').textContent = 'Not Zakatable';
-      $('#zakatSolarSub').textContent = 'Testnet practice balances are not zakatable.';
+      if ($('#zakatPracticeBalVal')) {
+        $('#zakatPracticeBalVal').textContent = fmtSubfils(z.zakatable_assets_subfils);
+      }
     } else {
+      $('#zakatAssetsVal').textContent = fmtSubfils(z.zakatable_assets_subfils);
+      $('#zakatThresholdSub').textContent = `Threshold: ${fmtSubfils(z.nisab_threshold_subfils)} (${z.above_nisab ? 'Above Nisab' : 'Below Nisab'})`;
       if ($('#zakatDueLabel')) {
         $('#zakatDueLabel').textContent = isEstimate ? `Estimated Zakat (Due on Day ${hawlTotal})` : `Zakat Due (Day ${hawlTotal})`;
       }
       $('#zakatDueVal').textContent = fmtSubfils(z.zakat_due_lunar_subfils);
       $('#zakatSolarSub').textContent = `Solar (2.577%): ${fmtSubfils(z.zakat_due_solar_subfils)}`;
+      $('#zakatPurifVal').textContent = fmtSubfils(z.purification_owed_subfils);
     }
-    $('#zakatPurifVal').textContent = fmtSubfils(z.purification_owed_subfils);
 
     const prof = st.profile || {};
     const silverVal = Number(z.silver_aed_per_g ?? prof.zakat_silver_aed_per_g ?? 4.40);
@@ -13867,23 +14110,6 @@ html[data-theme="light"] .judge-card.fail {
       ratesAsOf.textContent = rateTs
         ? `Rates confirmed ${fmtLocalTime(rateTs)}`
         : 'Default reference rates shown. Confirm current local Gold and Silver prices before paying Zakat.';
-    }
-    const hawlBtn = $('#startNewHawlBtn');
-    if (hawlBtn && !hawlBtn.dataset.bound) {
-      hawlBtn.dataset.bound = '1';
-      hawlBtn.addEventListener('click', async () => {
-        hawlBtn.disabled = true;
-        try {
-          const res = await apiJson('/api/zakat/start-new-hawl', { method: 'POST' });
-          if (res.state) app.state = res.state;
-          renderAll();
-          showToast('Started fresh 354-day Lunar Hawl cycle (Day 1).', 'pos');
-        } catch (e) {
-          showToast(e.message, 'neg');
-        } finally {
-          hawlBtn.disabled = false;
-        }
-      });
     }
 
     const zakAssetsNum = Math.max(0, Number(z.zakatable_assets_subfils || 0));
@@ -13955,6 +14181,163 @@ html[data-theme="light"] .judge-card.fail {
         });
       });
     }
+  }
+
+  // Faith & Zakat overflow menu + New Lunar Hawl confirmation (mockup 02/03)
+  function closeZakatMenu(restoreFocus = false) {
+    const menu = $('#zakatOverflowMenu');
+    const btn = $('#zakatMenuBtn');
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && btn) btn.focus();
+  }
+  function zakatMenuIsOpen() {
+    const menu = $('#zakatOverflowMenu');
+    return Boolean(menu && !menu.hidden);
+  }
+  $('#zakatMenuBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const menu = $('#zakatOverflowMenu');
+    const btn = $('#zakatMenuBtn');
+    if (!menu || !btn) return;
+    const willOpen = menu.hidden;
+    closeIpAlertMenus();
+    menu.hidden = !willOpen;
+    btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+    if (willOpen) {
+      const first = $('.zakat-menu-item', menu);
+      if (first) first.focus();
+    }
+  });
+
+  const newHawlGate = { timer: null, holding: false, inFlight: false };
+
+  function cancelNewHawlHold() {
+    if (newHawlGate.timer) {
+      clearTimeout(newHawlGate.timer);
+      newHawlGate.timer = null;
+    }
+    newHawlGate.holding = false;
+    const btn = $('#newHawlHoldBtn');
+    if (btn) btn.classList.remove('arming');
+    const lbl = $('#newHawlHoldLabel');
+    if (lbl) lbl.textContent = 'Hold 1.5s to start new Hawl';
+  }
+
+  function newHawlModalIsOpen() {
+    return Boolean($('#newHawlModal')?.classList.contains('open'));
+  }
+
+  function restoreNewHawlFocus() {
+    const btn = $('#zakatMenuBtn');
+    if (btn && typeof btn.focus === 'function') btn.focus();
+  }
+
+  function openNewHawlModal() {
+    if (!app.state) return;
+    closeZakatMenu();
+    cancelNewHawlHold();
+    const st = app.state;
+    const z = st.zakat || {};
+    const hawlDay = Math.max(1, Number(z.hawl_day || st.hawl_day || 1));
+    const hawlTotal = Math.max(1, Number(z.hawl_days_total || 354));
+    const isTestnet = getAccountEnvironment(st) === 'testnet' || Boolean(z.is_testnet);
+    const modeCode = String(st.profile?.execution_mode || '').toLowerCase();
+    const modeLabel = isTestnet ? 'Testnet Practice' : (modeCode === 'advisory' ? 'Live Advisory' : 'Live Auto-Guarded');
+
+    const modePill = $('#newHawlModePill');
+    if (modePill) {
+      modePill.textContent = modeLabel;
+      modePill.className = `pill ${isTestnet ? 'pill-info' : 'pill-neutral'}`;
+    }
+    if ($('#newHawlShiftPill')) $('#newHawlShiftPill').textContent = `Day ${hawlDay} of ${hawlTotal} → Day 1`;
+    if ($('#newHawlCurrentVal')) $('#newHawlCurrentVal').textContent = `Day ${hawlDay} of ${hawlTotal}`;
+    if ($('#newHawlNextVal')) $('#newHawlNextVal').textContent = `Day 1 of ${hawlTotal} · starts today`;
+    if ($('#newHawlPurifVal')) $('#newHawlPurifVal').textContent = `Resets to ${fmtMoney(0)}`;
+    if ($('#newHawlImpact')) {
+      $('#newHawlImpact').innerHTML = isTestnet
+        ? 'This resets the 354-day Hawl counter to today (Day 1) for this account. It does <b>not</b> place, pause, or sell any trades. On Testnet only practice tracking resets — no real Zakat is owed.'
+        : 'This resets the 354-day Hawl counter to today (Day 1) for this account. It does <b>not</b> place, pause, or sell any trades. On Live, purification tracking starts again from this new cycle.';
+    }
+
+    const chk = $('#newHawlConfirmCheck');
+    if (chk) {
+      chk.checked = false;
+      chk.disabled = false;
+    }
+    const btn = $('#newHawlHoldBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.remove('arming');
+    }
+    if ($('#newHawlHoldLabel')) $('#newHawlHoldLabel').textContent = 'Hold 1.5s to start new Hawl';
+    openModal('newHawlModal');
+  }
+
+  function startNewHawlHold() {
+    const chk = $('#newHawlConfirmCheck');
+    const btn = $('#newHawlHoldBtn');
+    if (!chk || !chk.checked || !btn || btn.disabled || newHawlGate.holding || newHawlGate.inFlight) return;
+    newHawlGate.holding = true;
+    btn.classList.add('arming');
+    const lbl = $('#newHawlHoldLabel');
+    if (lbl) lbl.textContent = 'Keep holding...';
+    newHawlGate.timer = setTimeout(() => {
+      newHawlGate.holding = false;
+      newHawlGate.timer = null;
+      commitNewHawl();
+    }, 1500);
+  }
+
+  async function commitNewHawl() {
+    if (newHawlGate.inFlight) return;
+    newHawlGate.inFlight = true;
+    const btn = $('#newHawlHoldBtn');
+    const chk = $('#newHawlConfirmCheck');
+    if (btn) btn.disabled = true;
+    if (chk) chk.disabled = true;
+    try {
+      const res = await apiJson('/api/zakat/start-new-hawl', { method: 'POST' });
+      if (res.state) app.state = res.state;
+      cancelNewHawlHold();
+      closeModal('newHawlModal');
+      renderAll();
+      showToast('Started fresh 354-day Lunar Hawl cycle (Day 1).', 'pos');
+    } catch (e) {
+      cancelNewHawlHold();
+      showToast(e.message, 'neg');
+    } finally {
+      newHawlGate.inFlight = false;
+      if (btn) btn.disabled = !(chk && chk.checked);
+      if (chk) chk.disabled = false;
+    }
+  }
+
+  $('#openNewHawlMenuItem')?.addEventListener('click', () => openNewHawlModal());
+  $('#newHawlConfirmCheck')?.addEventListener('change', () => {
+    cancelNewHawlHold();
+    const btn = $('#newHawlHoldBtn');
+    if (btn) btn.disabled = !$('#newHawlConfirmCheck')?.checked;
+  });
+  const newHawlHoldBtn = $('#newHawlHoldBtn');
+  if (newHawlHoldBtn) {
+    newHawlHoldBtn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      startNewHawlHold();
+    });
+    newHawlHoldBtn.addEventListener('pointerup', cancelNewHawlHold);
+    newHawlHoldBtn.addEventListener('pointerleave', cancelNewHawlHold);
+    newHawlHoldBtn.addEventListener('pointercancel', cancelNewHawlHold);
+    newHawlHoldBtn.addEventListener('keydown', (e) => {
+      if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+        e.preventDefault();
+        startNewHawlHold();
+      }
+    });
+    newHawlHoldBtn.addEventListener('keyup', (e) => {
+      if (e.key === ' ' || e.key === 'Enter') cancelNewHawlHold();
+    });
+    newHawlHoldBtn.addEventListener('blur', cancelNewHawlHold);
   }
 
   function openManualEntryModal() {
