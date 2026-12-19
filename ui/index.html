@@ -6769,6 +6769,7 @@ html[data-theme="light"] .live-gate-strip.tone-neg {
   width: 100%;
 }
 @media (max-width: 760px) {
+  .zakat-menu { right: auto; left: 0; }
   .zakat-menu-item { min-height: 44px; font-size: 13px; }
   .zakat-menu-btn { min-width: 44px; min-height: 44px; }
 }
@@ -6950,6 +6951,14 @@ html[data-theme="light"] .judge-card.fail {
     max-width: none;
     font-size: 11px;
     flex-shrink: 0;
+    position: relative;
+    overflow: visible;
+  }
+  .hb-pill::after {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+    border-radius: inherit;
   }
   .hb-ecg { width: 24px; height: 14px; }
   .hb-ai { font-size: 11px; }
@@ -6968,6 +6977,7 @@ html[data-theme="light"] .judge-card.fail {
 }
 @media (max-width: 560px) {
   .tp-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .modal-footer-2 .safety-hold-btn { white-space: normal; padding: 6px 8px; font-size: 12px; line-height: 1.25; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -13902,12 +13912,12 @@ html[data-theme="light"] .judge-card.fail {
             return Number(b.raw_target_weight || 0) - Number(a.raw_target_weight || 0);
           });
 
-          const hasAllocation = decisions.some(d =>
-            Number(d.raw_target_weight || 0) > 0.0001 ||
+          const allocRows = decisions.filter(d =>
             Number(d.executable_weight || 0) > 0.0001 ||
             Number(d.current_weight || 0) > 0.0001 ||
             Boolean(d.should_trade)
           );
+          const hasAllocation = allocRows.length > 0;
           const reasonCounts = {};
           decisions.forEach(d => {
             const raw = String(d.blocked_reason || '').trim();
@@ -13938,7 +13948,7 @@ html[data-theme="light"] .judge-card.fail {
                     </tr>
                   </thead>
                   <tbody>
-                    ${decisions.slice(0, 10).map(d => {
+                    ${allocRows.slice(0, 10).map(d => {
                       const sym = String(d.symbol || '').replace(/USDT$/, '');
                       const curW = (Number(d.current_weight || 0) * 100).toFixed(1);
                       const tgtW = (Number(d.raw_target_weight || 0) * 100).toFixed(1);
