@@ -4091,6 +4091,85 @@ html[data-theme="light"] .verify-check-card.is-fail {
 .toast-stack {
   display: none !important;
 }
+
+/* Undo snackbar + pending memory row (optimistic soft delete, mockup 03) */
+.undo-snackbar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 230;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 24px));
+  padding: 10px 10px 10px 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-popover);
+  color: var(--c-ink);
+  box-shadow: var(--shadow-popover);
+  background-clip: padding-box;
+  animation: undoSnackIn 220ms var(--e-std) both;
+}
+@keyframes undoSnackIn {
+  from { opacity: 0; transform: translate3d(-50%, 8px, 0); }
+  to { opacity: 1; transform: translate3d(-50%, 0, 0); }
+}
+.undo-snack-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--bg-well);
+  color: var(--c-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.undo-snack-ico svg { width: 11px; height: 11px; }
+.undo-snack-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.undo-snack-copy strong { font-weight: 650; color: var(--c-ink); }
+.undo-snack-copy span { font-size: 10.5px; color: var(--c-ink-3); }
+.undo-snack-btn {
+  margin-left: 6px;
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--ch-pos);
+  background: transparent;
+  color: var(--c-pos);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.undo-snack-btn:hover,
+.undo-snack-btn:focus-visible {
+  background: color-mix(in srgb, var(--ch-pos) 12%, transparent);
+  outline: none;
+}
+.undo-snack-btn:focus-visible { outline: 2px solid var(--c-pos); outline-offset: 1px; }
+.mem-row-pending {
+  opacity: 0.45;
+  filter: grayscale(0.4);
+}
+.mem-row-pending .list-row-title { text-decoration: line-through; }
+@media (max-width: 760px) {
+  .undo-snack-btn { min-height: 44px; padding: 0 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .undo-snackbar { animation: none; transform: translateX(-50%); }
+}
 .modal-inline-feedback {
   margin-top: 10px;
   padding: 9px 12px;
@@ -8332,6 +8411,18 @@ html[data-theme="light"] .judge-card.fail {
 
   <!-- Toast Stack -->
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+</div>
+
+<!-- Undo Snackbar (optimistic soft delete) -->
+<div class="undo-snackbar" id="undoSnackbar" role="status" aria-live="polite" hidden>
+  <span class="undo-snack-ico" aria-hidden="true">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4.5 4.5l7 7m0-7-7 7"/></svg>
+  </span>
+  <span class="undo-snack-copy">
+    <strong id="undoSnackTitle">Preference forgotten</strong>
+    <span id="undoSnackSub">Removed from Aras memory · 6s to undo</span>
+  </span>
+  <button type="button" class="undo-snack-btn" id="undoSnackBtn">Undo</button>
 </div>
 
 <script>
@@ -14692,6 +14783,95 @@ html[data-theme="light"] .judge-card.fail {
     }
   }
 
+  // Forgetting a saved memory is optimistic with a 6s Undo window (mockup 03):
+  // the DELETE is sent once when the snackbar timer expires; Undo restores locally with no request.
+  const MEM_DELETE_UNDO_MS = 6000;
+  const pendingMemDeletes = new Map();
+  const memUndoSnack = { key: null };
+
+  function hideMemUndoSnackbar() {
+    const bar = $('#undoSnackbar');
+    if (bar) bar.hidden = true;
+    memUndoSnack.key = null;
+  }
+
+  function focusMemList(key) {
+    const list = $('#accUserMemoriesList');
+    if (!list) return;
+    if (key) {
+      const row = $$('[data-mem-row]', list).find(r => r.dataset.memRow === key);
+      const target = row ? row.querySelector('[data-del-mem], [data-undo-mem]') : null;
+      if (target) { target.focus(); return; }
+    }
+    const first = list.querySelector('[data-del-mem], [data-undo-mem]');
+    if (first) { first.focus(); return; }
+    if (!list.hasAttribute('tabindex')) list.setAttribute('tabindex', '-1');
+    list.focus();
+  }
+
+  function forgetMemoryWithUndo(key) {
+    if (!app.state) return;
+    const mems = Array.isArray(app.state.user_memories) ? app.state.user_memories : [];
+    const memory = mems.find(m => m.key === key);
+    if (!memory) return;
+
+    // Only one Undo snackbar is shown at a time; flush any earlier pending delete first.
+    for (const otherKey of Array.from(pendingMemDeletes.keys())) {
+      if (otherKey !== key) finalizeMemDelete(otherKey);
+    }
+
+    const timer = setTimeout(() => finalizeMemDelete(key), MEM_DELETE_UNDO_MS);
+    pendingMemDeletes.set(key, { timer, memory });
+    memUndoSnack.key = key;
+
+    const bar = $('#undoSnackbar');
+    if (bar) {
+      if ($('#undoSnackTitle')) $('#undoSnackTitle').textContent = 'Preference forgotten';
+      if ($('#undoSnackSub')) $('#undoSnackSub').textContent = 'Removed from Aras memory · 6s to undo';
+      bar.hidden = false;
+    }
+    renderAiSetupAndMemory();
+    const undoBtn = $('#undoSnackBtn');
+    if (undoBtn) requestAnimationFrame(() => undoBtn.focus());
+  }
+
+  function undoMemDelete(key, moveFocus = true) {
+    const entry = pendingMemDeletes.get(key);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    pendingMemDeletes.delete(key);
+    if (memUndoSnack.key === key) hideMemUndoSnackbar();
+    renderAiSetupAndMemory();
+    if (moveFocus) focusMemList(key);
+  }
+
+  async function finalizeMemDelete(key) {
+    const entry = pendingMemDeletes.get(key);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    pendingMemDeletes.delete(key);
+    const wasSnack = memUndoSnack.key === key;
+    if (wasSnack) hideMemUndoSnackbar();
+    try {
+      const res = await apiJson(`/api/user-memory/${encodeURIComponent(key)}`, { method: 'DELETE' });
+      if (app.state) app.state.user_memories = res.memories || [];
+      renderAiSetupAndMemory();
+      showToast('Preference removed', 'neutral');
+    } catch (e) {
+      if (app.state && Array.isArray(app.state.user_memories) && entry.memory && !app.state.user_memories.some(m => m.key === key)) {
+        app.state.user_memories = [...app.state.user_memories, entry.memory];
+      }
+      renderAiSetupAndMemory();
+      showToast(e.message, 'neg');
+    }
+    if (wasSnack) focusMemList(key);
+  }
+
+  $('#undoSnackBtn')?.addEventListener('click', () => {
+    const key = memUndoSnack.key;
+    if (key) undoMemDelete(key, true);
+  });
+
   function renderAiSetupAndMemory() {
     if (!app.state) return;
     const ms = app.state.model_setup || null;
@@ -14709,15 +14889,30 @@ html[data-theme="light"] .judge-card.fail {
     if (ms && ms.downloading) ensureModelDownloadPolling();
 
     const mems = app.state.user_memories || [];
+    const activeMems = mems.filter(m => !pendingMemDeletes.has(m.key));
     const cntEl = $('#accMemCount');
-    if (cntEl) cntEl.textContent = `${mems.length} saved ${mems.length === 1 ? 'trait' : 'traits'}`;
+    if (cntEl) cntEl.textContent = `${activeMems.length} saved ${activeMems.length === 1 ? 'trait' : 'traits'}`;
     const list = $('#accUserMemoriesList');
     if (list) {
       if (!mems.length) {
         list.innerHTML = '<div class="empty-state"><p>No custom preferences stored yet. Save your style or coin focus preferences below so Aras AI adapts its insights across every view.</p></div>';
       } else {
-        list.innerHTML = mems.map(m => `
-          <div class="list-row">
+        list.innerHTML = mems.map(m => {
+          const pending = pendingMemDeletes.has(m.key);
+          if (pending) {
+            return `
+          <div class="list-row mem-row-pending" data-mem-row="${esc(m.key)}">
+            <div class="list-row-main">
+              <div class="list-row-title">${esc(cleanText(m.value))}</div>
+              <div class="list-row-sub">${esc(humanizeLabel(m.category))} · removing…</div>
+            </div>
+            <div class="list-row-right">
+              <button type="button" class="btn btn-sm mem-undo-btn" data-undo-mem="${esc(m.key)}" style="background:transparent">Undo</button>
+            </div>
+          </div>`;
+          }
+          return `
+          <div class="list-row" data-mem-row="${esc(m.key)}">
             <div class="list-row-main">
               <div class="list-row-title">${esc(cleanText(m.value))}</div>
               <div class="list-row-sub">${esc(humanizeLabel(m.key))} · ${esc(humanizeLabel(m.category))} · Updated ${esc(fmtLocalTime(m.updated_iso))}</div>
@@ -14725,18 +14920,13 @@ html[data-theme="light"] .judge-card.fail {
             <div class="list-row-right">
               <button type="button" class="btn btn-sm" data-del-mem="${esc(m.key)}">Forget</button>
             </div>
-          </div>`).join('');
+          </div>`;
+        }).join('');
         $$('[data-del-mem]', list).forEach(btn => {
-          btn.addEventListener('click', async () => {
-            try {
-              const res = await apiJson(`/api/user-memory/${encodeURIComponent(btn.dataset.delMem)}`, { method: 'DELETE' });
-              if (app.state) app.state.user_memories = res.memories || [];
-              renderAiSetupAndMemory();
-              showToast('Preference removed', 'neutral');
-            } catch (e) {
-              showToast(e.message, 'neg');
-            }
-          });
+          btn.addEventListener('click', () => forgetMemoryWithUndo(btn.dataset.delMem));
+        });
+        $$('[data-undo-mem]', list).forEach(btn => {
+          btn.addEventListener('click', () => undoMemDelete(btn.dataset.undoMem, true));
         });
       }
     }
