@@ -5290,43 +5290,99 @@ html[data-theme="light"] .mismatch-prompt-banner {
   70% { transform: scale(2.15); opacity: 0; }
   100% { transform: scale(2.15); opacity: 0; }
 }
+@keyframes hbEcgSlide {
+  from { stroke-dashoffset: 100; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes hbDotRing {
+  0% { transform: scale(0.55); opacity: 0.65; }
+  70% { transform: scale(1.55); opacity: 0; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
 
+/* Aras Pulse — always-beating ECG heartbeat pill (rest 2.8s / working 1.1s / watching 3.6s) */
 .hb-pill {
+  --hb-accent: var(--c-pos);
+  --hb-soft: rgba(52, 211, 153, 0.11);
+  --hb-line: rgba(52, 211, 153, 0.36);
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  height: 30px;
-  padding: 0 11px;
+  gap: 8px;
+  height: 32px;
+  padding: 0 11px 0 9px;
   border-radius: var(--r-pill);
-  border: 1px solid var(--border);
-  background: var(--bg-well);
-  color: var(--c-ink-2);
+  border: 1px solid var(--hb-line);
+  background-color: var(--bg-card);
+  background-image: linear-gradient(180deg, var(--hb-soft), transparent);
+  color: var(--c-ink);
   font-family: var(--font-ui);
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
   max-width: 310px;
   overflow: hidden;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 160ms var(--e-std), border-color 160ms var(--e-std), color 160ms var(--e-std);
+  transition: background-color 160ms var(--e-std), border-color 160ms var(--e-std), color 160ms var(--e-std), box-shadow 160ms var(--e-std);
 }
 .hb-pill:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
-  color: var(--c-ink);
+  background-color: var(--bg-hover);
+  box-shadow: 0 0 0 3px var(--hb-soft);
 }
 .hb-pill:focus-visible {
   outline: 2px solid var(--c-ink);
   outline-offset: 2px;
 }
-.hb-pill.is-active {
-  border-color: rgba(52, 211, 153, 0.36);
-  color: var(--c-ink);
+.hb-pill.is-working {
+  --hb-accent: var(--c-info);
+  --hb-soft: rgba(124, 184, 255, 0.12);
+  --hb-line: rgba(124, 184, 255, 0.36);
+  box-shadow: 0 0 0 3px var(--hb-soft);
 }
-html[data-theme="light"] .hb-pill.is-active {
-  border-color: rgba(5, 122, 85, 0.32);
+.hb-pill.is-watching {
+  --hb-accent: var(--c-warn);
+  --hb-soft: rgba(252, 211, 77, 0.11);
+  --hb-line: rgba(252, 211, 77, 0.34);
 }
+html[data-theme="light"] .hb-pill {
+  --hb-soft: rgba(5, 122, 85, 0.08);
+  --hb-line: rgba(5, 122, 85, 0.30);
+}
+html[data-theme="light"] .hb-pill.is-working {
+  --hb-soft: rgba(29, 78, 216, 0.09);
+  --hb-line: rgba(29, 78, 216, 0.28);
+}
+html[data-theme="light"] .hb-pill.is-watching {
+  --hb-soft: rgba(146, 64, 14, 0.09);
+  --hb-line: rgba(146, 64, 14, 0.26);
+}
+.hb-ecg {
+  width: 32px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--hb-accent);
+  overflow: visible;
+}
+.hb-ecg-base {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.28;
+}
+.hb-ecg-trace {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 26 74;
+  stroke-dashoffset: 100;
+  animation: hbEcgSlide 2.8s linear infinite;
+}
+.hb-pill.is-working .hb-ecg-trace { animation-duration: 1.1s; }
+.hb-pill.is-watching .hb-ecg-trace { animation-duration: 3.6s; }
 .hb-dot-wrap {
   position: relative;
   display: inline-flex;
@@ -5344,7 +5400,6 @@ html[data-theme="light"] .hb-pill.is-active {
   position: relative;
   z-index: 1;
 }
-.hb-pill.is-active .hb-dot,
 .hb-dot.is-pos {
   background: var(--c-pos);
 }
@@ -5357,7 +5412,6 @@ html[data-theme="light"] .hb-pill.is-active {
 .hb-dot.is-neg {
   background: var(--c-neg);
 }
-.hb-pill.is-active .hb-dot-wrap::after,
 .hb-dot-wrap.is-pulsing::after {
   content: "";
   position: absolute;
@@ -5366,7 +5420,6 @@ html[data-theme="light"] .hb-pill.is-active {
   background: var(--c-pos);
   animation: hbPulseRing 1.9s var(--e-std) infinite;
 }
-html[data-theme="light"] .hb-pill.is-active .hb-dot-wrap::after,
 html[data-theme="light"] .hb-dot-wrap.is-pulsing::after {
   opacity: 0.35;
 }
@@ -5374,26 +5427,47 @@ html[data-theme="light"] .hb-dot-wrap.is-pulsing::after {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--c-ink);
-  font-weight: 500;
+  font-weight: 600;
 }
 .hb-sep {
   color: var(--c-ink-3);
   font-size: 11px;
+  opacity: 0.55;
 }
 .hb-ai {
-  color: var(--c-ink-3);
+  color: var(--hb-accent);
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
 }
-.hb-pill.ai-active .hb-ai {
-  color: var(--c-info);
-  font-weight: 600;
+.hb-ai-dot {
+  position: relative;
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
+.hb-ai-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  opacity: 0.5;
+  animation: hbDotRing 2.4s ease-out infinite;
+}
+.hb-pill.is-working .hb-ai-dot::after { animation-duration: 1.2s; }
+.hb-pill.is-watching .hb-ai-dot::after { animation-duration: 3.2s; }
 .hb-caret {
   width: 12px;
   height: 12px;
   flex-shrink: 0;
   color: var(--c-ink-3);
+  margin-left: -1px;
 }
 
 .telemetry-popover {
@@ -5513,16 +5587,288 @@ html[data-theme="light"] .hb-dot-wrap.is-pulsing::after {
   line-height: 1.4;
 }
 .tp-foot {
-  padding: 9px 16px;
-  border-top: 1px solid var(--border);
+  padding: 10px 16px;
   background: var(--bg-elev);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: 11px;
   color: var(--c-ink-3);
 }
+.tp-foot-note {
+  line-height: 1.4;
+  max-width: 280px;
+}
+.tp-foot-link {
+  border: none;
+  background: transparent;
+  padding: 6px 4px;
+  margin: -6px -4px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--c-pos);
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.tp-foot-link:hover { text-decoration: underline; }
+.tp-foot-link:focus-visible { outline: 2px solid var(--c-ink); outline-offset: 2px; border-radius: 4px; }
+
+/* Aras Pulse popover redesign: ECG banner, two status cells, schedule row, 5-stage loop */
+.telemetry-popover {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: min(640px, calc(100vh - 96px));
+}
+.tp-head {
+  align-items: center;
+  padding: 13px 16px 11px;
+}
+.tp-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--c-ink);
+}
+.tp-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tp-accent, var(--c-pos));
+  box-shadow: 0 0 0 4px var(--tp-soft, rgba(52, 211, 153, 0.14));
+  flex-shrink: 0;
+}
+.telemetry-popover.is-working {
+  --tp-accent: var(--c-info);
+  --tp-soft: rgba(124, 184, 255, 0.14);
+}
+.telemetry-popover.is-watching {
+  --tp-accent: var(--c-warn);
+  --tp-soft: rgba(252, 211, 77, 0.14);
+}
+html[data-theme="light"] .telemetry-popover.is-working { --tp-soft: rgba(29, 78, 216, 0.11); }
+html[data-theme="light"] .telemetry-popover.is-watching { --tp-soft: rgba(146, 64, 14, 0.11); }
+.tp-ecg-banner {
+  position: relative;
+  margin: 0 12px 10px;
+  height: 66px;
+  border-radius: 11px;
+  overflow: hidden;
+  background-color: var(--bg-well);
+  background-image: linear-gradient(90deg, var(--tp-soft, rgba(52, 211, 153, 0.14)), transparent 72%);
+  border: 1px solid var(--border);
+}
+.tp-ecg-banner svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.tp-ecg-grid { stroke: var(--border); stroke-width: 1; }
+.tp-ecg-base {
+  fill: none;
+  stroke: var(--tp-accent, var(--c-pos));
+  stroke-width: 1.6;
+  opacity: 0.22;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.tp-ecg-trace {
+  fill: none;
+  stroke: var(--tp-accent, var(--c-pos));
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-dasharray: 22 78;
+  stroke-dashoffset: 100;
+  animation: hbEcgSlide 2.8s linear infinite;
+}
+.telemetry-popover.is-working .tp-ecg-trace { animation-duration: 1.1s; }
+.telemetry-popover.is-watching .tp-ecg-trace { animation-duration: 3.6s; }
+.tp-ecg-cap {
+  position: absolute;
+  left: 11px;
+  bottom: 7px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tp-accent, var(--c-pos));
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tp-ecg-cap i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.tp-ecg-dur {
+  position: absolute;
+  right: 10px;
+  top: 7px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--c-ink-3);
+}
+.tp-status-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 0 12px 10px;
+}
+.tp-status-cell {
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  border-radius: 10px;
+  padding: 9px 10px;
+  min-width: 0;
+}
+.tp-status-k {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--c-ink-3);
+  display: block;
+  margin-bottom: 3px;
+}
+.tp-status-v {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--c-ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tp-status-v i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tp-accent, var(--c-pos));
+  flex-shrink: 0;
+}
+.tp-status-s {
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+.tp-sec-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--c-ink-3);
+  padding: 0 16px;
+  margin-bottom: 6px;
+}
+.tp-sched-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 0 12px 12px;
+}
+.tp-sched-row .tp-sched-cell {
+  padding: 7px 8px;
+  background: var(--bg-card);
+  gap: 1px;
+}
+.tp-sched-row .tp-sched-k {
+  font-size: 9.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tp-sched-row .tp-sched-v {
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tp-sched-row .tp-sched-cell.is-next {
+  border-color: rgba(52, 211, 153, 0.36);
+  background: var(--ch-pos-soft);
+}
+html[data-theme="light"] .tp-sched-row .tp-sched-cell.is-next {
+  border-color: rgba(5, 122, 85, 0.30);
+}
+.tp-sched-row .tp-sched-cell.is-next .tp-sched-v { color: var(--c-pos); }
+.tp-steps {
+  padding: 0 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tp-step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.tp-step-num {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--c-ink-3);
+  width: 17px;
+  flex-shrink: 0;
+}
+.tp-step-main { flex: 1; min-width: 0; }
+.tp-step-t {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tp-step-s {
+  font-size: 10.5px;
+  color: var(--c-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tp-step-ico {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--ch-pos-soft);
+  color: var(--c-pos);
+}
+.tp-step-ico svg { width: 10px; height: 10px; }
+.tp-step.is-now {
+  border-color: rgba(124, 184, 255, 0.36);
+  background: var(--ch-info-soft);
+}
+html[data-theme="light"] .tp-step.is-now { border-color: rgba(29, 78, 216, 0.28); }
+.tp-step.is-now .tp-step-ico {
+  background: var(--ch-info-soft);
+  color: var(--c-info);
+}
+.tp-step.is-pending .tp-step-ico {
+  background: var(--bg-well);
+  color: var(--c-ink-3);
+}
+.tp-step.is-pending .tp-step-t { color: var(--c-ink-2); }
 
 /* Overview 5-Node Live Market-to-Decision Pipeline Ribbon */
 .live-pipe-wrap {
@@ -5603,9 +5949,8 @@ html[data-theme="light"] .live-pipe-node.is-done {
 .live-pipe-sub {
   font-size: 10.5px;
   color: var(--c-ink-3);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  white-space: normal;
 }
 .live-pipe-outcome {
   display: flex;
@@ -5965,30 +6310,50 @@ html[data-theme="light"] .judge-card.fail {
 }
 
 @media (max-width: 1120px) {
-  .hb-sep, .hb-ai { display: none; }
-  .hb-pill { max-width: 210px; }
-  .live-pipe-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .hb-sep { display: none; }
+  .hb-pill { max-width: 230px; }
+  .live-pipe-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .live-pipe-node { grid-column: span 2; }
+  .live-pipe-node:nth-child(n+4) { grid-column: span 3; }
   .judge-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
-  .hb-pill { padding: 0 9px; max-width: 146px; font-size: 11.5px; }
+  .hb-pill {
+    height: 32px;
+    padding: 0 9px 0 7px;
+    gap: 5px;
+    max-width: none;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .hb-ecg { width: 24px; height: 14px; }
+  .hb-ai { font-size: 11px; }
+  .hb-ai-prefix { display: none; }
+  .hb-stage, .hb-caret { display: none; }
   .live-pipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live-pipe-node,
+  .live-pipe-node:nth-child(n+4) { grid-column: auto; }
+  .live-pipe-node:nth-child(5) { grid-column: 1 / -1; }
   .judge-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .causal-rail { grid-template-columns: 1fr; }
   .ai-power-grid { grid-template-columns: 1fr; }
-  .tp-sched-grid { grid-template-columns: 1fr; }
+  .tp-sched-grid,
+  .tp-sched-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .posture-cell { min-width: 0; max-width: none; }
 }
 @media (max-width: 560px) {
-  .hb-pill {
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    justify-content: center;
-    max-width: 32px;
-    flex-shrink: 0;
+  .tp-status-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hb-ecg-trace,
+  .tp-ecg-trace {
+    animation: none !important;
+    stroke-dashoffset: 0;
+    stroke-dasharray: none;
   }
-  .hb-stage, .hb-caret { display: none; }
+  .hb-ai-dot::after { animation: none !important; opacity: 0; }
+  .hb-dot-wrap.is-pulsing::after { animation: none !important; opacity: 0.25; transform: scale(1.6); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -6020,6 +6385,14 @@ html[data-theme="light"] .judge-card.fail {
 </style>
 </head>
 <body>
+<!-- Aras Pulse ECG symbol (shared by top-bar heartbeat pill) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="arasEcgPath" viewBox="0 0 44 18">
+      <path d="M0 9.6 H6.2 L8.2 9.4 L9.8 5.4 L12.2 15 L14.3 2.4 L16.5 15.6 L18.3 7.6 L20.1 9.6 L22 8.9 L23.9 9.9 H44" />
+    </symbol>
+  </defs>
+</svg>
 <!-- 8-Direction Window Resize Hit Areas -->
 <div class="resize-handle resize-n"  data-resize="n"  aria-hidden="true"></div>
 <div class="resize-handle resize-s"  data-resize="s"  aria-hidden="true"></div>
@@ -6053,11 +6426,11 @@ html[data-theme="light"] .judge-card.fail {
     </div>
 
     <div class="topbar-right">
-      <button type="button" class="hb-pill" id="liveHeartbeatBtn" aria-haspopup="true" aria-expanded="false" aria-label="Live Engine Heartbeat" title="View live Aras Core activity and schedule">
-        <span class="hb-dot-wrap" id="hbDotWrap" aria-hidden="true"><span class="hb-dot" id="hbDot"></span></span>
+      <button type="button" class="hb-pill" id="liveHeartbeatBtn" aria-haspopup="true" aria-expanded="false" aria-label="Aras Pulse" title="Aras Pulse — live AI heartbeat and schedule">
+        <svg class="hb-ecg" viewBox="0 0 44 18" aria-hidden="true"><use href="#arasEcgPath" class="hb-ecg-base"/><use href="#arasEcgPath" class="hb-ecg-trace"/></svg>
         <span class="hb-stage" id="hbStageLabel">Monitoring</span>
         <span class="hb-sep" aria-hidden="true">·</span>
-        <span class="hb-ai" id="hbAiLabel">AI: Quiet Sleep</span>
+        <span class="hb-ai" id="hbAiLabel"><i class="hb-ai-dot" aria-hidden="true"></i><span class="hb-ai-prefix">AI </span><span class="hb-ai-word" id="hbAiWord">Ready</span></span>
         <svg class="hb-caret" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" clip-rule="evenodd" d="M4.2 6.2a.75.75 0 0 1 1.06 0L8 8.94l2.74-2.74a.75.75 0 1 1 1.06 1.06l-3.27 3.27a.75.75 0 0 1-1.06 0L4.2 7.26a.75.75 0 0 1 0-1.06z"/></svg>
       </button>
 
@@ -8453,111 +8826,188 @@ html[data-theme="light"] .judge-card.fail {
     return { label: 'Engine', pill: 'pill-neutral' };
   }
 
+  function getArasPulseState(st) {
+    const lt = getLiveTelemetry(st);
+    const step = Number(lt.active_pipeline_step || 0);
+    const phase = String(lt.engine_phase || 'resting').toLowerCase();
+    const isWorking = step > 0 || !['resting', 'idle', 'standby', 'explore', 'paused', ''].includes(phase);
+    const ai = lt.ai_activity || {};
+    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
+    const aiActive = aiStatus === 'active';
+    const prof = (st && st.profile) || {};
+    const paused = prof.bot_paused !== false;
+    const explore = isExploreMode(st);
+    const shield = lt.news_shield || {};
+    const posture = String(shield.posture || 'calm').toLowerCase();
+    const working = isWorking || aiActive;
+    const watching = !working && !explore && (paused || posture === 'protective' || posture === 'caution');
+    const key = working ? 'working' : watching ? 'watching' : 'ready';
+    const word = working ? 'Working' : watching ? 'Watching' : 'Ready';
+    const aiSub = working
+      ? cleanText(ai.active_task || 'Running the current market cycle')
+      : watching
+        ? (paused ? 'Execution paused · watching risk limits' : 'Guard or news shield active')
+        : 'Ready locally · resting between cycles';
+    return { lt, step, ai, aiStatus, aiActive, isWorking, working, watching, explore, paused, shield, posture, key, word, aiSub };
+  }
+
   function renderLiveHeartbeatPill() {
     const btn = $('#liveHeartbeatBtn');
     const stageEl = $('#hbStageLabel');
     const aiEl = $('#hbAiLabel');
+    const wordEl = $('#hbAiWord');
     if (!btn || !stageEl || !aiEl) return;
 
-    const lt = getLiveTelemetry(app.state);
-    const step = Number(lt.active_pipeline_step || 0);
-    const phase = String(lt.engine_phase || 'resting').toLowerCase();
-    const isWorking = step > 0 || !['resting', 'idle', 'standby', 'explore', 'paused'].includes(phase);
-    const ai = lt.ai_activity || {};
-    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
-    const aiActive = aiStatus === 'active';
-    const aiLabel = cleanText(ai.status_label || (aiActive ? 'Active' : aiStatus === 'standby' ? 'Ready' : 'Quiet Sleep'));
+    const ps = getArasPulseState(app.state);
+    const lt = ps.lt;
+    btn.classList.toggle('is-working', ps.key === 'working');
+    btn.classList.toggle('is-watching', ps.key === 'watching');
+    btn.classList.remove('is-active', 'ai-active');
 
-    btn.classList.toggle('is-active', isWorking || aiActive);
-    btn.classList.toggle('ai-active', aiActive);
-
-    const prof = (app.state && app.state.profile) || {};
-    const paused = prof.bot_paused !== false;
-    const explore = isExploreMode(app.state);
-
-    if (isWorking) {
+    if (ps.working) {
       stageEl.removeAttribute('data-countdown-iso');
       stageEl.removeAttribute('data-countdown-prefix');
-      stageEl.textContent = cleanText(lt.engine_phase_label || 'Checking Market');
-    } else if (!explore && !paused && lt.next_cycle_iso) {
+      stageEl.textContent = cleanText(lt.engine_phase_label || 'Cycle running');
+    } else if (!ps.explore && !ps.paused && lt.next_cycle_iso) {
       stageEl.setAttribute('data-countdown-iso', lt.next_cycle_iso);
-      stageEl.setAttribute('data-countdown-prefix', 'Next check ');
-      stageEl.textContent = `Next check ${fmtCountdown(lt.next_cycle_iso)}`;
-    } else if (!explore && lt.next_sync_iso) {
+      stageEl.setAttribute('data-countdown-prefix', 'Next cycle ');
+      stageEl.textContent = `Next cycle ${fmtCountdown(lt.next_cycle_iso)}`;
+    } else if (!ps.explore && lt.next_sync_iso) {
       stageEl.setAttribute('data-countdown-iso', lt.next_sync_iso);
-      stageEl.setAttribute('data-countdown-prefix', 'Sync ');
-      stageEl.textContent = `Sync ${fmtCountdown(lt.next_sync_iso)}`;
+      stageEl.setAttribute('data-countdown-prefix', 'Next sync ');
+      stageEl.textContent = `Next sync ${fmtCountdown(lt.next_sync_iso)}`;
     } else {
       stageEl.removeAttribute('data-countdown-iso');
       stageEl.removeAttribute('data-countdown-prefix');
-      stageEl.textContent = cleanText(lt.engine_phase_label || 'Monitoring');
+      stageEl.textContent = ps.explore ? 'Explore Mode' : ps.paused ? 'Paused' : cleanText(lt.engine_phase_label || 'Monitoring');
     }
 
-    aiEl.textContent = `AI: ${aiLabel}`;
-    btn.setAttribute('aria-label', `Live Engine Heartbeat: ${stageEl.textContent}. On-device AI: ${aiLabel}. Click for live trace.`);
+    if (wordEl) wordEl.textContent = ps.word;
+    aiEl.setAttribute('title', `AI ${ps.word}`);
+    btn.setAttribute('aria-label', `Aras Pulse: AI ${ps.word}, ${stageEl.textContent}. Click for pulse details.`);
   }
 
   function renderTelemetryPopoverContent() {
     if (!telemetryPopover.el) return;
-    const lt = getLiveTelemetry(app.state);
-    const ai = lt.ai_activity || {};
-    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
-    const aiPillCls = aiStatus === 'active' ? 'pill-info' : aiStatus === 'standby' ? 'pill-pos' : 'pill-neutral';
-    const aiLabel = cleanText(ai.status_label || (aiStatus === 'active' ? 'Active' : aiStatus === 'standby' ? 'Ready' : 'Quiet Sleep'));
-    const step = Number(lt.active_pipeline_step || 0);
-    const phaseLbl = cleanText(lt.engine_phase_label || 'Monitoring');
+    const st = app.state;
+    const ps = getArasPulseState(st);
+    const lt = ps.lt;
+    const ai = ps.ai;
+    const step = ps.step;
+    const shield = ps.shield || {};
     const phaseDetail = cleanText(lt.engine_phase_detail || lt.pipeline_last_outcome || 'Standing by for the next scheduled market check.');
-    const traces = Array.isArray(lt.recent_trace) ? lt.recent_trace.slice(0, 14) : [];
+    const newsSub = cleanText(shield.label || 'Calm · 0 shocks');
+    const accentLabel = ps.key === 'working'
+      ? 'AI Working · cycle in progress'
+      : ps.key === 'watching'
+        ? 'AI Watching · guard active'
+        : 'AI Ready · resting between cycles';
+    const traceDur = ps.key === 'working' ? 'work 1.1s' : ps.key === 'watching' ? 'watch 3.6s' : 'rest 2.8s';
 
-    const schedCell = (label, iso, fallback) => `
-      <div class="tp-sched-cell">
+    const cycleDue = Boolean(!ps.explore && !ps.paused && lt.next_cycle_iso);
+    const screenIso = lt.next_shariah_iso || (app.audit && app.audit.next_audit_iso) || '';
+    const newsIso = shield.decays_at_iso || '';
+    const syncIso = lt.next_sync_iso || '';
+
+    const schedCell = (label, iso, fallback, isNext = false) => `
+      <div class="tp-sched-cell${isNext ? ' is-next' : ''}">
         <span class="tp-sched-k">${esc(label)}</span>
         <span class="tp-sched-v mono"${iso ? ` data-countdown-iso="${esc(iso)}"` : ''}>${esc(iso ? fmtCountdown(iso) : fallback)}</span>
       </div>`;
 
-    const traceHtml = traces.length
-      ? traces.map(item => {
-          const cm = telemetryCategoryMeta(item.category);
-          return `
-            <div class="tp-trace-row">
-              <div class="tp-trace-top">
-                <div class="tp-trace-title">
-                  <span class="pill ${cm.pill}">${esc(cm.label)}</span>
-                  <span>${esc(cleanText(item.title || 'Activity'))}</span>
-                </div>
-                <span class="card-meta mono">${esc(item.ts_iso ? fmtLocalTime(item.ts_iso) : 'Live')}</span>
-              </div>
-              ${item.detail ? `<div class="tp-trace-detail">${esc(cleanText(item.detail))}</div>` : ''}
-            </div>`;
-        }).join('')
-      : '<div class="empty-state"><p>Waiting for the first live engine check. Real balance syncs, screening checks, and portfolio evaluations appear here automatically.</p></div>';
+    const engine = (st && st.spot_engine) || {};
+    const eq = Number(engine.account_equity_usd || 0);
+    const cash = Number(engine.free_cash_usd || 0);
+    const reservePct = eq > 0 ? Math.max(0, Math.min(100, Math.round((cash / eq) * 100))) : null;
+    const coinCount = Number(engine.active_positions_count ?? ((st && Array.isArray(st.active_positions)) ? st.active_positions.length : 0));
+    const lastCycleBits = [];
+    if (lt.last_cycle_iso) lastCycleBits.push(fmtLocalTime(lt.last_cycle_iso));
+    if (coinCount > 0) lastCycleBits.push(`${coinCount} coins`);
+    if (reservePct != null) lastCycleBits.push(`${reservePct}% liquid reserve`);
+    const lastCycleSub = lastCycleBits.length ? lastCycleBits.join(' · ') : 'Waiting for the first live cycle';
+    const lastCycleVal = cleanText(lt.engine_phase_label || (ps.working ? 'Running cycle' : 'Held calmly'));
+
+    const tokens = (app.audit && Array.isArray(app.audit.tokens)) ? app.audit.tokens : [];
+    const greenN = tokens.filter(t => t.consensus === 'GREEN').length;
+    const amberN = tokens.filter(t => t.consensus === 'AMBER').length;
+    const redN = tokens.filter(t => t.consensus === 'RED').length;
+    const shariahSub = tokens.length
+      ? `${greenN} compliant · ${amberN} review · ${redN} blocked`
+      : 'Halal rules enforced before every buy';
+
+    const isDone = (idx) => (step > 0 ? idx < step : idx < 4);
+    const isNow = (idx) => (step > 0 ? idx === step : idx === 4);
+    const steps = [
+      { idx: 1, name: 'Market & News', sub: newsSub },
+      { idx: 2, name: 'Shariah Gate', sub: shariahSub },
+      { idx: 3, name: 'Portfolio Engine', sub: ps.working ? 'Rebalancing toward target weights' : 'Target weights aligned' },
+      { idx: 4, name: 'On-device AI', sub: ps.aiSub },
+      { idx: 5, name: '1x Spot Action', sub: 'Spot-only · 1x · ready for next cycle' }
+    ];
+    const checkSvg = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 6.4l2.4 2.3 5-5"/></svg>';
+    const dotSvg = '<svg viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><circle cx="6" cy="6" r="2.4"/></svg>';
+    const stepsHtml = steps.map(s => {
+      const now = isNow(s.idx);
+      const done = !now && isDone(s.idx);
+      const cls = now ? 'is-now' : done ? 'is-done' : 'is-pending';
+      return `
+        <div class="tp-step ${cls}">
+          <span class="tp-step-num">0${s.idx}</span>
+          <div class="tp-step-main"><div class="tp-step-t">${esc(s.name)}</div><div class="tp-step-s">${esc(s.sub)}</div></div>
+          <span class="tp-step-ico" aria-hidden="true">${now ? dotSvg : done ? checkSvg : ''}</span>
+        </div>`;
+    }).join('');
+
+    telemetryPopover.el.classList.toggle('is-working', ps.key === 'working');
+    telemetryPopover.el.classList.toggle('is-watching', ps.key === 'watching');
 
     telemetryPopover.el.innerHTML = `
       <div class="tp-head">
         <div>
-          <div class="tp-title">Live Engine Heartbeat</div>
-          <div class="tp-sub">${esc(phaseDetail)}</div>
+          <div class="tp-title-row"><span class="tp-pulse-dot" aria-hidden="true"></span>Aras Pulse</div>
+          <div class="tp-sub">${esc(ps.key === 'ready' ? 'Heartbeat healthy · ' : 'Heartbeat active · ')}${esc(cycleDue ? `next cycle in ${fmtCountdown(lt.next_cycle_iso)}` : phaseDetail)}</div>
         </div>
-        <div class="chip-bar">
-          <span class="pill ${step > 0 ? 'pill-pos' : 'pill-neutral'}">${esc(phaseLbl)}</span>
-          <span class="pill ${aiPillCls}">AI: ${esc(aiLabel)}</span>
+        <span class="pill ${ps.working ? 'pill-info' : ps.watching ? 'pill-warn' : 'pill-pos'}">● ${esc(ps.explore ? 'Explore Mode' : ps.paused ? 'Paused' : 'Autonomous Active')}</span>
+      </div>
+      <div class="tp-ecg-banner" aria-hidden="true">
+        <svg viewBox="0 0 386 66" preserveAspectRatio="none">
+          <g class="tp-ecg-grid"><path d="M0 22H386M0 44H386" stroke-dasharray="2 5"/></g>
+          <path class="tp-ecg-base" d="M0 34 H36 L42 31 L48 38 L56 34 L68 34 L74 20 L80 54 L88 6 L96 58 L104 26 L112 36 L122 34 H146 L152 31 L158 38 L166 34 L178 34 L184 20 L190 54 L198 6 L206 58 L214 26 L222 36 L232 34 H256 L262 31 L268 38 L276 34 L288 34 L294 20 L300 54 L308 6 L316 58 L324 26 L332 36 L342 34 H386"/>
+          <path class="tp-ecg-trace" d="M0 34 H36 L42 31 L48 38 L56 34 L68 34 L74 20 L80 54 L88 6 L96 58 L104 26 L112 36 L122 34 H146 L152 31 L158 38 L166 34 L178 34 L184 20 L190 54 L198 6 L206 58 L214 26 L222 36 L232 34 H256 L262 31 L268 38 L276 34 L288 34 L294 20 L300 54 L308 6 L316 58 L324 26 L332 36 L342 34 H386"/>
+        </svg>
+        <span class="tp-ecg-cap"><i></i>${esc(accentLabel)}</span>
+        <span class="tp-ecg-dur">${traceDur}</span>
+      </div>
+      <div class="tp-status-grid">
+        <div class="tp-status-cell">
+          <span class="tp-status-k">On-device AI</span>
+          <span class="tp-status-v"><i></i>${esc(ps.word)}</span>
+          <span class="tp-status-s">${esc(ps.key === 'ready' ? 'Resting — wakes on schedule or risk alert' : ps.aiSub)}</span>
+        </div>
+        <div class="tp-status-cell">
+          <span class="tp-status-k">Last cycle</span>
+          <span class="tp-status-v">${esc(lastCycleVal)}</span>
+          <span class="tp-status-s">${esc(lastCycleSub)}</span>
         </div>
       </div>
-      <div class="tp-sched-grid">
-        ${schedCell('Next Balance Sync', lt.next_sync_iso, 'Ready')}
-        ${schedCell('Next Portfolio Check', lt.next_cycle_iso, 'Paused / Standby')}
-        ${schedCell('Next Evolution Audit', lt.next_jepa_evolve_iso, 'Scheduled')}
-        ${schedCell('Next Shariah Check', lt.next_shariah_iso, 'Daily')}
+      <div class="tp-sec-label">Next up</div>
+      <div class="tp-sched-row">
+        ${schedCell('Next cycle', cycleDue ? lt.next_cycle_iso : '', ps.explore ? 'Explore' : ps.paused ? 'Paused' : 'Standby', cycleDue)}
+        ${schedCell('Screening', screenIso, 'Scheduled')}
+        ${schedCell('News shield', newsIso, 'Stable')}
+        ${schedCell('Ledger sync', syncIso, 'Ready')}
       </div>
-      <div class="tp-trace-head">
-        <span>Recent Live Steps</span>
-        <span class="mono">${traces.length} logged</span>
-      </div>
-      <div class="tp-trace-list">${traceHtml}</div>
+      <div class="tp-sec-label">This cycle · 5-stage loop</div>
+      <div class="tp-steps">${stepsHtml}</div>
       <div class="tp-foot">
-        <span>Read-only live telemetry</span>
-        <span>${aiStatus === 'active' ? 'On-device AI working' : 'On-device AI sleeps when idle'}</span>
+        <span class="tp-foot-note">Aras rests between cycles to save battery — risk alerts wake it instantly.</span>
+        <button type="button" class="tp-foot-link" id="tpActivityLink">Activity &rarr;</button>
       </div>`;
+
+    telemetryPopover.el.querySelector('#tpActivityLink')?.addEventListener('click', () => {
+      closeTelemetryPopover(false);
+      switchPage('activity');
+    });
   }
 
   function openTelemetryPopover() {
@@ -8577,12 +9027,13 @@ html[data-theme="light"] .judge-card.fail {
     pop.className = 'telemetry-popover';
     pop.id = 'telemetryPopover';
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', 'Live Engine Heartbeat');
+    pop.setAttribute('aria-label', 'Aras Pulse details');
 
-    const popW = Math.min(410, Math.max(280, shellRect.width - 24));
+    const edgePad = shellRect.width < 480 ? 12 : 8;
+    const popW = Math.min(410, Math.max(280, shellRect.width - edgePad * 2));
     const rightOffset = Math.min(
-      Math.max(8, shellRect.right - btnRect.right),
-      Math.max(8, shellRect.width - popW - 8)
+      Math.max(edgePad, shellRect.right - btnRect.right),
+      Math.max(edgePad, shellRect.width - popW - edgePad)
     );
     pop.style.top = `${btnRect.bottom - shellRect.top + 8}px`;
     pop.style.right = `${rightOffset}px`;
@@ -8603,11 +9054,14 @@ html[data-theme="light"] .judge-card.fail {
   function buildOverviewPipelineHtml(lt, st) {
     const t = lt || getLiveTelemetry(st);
     const step = Number(t.active_pipeline_step || 0);
+    const ps = getArasPulseState(st);
     const ai = t.ai_activity || {};
     const aiStatus = String(ai.status || 'sleeping').toLowerCase();
     const aiSub = aiStatus === 'active'
-      ? cleanText(ai.active_task || 'Refreshing brief')
-      : aiStatus === 'standby' ? 'Ready locally' : 'Quiet Sleep';
+      ? cleanText(ai.active_task || 'Working on current cycle')
+      : ps.key === 'watching'
+        ? 'Watching market guards'
+        : 'Ready locally';
     const shield = t.news_shield || {};
     const newsSub = cleanText(shield.label || 'Calm · 0 shocks');
     const prof = (st && st.profile) || {};
@@ -8637,7 +9091,6 @@ html[data-theme="light"] .judge-card.fail {
           </span>
           <div class="chip-bar">
             ${countdownIso ? `<span class="live-kv-chip"><span>Schedule</span><strong class="mono" data-countdown-iso="${esc(countdownIso)}" data-countdown-prefix="${esc(countdownPrefix)}">${esc(countdownPrefix + fmtCountdown(countdownIso))}</strong></span>` : ''}
-            <span class="pill ${aiStatus === 'active' ? 'pill-info' : 'pill-neutral'}">On-Device AI: ${esc(cleanText(ai.status_label || 'Quiet Sleep'))}</span>
           </div>
         </div>
         <div class="live-pipe-grid" role="list" aria-label="Live market-to-decision stages">
@@ -8779,12 +9232,10 @@ html[data-theme="light"] .judge-card.fail {
     if (!slot || !app.state) return;
     const lt = getLiveTelemetry(app.state);
     const shield = lt.news_shield || {};
-    const ai = lt.ai_activity || {};
     const posture = String(shield.posture || 'calm').toLowerCase();
     const toneCls = posture === 'protective' ? 'tone-neg' : posture === 'caution' ? 'tone-warn' : '';
     const pillCls = posture === 'protective' ? 'pill-neg' : posture === 'caution' ? 'pill-warn' : 'pill-pos';
     const dotCls = posture === 'protective' ? 'is-neg' : posture === 'caution' ? 'is-warn' : 'is-pos';
-    const aiStatus = String(ai.status || 'sleeping').toLowerCase();
     const capPct = shield.exposure_cap_pct != null ? Number(shield.exposure_cap_pct) : null;
     const headline = cleanText(shield.top_headline || '');
 
@@ -8804,7 +9255,6 @@ html[data-theme="light"] .judge-card.fail {
           ${capPct != null && Number.isFinite(capPct) ? `<span class="live-kv-chip"><span>Exposure Cap</span><strong>${capPct.toFixed(0)}%</strong></span>` : '<span class="live-kv-chip"><span>Exposure Cap</span><strong>None</strong></span>'}
           <span class="live-kv-chip"><span>Scored</span><strong>${Number(shield.total_scored_count || 0)}</strong></span>
           ${shield.decays_at_iso ? `<span class="live-kv-chip"><span>Decays In</span><strong class="mono" data-countdown-iso="${esc(shield.decays_at_iso)}">${esc(fmtCountdown(shield.decays_at_iso))}</strong></span>` : ''}
-          <span class="pill ${aiStatus === 'active' ? 'pill-info' : 'pill-neutral'}">AI Triage: ${esc(cleanText(ai.status_label || 'Quiet Sleep'))}</span>
         </div>
       </div>`;
   }
@@ -8854,12 +9304,14 @@ html[data-theme="light"] .judge-card.fail {
     const slot = $('#accAiPowerSlot');
     if (!slot || !app.state) return;
     const lt = getLiveTelemetry(app.state);
+    const ps = getArasPulseState(app.state);
     const ai = lt.ai_activity || {};
-    const status = String(ai.status || 'sleeping').toLowerCase();
-    const isActive = status === 'active';
-    const pillCls = isActive ? 'pill-info' : status === 'standby' ? 'pill-pos' : 'pill-neutral';
-    const statusLbl = cleanText(ai.status_label || (isActive ? 'Active' : status === 'standby' ? 'Ready' : 'Quiet Sleep'));
-    const lastTask = cleanText(isActive ? (ai.active_task || 'Generating brief') : (ai.last_task || 'Sleeping quietly until needed'));
+    const isActive = ps.key === 'working';
+    const pillCls = ps.key === 'working' ? 'pill-info' : ps.key === 'watching' ? 'pill-warn' : 'pill-pos';
+    const statusLbl = ps.word;
+    const lastTask = cleanText(isActive
+      ? (ai.active_task || 'Working on the current cycle')
+      : (ai.last_task || (ps.key === 'watching' ? 'Watching market guards' : 'Ready locally, resting between cycles')));
     const lastTime = ai.last_active_iso ? fmtLocalTime(ai.last_active_iso) : 'Idle since launch';
     const wakes = Number(ai.total_wakes || 0);
     const durMs = Number(ai.last_duration_ms || 0);
@@ -8868,7 +9320,7 @@ html[data-theme="light"] .judge-card.fail {
     const memNote = rssMb > 0 ? `${Math.round(rssMb)} MB local memory` : 'Low idle footprint';
 
     slot.innerHTML = `
-      <div class="ai-power-card" aria-label="On-Device AI Power and Sleep Status">
+      <div class="ai-power-card" aria-label="Aras Pulse On-Device AI Power State">
         <div class="row-between">
           <div class="live-gate-title">
             <span class="hb-dot-wrap ${isActive ? 'is-pulsing' : ''}" aria-hidden="true"><span class="hb-dot ${isActive ? 'is-info' : 'is-pos'}"></span></span>
@@ -8876,7 +9328,7 @@ html[data-theme="light"] .judge-card.fail {
           </div>
           <span class="pill ${pillCls}">${esc(statusLbl)}</span>
         </div>
-        <div class="card-meta">${isActive ? 'Working privately on your device right now.' : 'Sleeps automatically when idle to save battery and RAM, waking only when a real brief or headline check needs it.'}</div>
+        <div class="card-meta">${isActive ? 'Working privately on your device right now.' : 'Rests between cycles to save battery and RAM, waking on schedule or when a risk alert needs it.'}</div>
         <div class="ai-power-grid">
           <div class="ai-power-cell">
             <span class="tp-sched-k">${isActive ? 'Current Task' : 'Last Activity'}</span>
