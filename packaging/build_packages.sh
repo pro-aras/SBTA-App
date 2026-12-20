@@ -314,10 +314,10 @@ cat > "${RAW_MANIFEST}" <<EOF
   "version": "${VERSION}",
   "published_at_iso": "${NOW_ISO}",
   "notes": [
-    "Added a private on-device decision journal that records each portfolio decision together with its real outcome, so SBTA can review and learn from its own experience",
-    "Added a read-only performance scorecard comparing the Aras AI's shadow suggestions with the actions actually chosen, visible only in the private ledger",
-    "Added shadow-only evaluation for calibrated market context and evolved strategy candidates so both can be measured alongside the live engine without changing your allocations, sizing, or protections",
-    "Strengthened fail-closed safeguards around strategy promotion and improved causal records for on-device learning"
+    "Redesigned Overview into a live intelligence hub: the AI heartbeat now sits beside Aras AI's current task, a rolling activity feed, and a ranked Candidate Radar, with compact collapsible cards that keep the screen calm and scannable",
+    "Added a dual-sleeve strategy: small calculated entries for fast-moving coins scaled to your equity alongside larger patient spot positions, guided by persistent coin-by-coin learning and a day-6 rule that only exits at net breakeven or profit after fees and spread while hard protective stops remain the only loss exit",
+    "Polished mobile and desktop usability with larger touch targets, compact paginated trade history, clearer Zakat and Testnet states, a clearer Performance report split, and plain-language labels across the app",
+    "Added an optimistic Forget with a 6-second Undo for Aras memory, plus a compact one-line IP change alert with copy, dismiss, and settings menu"
   ],
   "artifacts": [
     {
