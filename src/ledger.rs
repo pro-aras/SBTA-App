@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const TARGET_SCHEMA_VERSION: i32 = 15;
+pub const TARGET_SCHEMA_VERSION: i32 = 16;
 const RAW_CASH_ASSET_KEY: &str = "__CASH_USD__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -770,6 +770,10 @@ pub struct PositionMetaRow {
     pub sbta_managed_qty: f64,
     #[serde(default)]
     pub user_opted_in: bool,
+    /// Execution sleeve assigned to this managed slice (`core` = longer holds / larger tickets,
+    /// `fast` = fast-mover rotation / smaller tickets); empty = legacy adopted holding.
+    #[serde(default)]
+    pub sleeve: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -784,6 +788,79 @@ pub struct ExperienceLesson {
     pub skill_alpha_bps: i64,
     pub verdict: String,
     pub lesson: String,
+    #[serde(default)]
+    pub sleeve: String,
+    #[serde(default)]
+    pub tag: String,
+}
+
+/// Recency-weighted realized skill prior for one coin x sleeve (or fallback bucket).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoinSkillPrior {
+    pub samples: usize,
+    pub weighted_alpha_bps: f64,
+    pub win_rate: f64,
+    /// Bounded conviction score in [-1, 1] consumed by sleeve ranking & sizing.
+    pub score: f64,
+}
+
+/// Persistent learned coin priors derived from tagged `trade_experience` rows.
+#[derive(Debug, Clone, Default)]
+pub struct CoinLearningBook {
+    pub by_symbol_sleeve: HashMap<(String, String), CoinSkillPrior>,
+    pub by_symbol: HashMap<String, CoinSkillPrior>,
+    pub by_sleeve: HashMap<String, CoinSkillPrior>,
+}
+
+impl CoinLearningBook {
+    /// Uses symbol+sleeve prior when observed, else symbol-wide, else sleeve-wide, else neutral.
+    pub fn prior_for(&self, symbol: &str, sleeve: &str) -> CoinSkillPrior {
+        let sym = normalize_symbol(symbol);
+        let slv = sleeve.trim().to_ascii_lowercase();
+        self.by_symbol_sleeve
+            .get(&(sym.clone(), slv.clone()))
+            .or_else(|| self.by_symbol.get(&sym))
+            .cloned()
+            .or_else(|| self.by_sleeve.get(&slv).cloned())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoinPriorAccum {
+    weight_sum: f64,
+    alpha_weighted_sum: f64,
+    win_weighted_sum: f64,
+    samples: usize,
+}
+
+impl CoinPriorAccum {
+    fn add(&mut self, alpha_bps: f64, weight: f64) {
+        if !(alpha_bps.is_finite() && weight.is_finite() && weight > 0.0) {
+            return;
+        }
+        self.weight_sum += weight;
+        self.alpha_weighted_sum += alpha_bps * weight;
+        if alpha_bps > 0.0 {
+            self.win_weighted_sum += weight;
+        }
+        self.samples += 1;
+    }
+
+    fn finish(&self) -> CoinSkillPrior {
+        if self.weight_sum <= 1e-12 || self.samples == 0 {
+            return CoinSkillPrior::default();
+        }
+        let mean_alpha = self.alpha_weighted_sum / self.weight_sum;
+        let win_rate = (self.win_weighted_sum / self.weight_sum).clamp(0.0, 1.0);
+        let score = (mean_alpha / 120.0).tanh().clamp(-1.0, 1.0);
+        CoinSkillPrior {
+            samples: self.samples,
+            weighted_alpha_bps: mean_alpha,
+            win_rate,
+            score,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5409,7 +5486,7 @@ impl LedgerDb {
                 "SELECT symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
                         scaled_half, entry_btc_px, algo_family, news_regime,
                         next_move_if_up, next_move_if_down, opened_iso, updated_iso,
-                        sbta_managed_qty, user_opted_in
+                        sbta_managed_qty, user_opted_in, sleeve
                  FROM position_meta WHERE symbol = ?1",
                 params![sym],
                 |r| {
@@ -5429,6 +5506,7 @@ impl LedgerDb {
                         updated_iso: r.get(12)?,
                         sbta_managed_qty: r.get::<_, f64>(13).unwrap_or(0.0).max(0.0),
                         user_opted_in: r.get::<_, i64>(14).unwrap_or(0) != 0,
+                        sleeve: r.get::<_, String>(15).unwrap_or_default(),
                     })
                 },
             )
@@ -5453,8 +5531,8 @@ impl LedgerDb {
                     symbol, anchor_px_usd, peak_px_usd, stop_loss_bps, take_profit_bps,
                     scaled_half, entry_btc_px, algo_family, news_regime,
                     next_move_if_up, next_move_if_down, opened_iso, updated_iso,
-                    sbta_managed_qty, user_opted_in
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    sbta_managed_qty, user_opted_in, sleeve
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
                  ON CONFLICT(symbol) DO UPDATE SET
                     anchor_px_usd = excluded.anchor_px_usd,
                     peak_px_usd = excluded.peak_px_usd,
@@ -5469,7 +5547,8 @@ impl LedgerDb {
                     opened_iso = excluded.opened_iso,
                     updated_iso = excluded.updated_iso,
                     sbta_managed_qty = excluded.sbta_managed_qty,
-                    user_opted_in = excluded.user_opted_in",
+                    user_opted_in = excluded.user_opted_in,
+                    sleeve = excluded.sleeve",
                 params![
                     sym,
                     meta.anchor_px_usd,
@@ -5486,6 +5565,7 @@ impl LedgerDb {
                     meta.updated_iso,
                     managed_qty,
                     if meta.user_opted_in { 1_i64 } else { 0_i64 },
+                    meta.sleeve.trim().to_ascii_lowercase(),
                 ],
             )
             .map_err(|e| format!("upsert position_meta failed: {e}"))?;
@@ -5585,8 +5665,40 @@ impl LedgerDb {
         verdict: &str,
         lesson: &str,
     ) -> Result<(), String> {
+        self.insert_trade_experience_tagged(
+            symbol,
+            news_regime,
+            algo_family,
+            "",
+            "",
+            trade_net_bps,
+            btc_beta_bps,
+            skill_alpha_bps,
+            verdict,
+            lesson,
+        )
+    }
+
+    /// Tagged trade experience write used by the dual-sleeve hold policy so coin learning
+    /// persists which sleeve and which exit rule (`hard_stop`, `day6_profit`, etc.) produced it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_trade_experience_tagged(
+        &self,
+        symbol: &str,
+        news_regime: &str,
+        algo_family: &str,
+        sleeve: &str,
+        tag: &str,
+        trade_net_bps: i64,
+        btc_beta_bps: i64,
+        skill_alpha_bps: i64,
+        verdict: &str,
+        lesson: &str,
+    ) -> Result<(), String> {
         let sym = normalize_symbol(symbol);
         let now = Utc::now().to_rfc3339();
+        let sleeve_norm = sleeve.trim().to_ascii_lowercase();
+        let tag_norm = tag.trim().to_ascii_lowercase();
         let guard = self
             .conn
             .lock()
@@ -5595,8 +5707,9 @@ impl LedgerDb {
             .execute(
                 "INSERT INTO trade_experience(
                     ts_iso, symbol, news_regime, algo_family,
-                    trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson,
+                    sleeve, tag
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     now,
                     sym,
@@ -5606,7 +5719,9 @@ impl LedgerDb {
                     btc_beta_bps,
                     skill_alpha_bps,
                     verdict,
-                    lesson
+                    lesson,
+                    sleeve_norm,
+                    tag_norm
                 ],
             )
             .map_err(|e| format!("insert trade_experience failed: {e}"))?;
@@ -5621,7 +5736,8 @@ impl LedgerDb {
         let mut stmt = guard
             .prepare(
                 "SELECT id, ts_iso, symbol, news_regime, algo_family,
-                        trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson
+                        trade_net_bps, btc_beta_bps, skill_alpha_bps, verdict, lesson,
+                        sleeve, tag
                  FROM trade_experience ORDER BY id DESC LIMIT ?1",
             )
             .map_err(|e| format!("prepare trade_experience failed: {e}"))?;
@@ -5638,10 +5754,71 @@ impl LedgerDb {
                     skill_alpha_bps: r.get(7)?,
                     verdict: r.get(8)?,
                     lesson: r.get(9)?,
+                    sleeve: r.get::<_, String>(10).unwrap_or_default(),
+                    tag: r.get::<_, String>(11).unwrap_or_default(),
                 })
             })
             .map_err(|e| format!("query trade_experience failed: {e}"))?;
         Ok(rows.flatten().collect())
+    }
+
+    /// Builds recency-weighted per-coin / per-sleeve skill priors from persistent tagged
+    /// `trade_experience` rows (30-day decay constant; bounded score in [-1, 1]).
+    pub fn coin_learning_book(&self, max_rows: usize) -> Result<CoinLearningBook, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "ledger mutex poisoned".to_string())?;
+        let mut stmt = guard
+            .prepare(
+                "SELECT symbol, sleeve, skill_alpha_bps, ts_iso
+                 FROM trade_experience ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare coin_learning_book failed: {e}"))?;
+        let limit = max_rows.clamp(1, 1000) as i64;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                ))
+            })
+            .map_err(|e| format!("query coin_learning_book failed: {e}"))?;
+        let now = Utc::now();
+        let mut by_sym_sleeve: HashMap<(String, String), CoinPriorAccum> = HashMap::new();
+        let mut by_sym: HashMap<String, CoinPriorAccum> = HashMap::new();
+        let mut by_slv: HashMap<String, CoinPriorAccum> = HashMap::new();
+        for (row_idx, row) in rows.flatten().enumerate() {
+            let (symbol, sleeve, alpha_bps, ts_iso) = row;
+            let sym = normalize_symbol(&symbol);
+            let slv = sleeve.trim().to_ascii_lowercase();
+            let age_days = DateTime::parse_from_rfc3339(ts_iso.trim())
+                .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() as f64 / 86_400.0)
+                .ok()
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .unwrap_or(row_idx as f64);
+            // 30-day exponential decay, floor 0.02 so sparse history still informs gently.
+            let weight = (-age_days / 30.0).exp().clamp(0.02, 1.0);
+            let alpha = alpha_bps as f64;
+            by_sym_sleeve
+                .entry((sym.clone(), slv.clone()))
+                .or_default()
+                .add(alpha, weight);
+            by_sym.entry(sym).or_default().add(alpha, weight);
+            if !slv.is_empty() {
+                by_slv.entry(slv).or_default().add(alpha, weight);
+            }
+        }
+        Ok(CoinLearningBook {
+            by_symbol_sleeve: by_sym_sleeve
+                .iter()
+                .map(|(k, v)| (k.clone(), v.finish()))
+                .collect(),
+            by_symbol: by_sym.iter().map(|(k, v)| (k.clone(), v.finish())).collect(),
+            by_sleeve: by_slv.iter().map(|(k, v)| (k.clone(), v.finish())).collect(),
+        })
     }
 
     /// VALET signed-valence dual-polarity lesson retrieval for Aras AI prompts.
@@ -8215,6 +8392,44 @@ fn run_migrations(conn: &Connection, current_ver: i32) -> Result<(), String> {
         )
         .map_err(|e| format!("migration v14->v15 failed: {e}"))?;
     }
+    if current_ver < 16 {
+        let table_has_col = |table: &str, col_name: &str| -> bool {
+            conn.prepare(&format!("PRAGMA table_info({table})"))
+                .and_then(|mut s| {
+                    let names: Vec<String> = s
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .flatten()
+                        .collect();
+                    Ok(names.iter().any(|n| n == col_name))
+                })
+                .unwrap_or(false)
+        };
+        if !table_has_col("position_meta", "sleeve") {
+            conn.execute(
+                "ALTER TABLE position_meta ADD COLUMN sleeve TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("migration v15->v16 add position_meta.sleeve failed: {e}"))?;
+        }
+        if !table_has_col("trade_experience", "sleeve") {
+            conn.execute(
+                "ALTER TABLE trade_experience ADD COLUMN sleeve TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| {
+                format!("migration v15->v16 add trade_experience.sleeve failed: {e}")
+            })?;
+        }
+        if !table_has_col("trade_experience", "tag") {
+            conn.execute(
+                "ALTER TABLE trade_experience ADD COLUMN tag TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("migration v15->v16 add trade_experience.tag failed: {e}"))?;
+        }
+        conn.execute_batch("PRAGMA user_version = 16;")
+            .map_err(|e| format!("migration v15->v16 finalize failed: {e}"))?;
+    }
     Ok(())
 }
 
@@ -9791,7 +10006,7 @@ mod tests {
                 .map_err(|e| e.to_string())?;
         }
         let migrated = LedgerDb::open(&dir)?;
-        assert_eq!(migrated.schema_version()?, 15);
+        assert_eq!(migrated.schema_version()?, TARGET_SCHEMA_VERSION);
         let rows = migrated.list_life_log(10)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "legacy_decision");
@@ -9994,6 +10209,132 @@ mod tests {
             "zero limit clamps to one row like other bounded life-log queries"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn v15_to_v16_migration_adds_sleeve_and_tag_columns_idempotently() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_v15_v16_{}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("ledger.sqlite3");
+        {
+            let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+            conn.execute_batch(
+                "CREATE TABLE position_meta (symbol TEXT PRIMARY KEY, anchor_px_usd REAL NOT NULL);
+                 CREATE TABLE trade_experience (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL);
+                 INSERT INTO position_meta(symbol, anchor_px_usd) VALUES ('BTCUSDT', 60000.0);
+                 INSERT INTO trade_experience(symbol) VALUES ('BTCUSDT');
+                 PRAGMA user_version = 15;",
+            )
+            .map_err(|e| e.to_string())?;
+            run_migrations(&conn, 15)?;
+            // Idempotent guard: re-running v15->v16 must not fail on existing columns.
+            run_migrations(&conn, 15)?;
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(ver, 16);
+            let pm_cols: Vec<String> = conn
+                .prepare("PRAGMA table_info(position_meta)")
+                .map_err(|e| e.to_string())?
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            assert!(pm_cols.contains(&"sleeve".to_string()), "position_meta.sleeve missing");
+            let te_cols: Vec<String> = conn
+                .prepare("PRAGMA table_info(trade_experience)")
+                .map_err(|e| e.to_string())?
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            assert!(te_cols.contains(&"sleeve".to_string()), "trade_experience.sleeve missing");
+            assert!(te_cols.contains(&"tag".to_string()), "trade_experience.tag missing");
+            let sleeve: String = conn
+                .query_row("SELECT sleeve FROM position_meta WHERE symbol='BTCUSDT'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(sleeve, "");
+            let tag: String = conn
+                .query_row("SELECT tag FROM trade_experience WHERE symbol='BTCUSDT'", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(tag, "");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn coin_learning_book_tracks_sleeve_tags_recency_and_persists() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("sbta_coin_learning_{}", rand::random::<u64>()));
+        let db = LedgerDb::open(&dir)?;
+        db.insert_trade_experience_tagged(
+            "WINUSDT", "neutral_range", "aras_core_gen_4", "fast", "day6_profit",
+            120, 5, 115, "GENUINE_EDGE", "fast win",
+        )?;
+        db.insert_trade_experience_tagged(
+            "LOSEUSDT", "neutral_range", "aras_core_gen_4", "fast", "hard_stop",
+            -180, 0, -180, "STRATEGY_FLAW", "fast loss",
+        )?;
+        db.insert_trade_experience_tagged(
+            "WINUSDT", "neutral_range", "aras_core_gen_4", "core", "day6_breakeven",
+            65, 5, 60, "GENUINE_EDGE", "core breakeven+",
+        )?;
+        // Legacy untagged write remains compatible.
+        db.insert_trade_experience(
+            "OLDUSDT", "neutral_range", "aras_core_gen_3", 8, 0, 8, "MARKET_BETA_NOISE", "legacy",
+        )?;
+
+        let book = db.coin_learning_book(120)?;
+        let win_fast = book.prior_for("WINUSDT", "fast");
+        assert_eq!(win_fast.samples, 1);
+        assert!(win_fast.weighted_alpha_bps > 100.0);
+        assert!(win_fast.score > 0.5, "winning coin must carry positive prior: {win_fast:?}");
+        let lose_fast = book.prior_for("LOSEUSDT", "fast");
+        assert_eq!(lose_fast.samples, 1);
+        assert!(lose_fast.score < -0.7, "losing coin must carry negative prior: {lose_fast:?}");
+        let win_core = book.prior_for("WINUSDT", "core");
+        assert_eq!(win_core.samples, 1);
+        assert!((win_core.weighted_alpha_bps - 60.0).abs() < 1e-6);
+        // Symbol fallback aggregates both sleeves when exact sleeve has no rows.
+        let win_fallback = book.prior_for("WINUSDT", "unknown_sleeve");
+        assert_eq!(win_fallback.samples, 2);
+        // Sleeve fallback when symbol unseen.
+        let unknown_fast = book.prior_for("NEWUSDT", "fast");
+        assert_eq!(unknown_fast.samples, 2);
+
+        // Recency weighting: age the old fast win 150 days, add a fresh fast loss; prior flips negative.
+        {
+            let guard = db.conn.lock().map_err(|_| "poisoned".to_string())?;
+            let old_iso = (Utc::now() - Duration::days(150)).to_rfc3339();
+            guard
+                .execute(
+                    "UPDATE trade_experience SET ts_iso = ?1 WHERE symbol='WINUSDT' AND sleeve='fast'",
+                    params![old_iso],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        db.insert_trade_experience_tagged(
+            "WINUSDT", "neutral_range", "aras_core_gen_4", "fast", "hard_stop",
+            -200, 0, -200, "STRATEGY_FLAW", "fresh fast loss",
+        )?;
+        let book_after = db.coin_learning_book(120)?;
+        let win_fast_after = book_after.prior_for("WINUSDT", "fast");
+        assert_eq!(win_fast_after.samples, 2);
+        assert!(
+            win_fast_after.score < 0.0,
+            "fresh loss must outweigh 150-day-old win: {win_fast_after:?}"
+        );
+        let recent = db.recent_trade_experience(10)?;
+        let legacy = recent.iter().find(|r| r.symbol == "OLDUSDT").expect("legacy row");
+        assert!(legacy.sleeve.is_empty() && legacy.tag.is_empty());
+
+        drop(db);
+        let reopened = LedgerDb::open(&dir)?;
+        let persisted = reopened.coin_learning_book(120)?.prior_for("LOSEUSDT", "fast");
+        assert_eq!(persisted.samples, 1);
+        assert!(persisted.score < -0.7);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
