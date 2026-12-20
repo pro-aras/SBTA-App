@@ -16,7 +16,7 @@ use crate::algo_evo::{
     evolve_archive_on_bundles, CoinMarketBundle, DeterministicRng, EvolutionArchiveSummary,
     EvolutionConfig, EvolutionRunReport, MIN_REAL_BARS_FOR_WF,
 };
-use crate::aras_core::{ArasCoreAllocationDecision, HardRiskConstraints};
+use crate::aras_core::{ArasCoreAllocationDecision, ArasCoreSymbolDecision, HardRiskConstraints};
 use crate::autonomous::{
     calibrate_from_cycle_data, preview_calibration_from_cycle_data, read_synced_account_snapshot,
 };
@@ -38,8 +38,8 @@ use crate::jepa_core::{
     MarkovRegimeView, MultiScaleTrainSeries, ThreeActionScore, JEPA_NUM_REGIMES, JEPA_OBS_DIM,
 };
 use crate::ledger::{
-    ExperienceLesson, JepaEfferenceEpisodeRow, JepaEvolutionLogRow, LedgerDb, PositionMetaRow,
-    SyncOrigin,
+    CoinLearningBook, CoinSkillPrior, ExperienceLesson, JepaEfferenceEpisodeRow,
+    JepaEvolutionLogRow, LedgerDb, PositionMetaRow, SyncOrigin,
 };
 use crate::life_log::{
     chosen_three_action, outcome_event, receipt_event, ReceiptDraft, LIFE_LOG_RECEIPT_HORIZON_SEC,
@@ -61,6 +61,476 @@ use std::collections::{HashMap, HashSet};
 const MIN_TRADE_USD: f64 = 11.0;
 const MIN_UNWIND_USD: f64 = 5.0;
 const MAX_NEW_ENTRIES_PER_CYCLE: usize = 3;
+
+/// Dual-sleeve systematic portfolio split: fewer larger "core" hold tickets and more smaller
+/// "fast" mover tickets, with every non-stop exit gated by the approved day-6 net hold policy.
+pub const SLEEVE_FAST: &str = "fast";
+pub const SLEEVE_CORE: &str = "core";
+pub const HOLD_POLICY_MIN_HOLD_DAYS: f64 = 6.0;
+pub const HOLD_POLICY_MIN_HOLD_HOURS: f64 = HOLD_POLICY_MIN_HOLD_DAYS * 24.0;
+pub const CORE_SLEEVE_SLOTS: usize = 2;
+pub const FAST_SLEEVE_SLOTS: usize = 6;
+const FAST_SLEEVE_TARGET_FRAC: f64 = 0.015;
+const CORE_SLEEVE_TARGET_FRAC: f64 = 0.075;
+const DEFAULT_STOP_LOSS_BPS: i64 = 500;
+const DEFAULT_SPREAD_BPS: f64 = 10.0;
+
+/// Approved exit policy: day-6+ net (fees + spread) breakeven-or-profit conclusion, never a
+/// losing time-sell; the hard protective stop is the only per-position loss exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldPolicyAction {
+    Hold,
+    HardStop,
+    DaySixNetBreakevenOrProfit,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManagedExitDecision {
+    Hold { reason: String },
+    Sell {
+        tag: &'static str,
+        priority: u8,
+        rationale: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct SleeveBuyIntent {
+    pub symbol: String,
+    pub sleeve: &'static str,
+    pub score: f64,
+    pub pinned: bool,
+    pub prior: CoinSkillPrior,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone)]
+struct HoldSellPlan {
+    symbol: String,
+    rationale: String,
+    tag: String,
+    priority: u8,
+    spread_bps: f64,
+}
+
+pub fn normalize_sleeve(raw: &str) -> &'static str {
+    if raw.trim().eq_ignore_ascii_case(SLEEVE_FAST) {
+        SLEEVE_FAST
+    } else {
+        SLEEVE_CORE
+    }
+}
+
+pub fn effective_stop_loss_bps(stop_loss_bps: i64) -> i64 {
+    if stop_loss_bps > 0 {
+        stop_loss_bps.clamp(50, 5000)
+    } else {
+        DEFAULT_STOP_LOSS_BPS
+    }
+}
+
+pub fn hard_stop_price_usd(anchor_px_usd: f64, stop_loss_bps: i64) -> f64 {
+    if !(anchor_px_usd.is_finite() && anchor_px_usd > 0.0) {
+        return 0.0;
+    }
+    let bps = effective_stop_loss_bps(stop_loss_bps) as f64;
+    anchor_px_usd * (1.0 - bps / 10_000.0)
+}
+
+/// Net exit basis in bps after round-trip fees and the causal spread estimate.
+pub fn spot_net_exit_bps(anchor_px_usd: f64, cur_px_usd: f64, spread_bps: f64) -> Option<f64> {
+    if !(anchor_px_usd.is_finite()
+        && anchor_px_usd > 0.0
+        && cur_px_usd.is_finite()
+        && cur_px_usd > 0.0)
+    {
+        return None;
+    }
+    let spread = if spread_bps.is_finite() && spread_bps > 0.0 {
+        spread_bps
+    } else {
+        0.0
+    };
+    let gross_bps = (cur_px_usd / anchor_px_usd - 1.0) * 10_000.0;
+    Some(gross_bps - SPOT_ROUNDTRIP_FEE_BPS as f64 - spread)
+}
+
+pub fn evaluate_hold_policy(
+    anchor_px_usd: f64,
+    cur_px_usd: f64,
+    stop_loss_bps: i64,
+    spread_bps: f64,
+    held_hours: f64,
+) -> HoldPolicyAction {
+    if !(anchor_px_usd.is_finite()
+        && anchor_px_usd > 0.0
+        && cur_px_usd.is_finite()
+        && cur_px_usd > 0.0)
+    {
+        return HoldPolicyAction::Hold;
+    }
+    let stop_px = hard_stop_price_usd(anchor_px_usd, stop_loss_bps);
+    if stop_px > 0.0 && cur_px_usd <= stop_px + 1e-12 {
+        return HoldPolicyAction::HardStop;
+    }
+    let held = if held_hours.is_finite() && held_hours > 0.0 {
+        held_hours
+    } else {
+        0.0
+    };
+    if held >= HOLD_POLICY_MIN_HOLD_HOURS {
+        if let Some(net_bps) = spot_net_exit_bps(anchor_px_usd, cur_px_usd, spread_bps) {
+            if net_bps >= -1e-8 {
+                return HoldPolicyAction::DaySixNetBreakevenOrProfit;
+            }
+        }
+    }
+    HoldPolicyAction::Hold
+}
+
+pub fn held_hours_since_iso(opened_iso: &str, now: chrono::DateTime<Utc>) -> f64 {
+    chrono::DateTime::parse_from_rfc3339(opened_iso.trim())
+        .ok()
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() as f64 / 3600.0)
+        .filter(|h| h.is_finite() && *h >= 0.0)
+        .unwrap_or(0.0)
+}
+
+/// Pure managed-position exit gate used by Phase B. Blocks losing/early strategy exits while
+/// preserving the hard protective stop, portfolio hard risk stop, Shariah exit, and day-6+ net
+/// breakeven-or-profit conclusion.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_managed_holding_exit(
+    anchor_px_usd: f64,
+    cur_px_usd: f64,
+    stop_loss_bps: i64,
+    spread_bps: f64,
+    held_hours: f64,
+    allocator_wants_exit: bool,
+    hard_risk_stop: bool,
+    shariah_non_green: bool,
+) -> ManagedExitDecision {
+    let action = evaluate_hold_policy(
+        anchor_px_usd,
+        cur_px_usd,
+        stop_loss_bps,
+        spread_bps,
+        held_hours,
+    );
+    let net_bps = spot_net_exit_bps(anchor_px_usd, cur_px_usd, spread_bps).unwrap_or(-10_000.0);
+    let held_days = held_hours.max(0.0) / 24.0;
+    let stop_bps = effective_stop_loss_bps(stop_loss_bps);
+    let stop_px = hard_stop_price_usd(anchor_px_usd, stop_bps);
+    match action {
+        HoldPolicyAction::HardStop => ManagedExitDecision::Sell {
+            tag: "hard_stop",
+            priority: 0,
+            rationale: format!(
+                "Hard protective stop hit: ${cur_px_usd:.4} <= ${stop_px:.4} (anchor ${anchor_px_usd:.4}, stop {stop_bps} bps, net {net_bps:+.0} bps)."
+            ),
+        },
+        HoldPolicyAction::DaySixNetBreakevenOrProfit => {
+            let tag = if net_bps > 0.0 {
+                "day6_profit"
+            } else {
+                "day6_breakeven"
+            };
+            ManagedExitDecision::Sell {
+                tag,
+                priority: 2,
+                rationale: format!(
+                    "Day-6 net breakeven/profit conclusion: held {held_days:.1} days, net {net_bps:+.0} bps after {} bps fees + {:.1} bps spread.",
+                    SPOT_ROUNDTRIP_FEE_BPS,
+                    spread_bps.max(0.0)
+                ),
+            }
+        }
+        HoldPolicyAction::Hold => {
+            if hard_risk_stop {
+                ManagedExitDecision::Sell {
+                    tag: "risk_stop",
+                    priority: 1,
+                    rationale: format!(
+                        "Portfolio hard risk stop active — protecting capital (net {net_bps:+.0} bps)."
+                    ),
+                }
+            } else if shariah_non_green {
+                ManagedExitDecision::Sell {
+                    tag: "shariah_exit",
+                    priority: 3,
+                    rationale: format!("Shariah compliance filter exit (net {net_bps:+.0} bps)."),
+                }
+            } else if allocator_wants_exit {
+                ManagedExitDecision::Hold {
+                    reason: format!(
+                        "Hold policy: held {held_days:.1}/{HOLD_POLICY_MIN_HOLD_DAYS:.0} days, net {net_bps:+.0} bps after fees+spread — no loss/early exit; hard stop ${stop_px:.4} is the only loss exit."
+                    ),
+                }
+            } else {
+                ManagedExitDecision::Hold {
+                    reason: String::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Capital-scaled per-order target fraction: fast-mover sleeve uses small ~1.5% of equity
+/// tickets, core hold sleeve uses larger ~7.5% tickets, both clamped by exchange minimum ticket
+/// and the user/autonomous per-coin cap (zero hardcoded dollar tiers).
+pub fn sleeve_target_fraction(
+    equity_usd: f64,
+    min_order_usd: f64,
+    max_coin_pct_frac: f64,
+    sleeve: &str,
+) -> f64 {
+    if !(equity_usd.is_finite()
+        && equity_usd > 0.0
+        && min_order_usd.is_finite()
+        && min_order_usd > 0.0)
+    {
+        return 0.0;
+    }
+    let max_frac = if max_coin_pct_frac.is_finite() {
+        max_coin_pct_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if max_frac <= 0.0 {
+        return 0.0;
+    }
+    let min_frac = (min_order_usd / equity_usd).clamp(0.0, 1.0);
+    if min_frac > max_frac + 1e-12 {
+        return 0.0;
+    }
+    let raw = if normalize_sleeve(sleeve) == SLEEVE_FAST {
+        FAST_SLEEVE_TARGET_FRAC
+    } else {
+        CORE_SLEEVE_TARGET_FRAC
+    };
+    raw.max(min_frac).min(max_frac)
+}
+
+pub fn prior_size_factor(score: f64) -> f64 {
+    if !score.is_finite() {
+        return 1.0;
+    }
+    (1.0 + 0.35 * score.clamp(-1.0, 1.0)).clamp(0.65, 1.35)
+}
+
+pub fn merge_cost_basis(
+    prev_qty: f64,
+    prev_anchor_px_usd: f64,
+    add_qty: f64,
+    add_px_usd: f64,
+) -> f64 {
+    let q0 = if prev_qty.is_finite() && prev_qty > 0.0 {
+        prev_qty
+    } else {
+        0.0
+    };
+    let q1 = if add_qty.is_finite() && add_qty > 0.0 {
+        add_qty
+    } else {
+        0.0
+    };
+    if q1 <= 1e-12 {
+        return prev_anchor_px_usd;
+    }
+    if !(add_px_usd.is_finite() && add_px_usd > 0.0) {
+        return prev_anchor_px_usd;
+    }
+    if q0 <= 1e-12 || !(prev_anchor_px_usd.is_finite() && prev_anchor_px_usd > 0.0) {
+        return add_px_usd;
+    }
+    (q0 * prev_anchor_px_usd + q1 * add_px_usd) / (q0 + q1)
+}
+
+pub fn fast_candidate_score(
+    dec: &ArasCoreSymbolDecision,
+    q: &QuantSnapshot,
+    prior_score: f64,
+) -> Option<f64> {
+    if !(dec.q50_24h.is_finite() && q.atr_14_bps > 0) {
+        return None;
+    }
+    let cost_bps = SPOT_ROUNDTRIP_FEE_BPS as f64 + dec.spread_bps.max(0.0);
+    let edge_bps = dec.q50_24h * 10_000.0 - cost_bps;
+    if edge_bps <= 0.0 {
+        return None;
+    }
+    let fast_mom = q.mom_1h_bps as f64 + 0.5 * q.mom_15m_bps as f64;
+    let trend_4h = q.trend_4h_bps as f64;
+    if fast_mom <= 0.0 && trend_4h <= 0.0 {
+        return None;
+    }
+    if q.rsi_14 > 84.0 {
+        return None;
+    }
+    let mom_norm = ((fast_mom + 0.5 * trend_4h) / (q.atr_14_bps as f64 * 2.0)).clamp(-3.0, 3.0);
+    let edge_norm = (edge_bps / 50.0).clamp(-3.0, 6.0);
+    let score = 0.50 * mom_norm
+        + 0.30 * edge_norm
+        + 0.20 * dec.relative_strength_rank.clamp(-2.0, 2.0)
+        - 0.60 * dec.p_dd_24h.max(0.0)
+        + 0.25 * prior_score.clamp(-1.0, 1.0);
+    Some(score)
+}
+
+pub fn core_candidate_score(
+    dec: &ArasCoreSymbolDecision,
+    q: &QuantSnapshot,
+    prior_score: f64,
+) -> Option<f64> {
+    if !(dec.q50_24h.is_finite() && q.atr_14_bps > 0) {
+        return None;
+    }
+    let cost_bps = SPOT_ROUNDTRIP_FEE_BPS as f64 + dec.spread_bps.max(0.0);
+    let edge_bps = dec.q50_24h * 10_000.0 - cost_bps;
+    if edge_bps <= 0.0 {
+        return None;
+    }
+    if q.trend_1d_bps <= 0 || q.trend_4h_bps < -30 {
+        return None;
+    }
+    let trend_norm =
+        ((q.trend_1d_bps as f64 + 0.5 * q.trend_4h_bps as f64) / (q.atr_14_bps as f64 * 3.0))
+            .clamp(-3.0, 3.0);
+    let edge_norm = (edge_bps / 50.0).clamp(-3.0, 6.0);
+    let quality = (1.0 - (q.atr_14_bps as f64 / 500.0)).clamp(0.0, 1.0);
+    let score = 0.50 * trend_norm
+        + 0.30 * edge_norm
+        + 0.15 * dec.relative_strength_rank.clamp(-2.0, 2.0)
+        + 0.15 * quality
+        - 0.50 * dec.p_dd_24h.max(0.0)
+        + 0.25 * prior_score.clamp(-1.0, 1.0);
+    Some(score)
+}
+
+/// Selects fresh-entry buy intents split systematically into core (few large) and fast
+/// (more small) sleeves, honoring Aras Core positive-raw-target eligibility, exclusions, and
+/// learned coin priors. Returns pinned-first then score-descending intents.
+pub fn select_sleeve_intents(
+    decisions: &[ArasCoreSymbolDecision],
+    quants: &HashMap<String, QuantSnapshot>,
+    learning: &CoinLearningBook,
+    exclude: &HashSet<String>,
+    pinned: &HashSet<String>,
+    existing_core: usize,
+    existing_fast: usize,
+) -> Vec<SleeveBuyIntent> {
+    let rem_core = CORE_SLEEVE_SLOTS.saturating_sub(existing_core);
+    let rem_fast = FAST_SLEEVE_SLOTS.saturating_sub(existing_fast);
+    if rem_core == 0 && rem_fast == 0 {
+        return Vec::new();
+    }
+    let mut core_pool: Vec<SleeveBuyIntent> = Vec::new();
+    let mut fast_pool: Vec<SleeveBuyIntent> = Vec::new();
+    for dec in decisions {
+        let sym = dec.symbol.to_ascii_uppercase();
+        if exclude.contains(&sym) || dec.raw_target_weight <= 1e-9 {
+            continue;
+        }
+        if matches!(
+            dec.blocked_reason.as_deref(),
+            Some("aras_core_untrained")
+                | Some("warming_up_causal_features")
+                | Some("adverse_entry_spike_guard")
+                | Some("liquidity_spread_cap")
+                | Some("whipsaw_reentry_cooldown")
+                | Some("insufficient_q50_edge_over_cost")
+                | Some("min_hold_stability_guard")
+        ) {
+            continue;
+        }
+        let Some(q) = quants.get(&sym) else {
+            continue;
+        };
+        let is_pinned = pinned.contains(&sym);
+        let prior_core = learning.prior_for(&sym, SLEEVE_CORE);
+        if let Some(score) = core_candidate_score(dec, q, prior_core.score) {
+            core_pool.push(SleeveBuyIntent {
+                symbol: sym.clone(),
+                sleeve: SLEEVE_CORE,
+                score,
+                pinned: is_pinned,
+                prior: prior_core.clone(),
+                rationale: format!(
+                    "Core hold candidate: 24h q50 {:+.2}%, 1d trend {:+} bps, 4h {:+} bps, RS {:+.2}, dd hazard {:.0}%, learned prior {:+.2} ({})",
+                    dec.q50_24h * 100.0,
+                    q.trend_1d_bps,
+                    q.trend_4h_bps,
+                    dec.relative_strength_rank,
+                    dec.p_dd_24h * 100.0,
+                    prior_core.score,
+                    prior_core.samples
+                ),
+            });
+        }
+        let prior_fast = learning.prior_for(&sym, SLEEVE_FAST);
+        if let Some(score) = fast_candidate_score(dec, q, prior_fast.score) {
+            fast_pool.push(SleeveBuyIntent {
+                symbol: sym,
+                sleeve: SLEEVE_FAST,
+                score,
+                pinned: is_pinned,
+                prior: prior_fast.clone(),
+                rationale: format!(
+                    "Fast-mover candidate: 1h mom {:+} bps, 4h {:+} bps, ATR {} bps, 24h q50 {:+.2}%, learned prior {:+.2} ({})",
+                    q.mom_1h_bps,
+                    q.trend_4h_bps,
+                    q.atr_14_bps,
+                    dec.q50_24h * 100.0,
+                    prior_fast.score,
+                    prior_fast.samples
+                ),
+            });
+        }
+    }
+    let sort_pool = |pool: &mut Vec<SleeveBuyIntent>| {
+        pool.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.symbol.cmp(&b.symbol))
+        });
+    };
+    sort_pool(&mut core_pool);
+    sort_pool(&mut fast_pool);
+    let mut chosen: Vec<SleeveBuyIntent> = Vec::new();
+    let mut used: HashSet<String> = HashSet::new();
+    for intent in core_pool {
+        if chosen.len() >= rem_core {
+            break;
+        }
+        if used.insert(intent.symbol.clone()) {
+            chosen.push(intent);
+        }
+    }
+    for intent in fast_pool {
+        if chosen.iter().filter(|i| i.sleeve == SLEEVE_FAST).count() >= rem_fast {
+            break;
+        }
+        if used.insert(intent.symbol.clone()) {
+            chosen.push(intent);
+        }
+    }
+    chosen.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    chosen
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UnwindDustItem {
@@ -2235,21 +2705,107 @@ impl SpotEngine {
             // Auto-resolve any stale Shariah RED notifications whose holding was unwound, fell below dust, or flipped GREEN.
             let _ = ledger.reconcile_notification_lifecycles(usd_to_aed, crate::updater::APP_VERSION);
 
-            // Phase B: Execute unified Aras Core risk-reducing trims/exits on managed positions first.
-            let mut sell_trades: Vec<_> = aras_decision
-                .executable_trades
+            let now_dt = Utc::now();
+            let hard_risk_stop = daily_stop_hit || dd_pause_hit;
+            let mut meta_by_sym: HashMap<String, PositionMetaRow> = HashMap::new();
+            for pos in &all_live_positions {
+                let sym = pos.symbol.to_ascii_uppercase();
+                if let Ok(Some(m)) = ledger.get_position_meta(&sym) {
+                    meta_by_sym.insert(sym, m);
+                }
+            }
+            let decision_by_sym: HashMap<String, &ArasCoreSymbolDecision> = aras_decision
+                .decisions
                 .iter()
-                .filter(|d| d.trade_delta < -1e-6)
-                .cloned()
+                .map(|d| (d.symbol.to_ascii_uppercase(), d))
                 .collect();
-            sell_trades.sort_by(|a, b| {
-                a.trade_delta
-                    .partial_cmp(&b.trade_delta)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            let coin_learning = ledger.coin_learning_book(240).unwrap_or_default();
+
+            // Phase B (dual-sleeve hold policy): evaluate EVERY managed holding for the hard
+            // protective stop and the approved day-6+ net (fees + spread) breakeven-or-profit
+            // conclusion. Losing/early allocator trims & exits are blocked so the hard stop is
+            // the only per-position loss exit; underwater holds may exceed 6 days.
+            let mut sell_plans: Vec<HoldSellPlan> = Vec::new();
+            for pos in &all_live_positions {
+                let sym = pos.symbol.to_ascii_uppercase();
+                if pos.qty_sats <= 0 {
+                    continue;
+                }
+                let Some(meta) = meta_by_sym.get(&sym) else {
+                    continue;
+                };
+                if red_set.contains(&sym) || pos.halal_status.eq_ignore_ascii_case("RED") {
+                    continue;
+                }
+                if !should_manage_holding(profile.manage_existing_holdings, Some(meta)) {
+                    continue;
+                }
+                let free_qty = (pos.qty_sats as f64) / 100_000_000.0;
+                let sellable_qty =
+                    capped_sellable_qty(free_qty, profile.manage_existing_holdings, Some(meta));
+                if sellable_qty <= 1e-10 {
+                    continue;
+                }
+                let cur_px = ticker_map
+                    .get(&sym)
+                    .map(|x| x.0)
+                    .filter(|p| *p > 0.0)
+                    .unwrap_or_else(|| {
+                        (pos.market_price_subfils.max(0) as f64) / (usd_to_aed * 10_000.0)
+                    });
+                if cur_px <= 0.0 {
+                    continue;
+                }
+                let dec_opt = decision_by_sym.get(&sym);
+                let spread_bps = dec_opt
+                    .map(|d| d.spread_bps)
+                    .unwrap_or(DEFAULT_SPREAD_BPS)
+                    .max(0.0);
+                let held_hours = held_hours_since_iso(&meta.opened_iso, now_dt);
+                let allocator_wants_exit = dec_opt
+                    .map(|d| d.trade_delta < -1e-6)
+                    .unwrap_or(false);
+                let non_green = !shariah_green_map.get(&sym).copied().unwrap_or(true);
+                let decision = decide_managed_holding_exit(
+                    meta.anchor_px_usd,
+                    cur_px,
+                    meta.stop_loss_bps,
+                    spread_bps,
+                    held_hours,
+                    allocator_wants_exit,
+                    hard_risk_stop,
+                    non_green,
+                );
+                match decision {
+                    ManagedExitDecision::Sell {
+                        tag,
+                        priority,
+                        rationale,
+                    } => {
+                        sell_plans.push(HoldSellPlan {
+                            symbol: sym,
+                            rationale,
+                            tag: tag.to_string(),
+                            priority,
+                            spread_bps,
+                        });
+                    }
+                    ManagedExitDecision::Hold { reason } => {
+                        if !reason.is_empty() {
+                            cycle_blocks.insert(sym, reason);
+                        }
+                    }
+                }
+            }
+            // Hard stops first, then portfolio risk stops, day-6 conclusions, and compliance exits.
+            sell_plans.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.symbol.cmp(&b.symbol))
             });
 
-            for dec in sell_trades {
-                let sym = dec.symbol.to_ascii_uppercase();
+            for plan in sell_plans {
+                let sym = plan.symbol.to_ascii_uppercase();
                 if red_set.contains(&sym) {
                     continue;
                 }
@@ -2270,34 +2826,30 @@ impl SpotEngine {
                 if free_qty <= 0.0 || cur_px <= 0.0 {
                     continue;
                 }
-
                 // P0-2 hands-off invariant: strictly enforce managed eligibility and capped_sellable_qty.
                 let meta_opt = ledger.get_position_meta(&sym).ok().flatten();
-                if !should_manage_holding(profile.manage_existing_holdings, meta_opt.as_ref()) {
+                let Some(meta) = meta_opt else {
+                    continue;
+                };
+                if !should_manage_holding(profile.manage_existing_holdings, Some(&meta)) {
                     continue;
                 }
                 let sellable_qty =
-                    capped_sellable_qty(free_qty, profile.manage_existing_holdings, meta_opt.as_ref());
+                    capped_sellable_qty(free_qty, profile.manage_existing_holdings, Some(&meta));
                 if sellable_qty <= 1e-10 {
                     continue;
                 }
-
-                let desired_sell_qty = if dec.executable_weight <= 1e-6 {
-                    sellable_qty
-                } else {
-                    ((-dec.trade_delta) * total_eq_usd / cur_px).min(sellable_qty)
-                };
-                if desired_sell_qty * cur_px < MIN_TRADE_USD {
+                let exec_sell_qty = sellable_qty;
+                if exec_sell_qty * cur_px < MIN_TRADE_USD {
+                    cycle_blocks.insert(
+                        sym.clone(),
+                        format!(
+                            "Hold policy exit cash value ${:.2} is below ${MIN_TRADE_USD:.0} minimum; retained.",
+                            exec_sell_qty * cur_px
+                        ),
+                    );
                     continue;
                 }
-
-                let is_full_exit = (sellable_qty - desired_sell_qty) * cur_px < MIN_TRADE_USD
-                    || dec.executable_weight <= 1e-6;
-                let exec_sell_qty = if is_full_exit {
-                    sellable_qty
-                } else {
-                    desired_sell_qty
-                };
 
                 let cid = generate_client_order_id();
                 match place_spot_order(
@@ -2328,58 +2880,76 @@ impl SpotEngine {
                             rec.fee_quote_usd,
                             fill_px,
                             usd_to_aed,
-                            &format!("{} (Order #{})", dec.rationale, rec.order_id),
+                            &format!("{} (Order #{})", plan.rationale, rec.order_id),
                         );
 
-                        if let Some(mut meta) = meta_opt {
-                            let gross_bps = if meta.anchor_px_usd > 0.0 {
-                                (((fill_px - meta.anchor_px_usd) / meta.anchor_px_usd) * 10_000.0)
-                                    .round() as i64
-                            } else {
-                                0
-                            };
-                            let realized_net_bps = gross_bps - SPOT_ROUNDTRIP_FEE_BPS;
-                            let btc_beta_bps = if meta.entry_btc_px > 0.0 && btc_px > 0.0 {
-                                (((btc_px - meta.entry_btc_px) / meta.entry_btc_px) * 10_000.0)
-                                    .round() as i64
-                            } else {
-                                0
-                            };
-                            let remaining_managed =
-                                (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
-                            if remaining_managed <= 1e-10 {
-                                let _ = ledger.delete_position_meta(&sym);
-                            } else {
-                                meta.sbta_managed_qty = remaining_managed;
-                                meta.updated_iso = now_iso.clone();
-                                let _ = ledger.upsert_position_meta(&meta);
-                            }
-                            if is_full_exit {
-                                let (alpha_bps, verdict) =
-                                    compute_skill_alpha_bps(realized_net_bps, btc_beta_bps);
-                                let lesson = format!(
-                                    "Aras Core Gen {} exited {} ({:+} bps net vs {:+} bps BTC).",
-                                    aras_decision.generation, sym, realized_net_bps, btc_beta_bps
-                                );
-                                let _ = ledger.insert_trade_experience(
-                                    &sym,
-                                    aras_decision.predicted_regime.label(),
-                                    &format!("aras_core_gen_{}", aras_decision.generation),
-                                    realized_net_bps,
-                                    btc_beta_bps,
-                                    alpha_bps,
-                                    verdict,
-                                    &lesson,
-                                );
-                            }
+                        let gross_bps = if meta.anchor_px_usd > 0.0 {
+                            (((fill_px - meta.anchor_px_usd) / meta.anchor_px_usd) * 10_000.0)
+                                .round() as i64
+                        } else {
+                            0
+                        };
+                        let realized_net_bps = spot_net_exit_bps(
+                            meta.anchor_px_usd,
+                            fill_px,
+                            plan.spread_bps,
+                        )
+                        .map(|v| v.round() as i64)
+                        .unwrap_or(gross_bps - SPOT_ROUNDTRIP_FEE_BPS);
+                        let btc_beta_bps = if meta.entry_btc_px > 0.0 && btc_px > 0.0 {
+                            (((btc_px - meta.entry_btc_px) / meta.entry_btc_px) * 10_000.0).round()
+                                as i64
+                        } else {
+                            0
+                        };
+                        let sleeve = normalize_sleeve(&meta.sleeve);
+                        let remaining_managed =
+                            (meta.sbta_managed_qty - rec.executed_qty).max(0.0);
+                        let full_exit = remaining_managed <= 1e-10 || free_qty <= rec.executed_qty + 1e-10;
+                        if full_exit {
+                            let _ = ledger.delete_position_meta(&sym);
+                            meta_by_sym.remove(&sym);
+                        } else {
+                            let mut updated = meta.clone();
+                            updated.sbta_managed_qty = remaining_managed;
+                            updated.updated_iso = now_iso.clone();
+                            let _ = ledger.upsert_position_meta(&updated);
+                            meta_by_sym.insert(sym.clone(), updated);
                         }
-
-                        if is_full_exit {
+                        if full_exit {
+                            let (alpha_bps, verdict) =
+                                compute_skill_alpha_bps(realized_net_bps, btc_beta_bps);
+                            let lesson = format!(
+                                "Aras Core Gen {} [{} sleeve] exited {} via {} ({:+} bps net vs {:+} bps BTC).",
+                                aras_decision.generation,
+                                sleeve,
+                                sym,
+                                plan.tag,
+                                realized_net_bps,
+                                btc_beta_bps
+                            );
+                            let _ = ledger.insert_trade_experience_tagged(
+                                &sym,
+                                aras_decision.predicted_regime.label(),
+                                &format!("aras_core_gen_{}", aras_decision.generation),
+                                sleeve,
+                                &plan.tag,
+                                realized_net_bps,
+                                btc_beta_bps,
+                                alpha_bps,
+                                verdict,
+                                &lesson,
+                            );
                             exited_this_cycle.insert(sym.clone());
+                            let cooldown_secs = if sleeve == SLEEVE_FAST {
+                                3600
+                            } else {
+                                3 * 3600
+                            };
                             let _ = ledger.set_symbol_cooldown(
                                 &sym,
-                                3 * 3600,
-                                "Aras Core target reduction exit",
+                                cooldown_secs,
+                                &format!("Dual-sleeve {sleeve} exit: {}", plan.tag),
                             );
                         } else {
                             let _ = ledger.set_symbol_cooldown(
@@ -2388,8 +2958,8 @@ impl SpotEngine {
                                 "Aras Core target weight trim",
                             );
                         }
-                        let action_code = if is_full_exit { "SPOT_SELL" } else { "SPOT_TRIM" };
-                        let headline = if is_full_exit {
+                        let action_code = if full_exit { "SPOT_SELL" } else { "SPOT_TRIM" };
+                        let headline = if full_exit {
                             format!("Spot Sell {}", sym)
                         } else {
                             format!("Spot Trim {}", sym)
@@ -2399,10 +2969,16 @@ impl SpotEngine {
                             action_code,
                             &profile.account_environment,
                             &headline,
-                            &dec.rationale,
+                            &plan.rationale,
                             &format!(
-                                "Filled {:.6} {} at ${:.4} via Aras Core Gen {} target allocation.",
-                                rec.executed_qty, sym, fill_px, aras_decision.generation
+                                "Filled {:.6} {} at ${:.4} via Aras Core Gen {} [{} sleeve, {}] ({:+} bps net after fees+spread).",
+                                rec.executed_qty,
+                                sym,
+                                fill_px,
+                                aras_decision.generation,
+                                sleeve,
+                                plan.tag,
+                                realized_net_bps
                             ),
                             &format!(
                                 "Portfolio target exposure set to {:.1}% (crash risk {:.0}%).",
@@ -2420,7 +2996,7 @@ impl SpotEngine {
                             "VETOED",
                             &profile.account_environment,
                             &format!("Spot Sell {} Returned Zero Fill", sym),
-                            &dec.rationale,
+                            &plan.rationale,
                             &format!("Exchange returned zero executed quantity for order {cid}."),
                             "Position retained; balances will reconcile on next sync.",
                             "No duplicate retry submitted.",
@@ -2448,33 +3024,81 @@ impl SpotEngine {
                 }
             }
 
-            // Phase C: Execute unified Aras Core target-increasing buys respecting all P0 hard filters.
+
+            // Phase C (dual-sleeve systematic entries): each cycle ranks eligible Aras Core
+            // candidates into core (few large hold tickets) vs fast (more small mover tickets),
+            // sizing by capital, exposure governor, and learned coin priors.
             if !daily_stop_hit && !dd_pause_hit {
-                let mut buy_trades: Vec<_> = aras_decision
-                    .executable_trades
-                    .iter()
-                    .filter(|d| d.trade_delta > 1e-6)
-                    .cloned()
-                    .collect();
-                buy_trades.sort_by(|a, b| {
-                    let pa = pinned_set.contains(&a.symbol);
-                    let pb = pinned_set.contains(&b.symbol);
-                    pb.cmp(&pa).then_with(|| {
-                        b.trade_delta
-                            .partial_cmp(&a.trade_delta)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                });
+                let mut existing_core = 0usize;
+                let mut existing_fast = 0usize;
+                for (sym, m) in &meta_by_sym {
+                    if exited_this_cycle.contains(sym) {
+                        continue;
+                    }
+                    if !should_manage_holding(profile.manage_existing_holdings, Some(m)) {
+                        continue;
+                    }
+                    if m.sbta_managed_qty <= 1e-10 {
+                        continue;
+                    }
+                    let held_now = pos_lookup
+                        .get(sym)
+                        .map(|p| p.qty_sats > 0)
+                        .unwrap_or(false);
+                    if !held_now {
+                        continue;
+                    }
+                    if m.sleeve.trim().eq_ignore_ascii_case(SLEEVE_FAST) {
+                        existing_fast += 1;
+                    } else {
+                        existing_core += 1;
+                    }
+                }
+                let mut sleeve_exclude: HashSet<String> = HashSet::new();
+                for (sym, pos) in &pos_lookup {
+                    if pos.qty_sats > 0 {
+                        sleeve_exclude.insert(sym.to_ascii_uppercase());
+                    }
+                }
+                for sym in &exited_this_cycle {
+                    sleeve_exclude.insert(sym.to_ascii_uppercase());
+                }
+                for sym in &red_set {
+                    sleeve_exclude.insert(sym.to_ascii_uppercase());
+                }
+                for sym in &excluded_set {
+                    sleeve_exclude.insert(sym.to_ascii_uppercase());
+                }
+                for dec in &aras_decision.decisions {
+                    let su = dec.symbol.to_ascii_uppercase();
+                    if !green_set.contains(&su) {
+                        sleeve_exclude.insert(su);
+                    }
+                }
+                for sym in ledger.list_active_cooldown_symbols(now_dt) {
+                    sleeve_exclude.insert(sym.to_ascii_uppercase());
+                }
+                let buy_intents = select_sleeve_intents(
+                    &aras_decision.decisions,
+                    &snap_lookup,
+                    &coin_learning,
+                    &sleeve_exclude,
+                    &pinned_set,
+                    existing_core,
+                    existing_fast,
+                );
 
                 let mut new_entries_placed = 0usize;
-                for dec in buy_trades {
+                for intent in buy_intents {
                     if new_entries_placed >= MAX_NEW_ENTRIES_PER_CYCLE {
                         break;
                     }
-                    let sym = dec.symbol.to_ascii_uppercase();
+                    let sym = intent.symbol.to_ascii_uppercase();
                     if red_set.contains(&sym) {
-                        cycle_blocks
-                            .insert(sym.clone(), "Shariah RED veto (non-compliant)".to_string());
+                        cycle_blocks.insert(
+                            sym.clone(),
+                            "Shariah RED veto (non-compliant)".to_string(),
+                        );
                         continue;
                     }
                     if excluded_set.contains(&sym) {
@@ -2493,7 +3117,7 @@ impl SpotEngine {
                             .insert(sym.clone(), "Exited earlier in this cycle".to_string());
                         continue;
                     }
-                    if ledger.is_symbol_on_cooldown(&sym, Utc::now()) {
+                    if ledger.is_symbol_on_cooldown(&sym, now_dt) {
                         cycle_blocks
                             .insert(sym.clone(), "Active post-exit cooldown".to_string());
                         continue;
@@ -2529,30 +3153,69 @@ impl SpotEngine {
                         continue;
                     }
 
+                    // Capital-aware sleeve ticket scaled by equity, exposure governor, and learned prior.
+                    let equity_frac = sleeve_target_fraction(
+                        total_eq_usd,
+                        MIN_TRADE_USD,
+                        active_max_coin_pct / 100.0,
+                        intent.sleeve,
+                    );
+                    if equity_frac <= 0.0 {
+                        cycle_blocks.insert(
+                            sym.clone(),
+                            format!(
+                                "{} sleeve target ${:.0} below exchange minimum/coin cap on ${:.0} equity",
+                                intent.sleeve,
+                                total_eq_usd * 0.015,
+                                total_eq_usd
+                            ),
+                        );
+                        continue;
+                    }
+                    let prior_factor = prior_size_factor(intent.prior.score);
+                    let desired_usd = total_eq_usd
+                        * equity_frac
+                        * aras_decision.exposure_governor.clamp(0.0, 1.0)
+                        * prior_factor;
+
                     // Enforce total per-coin ceiling (including pre-existing holdings) and reserve cash floor.
                     let already_held_usd = held_usd_map.get(&sym).copied().unwrap_or(0.0);
                     let max_coin_usd = total_eq_usd * (active_max_coin_pct / 100.0);
                     let room_usd = (max_coin_usd - already_held_usd).max(0.0);
-                    let desired_usd = (dec.trade_delta * total_eq_usd).min(room_usd);
                     let reserve_min_usd =
                         total_eq_usd * (active_reserve_floor_pct.clamp(0.0, 90.0) / 100.0);
                     let spendable = (free_cash_usd - reserve_min_usd).max(0.0);
-                    let notional = ((desired_usd.min(spendable)) * 100.0).round() / 100.0;
+                    let notional =
+                        ((desired_usd.min(room_usd).min(spendable)) * 100.0).round() / 100.0;
 
                     if notional < MIN_TRADE_USD {
                         cycle_blocks.insert(
                             sym.clone(),
                             format!(
-                                "Cash reserve or coin cap leaves ${notional:.2} available (< ${MIN_TRADE_USD:.0} minimum)"
+                                "{} sleeve order ${notional:.2} below ${MIN_TRADE_USD:.0} minimum / cash & cap room",
+                                intent.sleeve
                             ),
                         );
                         continue;
                     }
 
                     let atr_bps = snap_opt.map(|s| s.atr_14_bps).unwrap_or(180);
-                    let sl_bps = (atr_bps * 2).clamp(150, 600);
-                    let tp_bps = (sl_bps * 2).clamp(300, 1400);
-
+                    let (sl_bps, tp_bps) = if intent.sleeve == SLEEVE_FAST {
+                        let sl = (atr_bps * 3 / 2).clamp(120, 450);
+                        (sl, (sl * 2).clamp(240, 900))
+                    } else {
+                        let sl = (atr_bps * 2).clamp(150, 600);
+                        (sl, (sl * 2).clamp(300, 1400))
+                    };
+                    let rationale = format!(
+                        "{} sleeve (score {:+.2}, learned prior {:+.2} from {} trades, size factor {:.2}): {}",
+                        intent.sleeve,
+                        intent.score,
+                        intent.prior.score,
+                        intent.prior.samples,
+                        prior_factor,
+                        intent.rationale
+                    );
                     let cid = generate_client_order_id();
                     match place_spot_order(
                         &ak,
@@ -2576,7 +3239,18 @@ impl SpotEngine {
                             } else {
                                 cur_px
                             };
-                            let prev_meta = ledger.get_position_meta(&sym).ok().flatten();
+                            let prev_live = pos_lookup
+                                .get(&sym)
+                                .map(|p| p.qty_sats > 0)
+                                .unwrap_or(false);
+                            let prev_meta = if prev_live {
+                                meta_by_sym
+                                    .get(&sym)
+                                    .cloned()
+                                    .or_else(|| ledger.get_position_meta(&sym).ok().flatten())
+                            } else {
+                                None
+                            };
                             let prev_managed = prev_meta
                                 .as_ref()
                                 .map(|m| m.sbta_managed_qty.max(0.0))
@@ -2585,6 +3259,32 @@ impl SpotEngine {
                                 .as_ref()
                                 .map(|m| m.user_opted_in)
                                 .unwrap_or(false);
+                            let new_managed = prev_managed + rec.net_base_qty;
+                            let anchor_px = prev_meta
+                                .as_ref()
+                                .map(|m| {
+                                    merge_cost_basis(
+                                        prev_managed,
+                                        m.anchor_px_usd,
+                                        rec.net_base_qty,
+                                        fill_px,
+                                    )
+                                })
+                                .unwrap_or(fill_px);
+                            let peak_px = prev_meta
+                                .as_ref()
+                                .map(|m| m.peak_px_usd.max(fill_px))
+                                .unwrap_or(fill_px);
+                            let opened_iso = prev_meta
+                                .as_ref()
+                                .map(|m| m.opened_iso.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| now_iso.clone());
+                            let sleeve_saved = prev_meta
+                                .as_ref()
+                                .map(|m| m.sleeve.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| intent.sleeve.to_string());
                             let _ = ledger.record_executed_spot_buy(
                                 &sym,
                                 rec.net_base_qty,
@@ -2594,12 +3294,23 @@ impl SpotEngine {
                                 usd_to_aed,
                                 sl_bps,
                                 tp_bps,
-                                &format!("{} (Order #{})", dec.rationale, rec.order_id),
+                                &format!("{} (Order #{})", rationale, rec.order_id),
                             );
-                            let _ = ledger.upsert_position_meta(&PositionMetaRow {
+                            let next_up = if intent.sleeve == SLEEVE_FAST {
+                                "Rotate to the next eligible fast-mover candidate on day-6 net breakeven/profit or hard stop."
+                                    .to_string()
+                            } else {
+                                "Hold toward the day-6 net breakeven/profit conclusion; hard stop protects capital."
+                                    .to_string()
+                            };
+                            let next_down = format!(
+                                "Hard protective stop at -{} bps. Never time-sell at a loss; underwater positions may exceed 6 days.",
+                                sl_bps
+                            );
+                            let meta_row = PositionMetaRow {
                                 symbol: sym.clone(),
-                                anchor_px_usd: fill_px,
-                                peak_px_usd: fill_px,
+                                anchor_px_usd: anchor_px,
+                                peak_px_usd: peak_px,
                                 stop_loss_bps: sl_bps,
                                 take_profit_bps: tp_bps,
                                 scaled_half: false,
@@ -2609,35 +3320,39 @@ impl SpotEngine {
                                     .get(&sym)
                                     .map(|n| n.news_type.clone())
                                     .unwrap_or_else(|| "neutral_range".to_string()),
-                                next_move_if_up: "Rebalance smoothly along Aras Core target weights."
-                                    .to_string(),
-                                next_move_if_down:
-                                    "Reduce exposure automatically if market crash risk rises."
-                                        .to_string(),
-                                opened_iso: now_iso.clone(),
+                                next_move_if_up: next_up,
+                                next_move_if_down: next_down,
+                                opened_iso,
                                 updated_iso: now_iso.clone(),
-                                sbta_managed_qty: prev_managed + rec.net_base_qty,
+                                sbta_managed_qty: new_managed,
                                 user_opted_in: prev_opted_in,
-                            });
+                                sleeve: sleeve_saved,
+                            };
+                            let _ = ledger.upsert_position_meta(&meta_row);
+                            meta_by_sym.insert(sym.clone(), meta_row);
                             let _ = ledger.record_decision(
                                 &sym,
                                 "SPOT_BUY",
                                 &profile.account_environment,
-                                &format!("Spot Buy {}", sym),
-                                &dec.rationale,
+                                &format!("Spot Buy {} ({})", sym, intent.sleeve),
+                                &rationale,
                                 &format!(
-                                    "Filled {:.6} {} at ${:.4} (${:.2} notional) under Aras Core Gen {}.",
+                                    "Filled {:.6} {} at ${:.4} (${:.2} notional) under Aras Core Gen {} [{} sleeve].",
                                     rec.net_base_qty,
                                     sym,
                                     fill_px,
                                     rec.net_quote_qty,
-                                    aras_decision.generation
+                                    aras_decision.generation,
+                                    intent.sleeve
                                 ),
                                 &format!(
-                                    "Target weight {:.1}%, exposure governor {:.1}%, cash floor {:.1}%.",
-                                    dec.executable_weight * 100.0,
+                                    "Target sleeve ticket ${:.2} ({:.2}% of equity), exposure governor {:.1}%, coin ceiling {:.1}%, cash floor {:.1}%, hard stop -{} bps.",
+                                    desired_usd,
+                                    equity_frac * 100.0,
                                     aras_decision.exposure_governor * 100.0,
-                                    active_reserve_floor_pct
+                                    active_max_coin_pct,
+                                    active_reserve_floor_pct,
+                                    sl_bps
                                 ),
                                 "1x Halal Spot verified via live Shariah screening.",
                                 "HALAL_PASS",
@@ -2650,7 +3365,7 @@ impl SpotEngine {
                                 "VETOED",
                                 &profile.account_environment,
                                 &format!("Spot Buy {} Returned Zero Fill", sym),
-                                &dec.rationale,
+                                &rationale,
                                 &format!("Exchange returned zero base quantity for order {cid}."),
                                 "No duplicate buy submitted; balances will reconcile on next sync.",
                                 "1x Spot only; zero leverage.",
@@ -3683,6 +4398,7 @@ mod tests {
                 updated_iso: Utc::now().to_rfc3339(),
                 sbta_managed_qty: 0.25,
                 user_opted_in: false,
+                sleeve: "core".into(),
             })
             .expect("upsert meta");
         let btc_meta = ledger.get_position_meta("BTCUSDT").expect("meta");
@@ -3930,5 +4646,313 @@ mod tests {
         );
         assert!(news_dec.exposure_governor <= base_dec.exposure_governor + 1e-9);
         assert!(news_dec.cash_weight >= 0.65 - 1e-9);
+    }
+
+    #[test]
+    fn hold_policy_day6_is_net_after_fees_and_spread_and_hard_stop_only_loss_exit() {
+        // Day-6 net breakeven requires gross >= 20 bps fees + 10 bps spread = 30 bps.
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.30, 500, 10.0, 6.0 * 24.0),
+            HoldPolicyAction::DaySixNetBreakevenOrProfit
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.2999, 500, 10.0, 6.0 * 24.0),
+            HoldPolicyAction::Hold
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.31, 500, 10.0, 6.0 * 24.0),
+            HoldPolicyAction::DaySixNetBreakevenOrProfit
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.30, 500, 10.0, 6.0 * 24.0 - 0.001),
+            HoldPolicyAction::Hold,
+            "day-6 conclusion must wait until full 144h held"
+        );
+        // Negative control: without spread the same 100.20 price is exactly breakeven; with the
+        // 10 bps spread it is -10 bps net and must HOLD (proves spread is really subtracted).
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.20, 500, 0.0, 7.0 * 24.0),
+            HoldPolicyAction::DaySixNetBreakevenOrProfit
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 100.20, 500, 10.0, 7.0 * 24.0),
+            HoldPolicyAction::Hold
+        );
+        let net_zero = spot_net_exit_bps(100.0, 100.30, 10.0).unwrap();
+        assert!(net_zero.abs() < 1e-6, "net at 100.30 must be ~0 bps: {net_zero}");
+        let net_neg = spot_net_exit_bps(100.0, 100.29, 10.0).unwrap();
+        assert!(net_neg < -0.99 && net_neg > -1.0001, "100.29 net ≈ -1 bps: {net_neg}");
+
+        // Hard stop can exit at day 0; a loss never time-sells even well past day 6.
+        assert_eq!(
+            evaluate_hold_policy(100.0, 95.0, 500, 10.0, 0.0),
+            HoldPolicyAction::HardStop
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 94.99, 500, 10.0, 48.0),
+            HoldPolicyAction::HardStop
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 98.0, 500, 10.0, 10.0 * 24.0),
+            HoldPolicyAction::Hold,
+            "underwater positions may exceed 6 days; never time-sell at a loss"
+        );
+        assert_eq!(
+            evaluate_hold_policy(100.0, 105.0, 0, 10.0, 2.0 * 24.0),
+            HoldPolicyAction::Hold,
+            "missing stop falls back to 500 bps default and still blocks early profit exit"
+        );
+
+        // Managed exit gate honors stop/private policy before allocator sell intent.
+        match decide_managed_holding_exit(100.0, 98.0, 500, 10.0, 48.0, true, false, false) {
+            ManagedExitDecision::Hold { reason } => {
+                assert!(reason.contains("Hold policy"), "reason: {reason}");
+                assert!(reason.contains("hard stop $95.0000"), "reason: {reason}");
+            }
+            other => panic!("allocator loss-cut must be blocked, got {other:?}"),
+        }
+        assert!(matches!(
+            decide_managed_holding_exit(100.0, 98.0, 500, 10.0, 1.0, false, true, false),
+            ManagedExitDecision::Sell { tag: "risk_stop", .. }
+        ));
+        assert!(matches!(
+            decide_managed_holding_exit(100.0, 98.0, 500, 10.0, 24.0, false, false, true),
+            ManagedExitDecision::Sell { tag: "shariah_exit", .. }
+        ));
+        assert!(matches!(
+            decide_managed_holding_exit(100.0, 100.30, 500, 10.0, 144.0, false, false, false),
+            ManagedExitDecision::Sell { tag: "day6_breakeven", .. }
+        ));
+        assert!(matches!(
+            decide_managed_holding_exit(100.0, 101.0, 500, 10.0, 150.0, false, false, false),
+            ManagedExitDecision::Sell { tag: "day6_profit", .. }
+        ));
+        assert!(matches!(
+            decide_managed_holding_exit(100.0, 95.0, 500, 10.0, 0.1, false, false, false),
+            ManagedExitDecision::Sell { tag: "hard_stop", .. }
+        ));
+    }
+
+    #[test]
+    fn sleeve_sizing_scales_by_equity_min_ticket_and_coin_cap() {
+        // $100k, $11 min order, 15% coin cap: core 7.5% ($7500), fast 1.5% ($1500) = 5x larger.
+        let core = sleeve_target_fraction(100_000.0, 11.0, 0.15, SLEEVE_CORE);
+        let fast = sleeve_target_fraction(100_000.0, 11.0, 0.15, SLEEVE_FAST);
+        assert!((core - 0.075).abs() < 1e-12);
+        assert!((fast - 0.015).abs() < 1e-12);
+        assert!(core > fast * 4.0);
+        // $500 equity: fast clamped up to $11 minimum ticket (2.2%), core remains 7.5%.
+        let fast_small = sleeve_target_fraction(500.0, 11.0, 0.15, SLEEVE_FAST);
+        let core_small = sleeve_target_fraction(500.0, 11.0, 0.15, SLEEVE_CORE);
+        assert!((fast_small - 0.022).abs() < 1e-12, "fast_small={fast_small}");
+        assert!((core_small - 0.075).abs() < 1e-12);
+        assert!(fast_small * 500.0 >= 11.0 - 1e-9);
+        // $50 equity cannot fit $11 min ticket under 15% coin cap -> no order at all.
+        assert_eq!(sleeve_target_fraction(50.0, 11.0, 0.15, SLEEVE_FAST), 0.0);
+        assert_eq!(sleeve_target_fraction(50.0, 11.0, 0.15, SLEEVE_CORE), 0.0);
+        // Tight coin cap clamps both sleeves to the cap.
+        let capped_fast = sleeve_target_fraction(100_000.0, 11.0, 0.01, SLEEVE_FAST);
+        let capped_core = sleeve_target_fraction(100_000.0, 11.0, 0.01, SLEEVE_CORE);
+        assert!((capped_fast - 0.01).abs() < 1e-12);
+        assert!((capped_core - 0.01).abs() < 1e-12);
+        assert_eq!(sleeve_target_fraction(0.0, 11.0, 0.15, SLEEVE_FAST), 0.0);
+        assert_eq!(sleeve_target_fraction(100_000.0, 0.0, 0.15, SLEEVE_FAST), 0.0);
+        assert_eq!(sleeve_target_fraction(100_000.0, 11.0, 0.0, SLEEVE_FAST), 0.0);
+
+        // Learned prior size factor: bounded and monotone.
+        assert!((prior_size_factor(0.0) - 1.0).abs() < 1e-12);
+        assert!((prior_size_factor(1.0) - 1.35).abs() < 1e-12);
+        assert!((prior_size_factor(-1.0) - 0.65).abs() < 1e-12);
+        assert!(prior_size_factor(0.8) > prior_size_factor(-0.8));
+        assert!((prior_size_factor(f64::NAN) - 1.0).abs() < 1e-12);
+
+        // Cost basis preservation for add-ons: quantity-weighted anchor (not last fill).
+        let merged = merge_cost_basis(2.0, 100.0, 1.0, 130.0);
+        assert!((merged - 110.0).abs() < 1e-12);
+        assert!((merge_cost_basis(0.0, 0.0, 3.0, 42.0) - 42.0).abs() < 1e-12);
+        assert!((merge_cost_basis(2.0, 100.0, 0.0, 200.0) - 100.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dual_sleeve_selection_splits_slots_filters_edges_and_learns_coin_priors() {
+        fn mk_dec(sym: &str, raw_w: f64, q50: f64, spread_bps: f64) -> ArasCoreSymbolDecision {
+            ArasCoreSymbolDecision {
+                symbol: sym.to_string(),
+                current_weight: 0.0,
+                raw_target_weight: raw_w,
+                executable_weight: 0.0,
+                trade_delta: 0.0,
+                should_trade: false,
+                blocked_reason: None,
+                q50_24h: q50,
+                q10_24h: q50 - 0.02,
+                q90_24h: q50 + 0.02,
+                p_dd_24h: 0.05,
+                relative_strength_rank: 0.5,
+                realized_vol_24h: 0.04,
+                spread_bps,
+                rationale: String::new(),
+            }
+        }
+        fn mk_quant(sym: &str, trend_1d: i64, trend_4h: i64, mom_1h: i64, mom_15m: i64) -> QuantSnapshot {
+            QuantSnapshot {
+                symbol: sym.to_string(),
+                price: 10.0,
+                change_24h_pct: 2.0,
+                trend_4h_bps: trend_4h,
+                mom_1h_bps: mom_1h,
+                mom_15m_bps: mom_15m,
+                trend_1d_bps: trend_1d,
+                rsi_14: 55.0,
+                atr_14_bps: 150,
+                rel_btc_bps: 100,
+                vol_z_bps: 0,
+                wick_demand_bps: 0,
+                est_win_prob: 0.56,
+                net_edge_bps: 120,
+            }
+        }
+        let mut decisions = Vec::new();
+        let mut quants: HashMap<String, QuantSnapshot> = HashMap::new();
+        for i in 0..3 {
+            let sym = format!("CORE{i}USDT");
+            decisions.push(mk_dec(&sym, 0.04, 0.03, 5.0));
+            quants.insert(sym.clone(), mk_quant(&sym, 180, 70, 50, 25));
+        }
+        for i in 0..6 {
+            let sym = format!("FAST{i}USDT");
+            decisions.push(mk_dec(&sym, 0.02, 0.025, 5.0));
+            // trend_1d=0 fails core sleeve; fast sleeve accepts strong 1h/4h momentum.
+            quants.insert(sym.clone(), mk_quant(&sym, 0, 80, 100, 40));
+        }
+        // Bad-edge candidate (< 30 bps fee+spread) and untargeted candidate must never enter.
+        decisions.push(mk_dec("EDGEBADUSDT", 0.02, 0.0025, 10.0));
+        quants.insert(
+            "EDGEBADUSDT".to_string(),
+            mk_quant("EDGEBADUSDT", 180, 70, 50, 25),
+        );
+        decisions.push(mk_dec("NOTARGETUSDT", 0.0, 0.03, 5.0));
+        quants.insert(
+            "NOTARGETUSDT".to_string(),
+            mk_quant("NOTARGETUSDT", 180, 70, 50, 25),
+        );
+        // Allocator-vetoed entry (liquidity spread cap) must not be bypassed by sleeve selection.
+        let mut blocked_dec = mk_dec("SPREADCAPUSDT", 0.02, 0.03, 5.0);
+        blocked_dec.blocked_reason = Some("liquidity_spread_cap".to_string());
+        decisions.push(blocked_dec);
+        quants.insert(
+            "SPREADCAPUSDT".to_string(),
+            mk_quant("SPREADCAPUSDT", 180, 70, 50, 25),
+        );
+
+        let mut learning = CoinLearningBook::default();
+        learning.by_symbol_sleeve.insert(
+            ("FAST0USDT".to_string(), SLEEVE_FAST.to_string()),
+            CoinSkillPrior {
+                samples: 5,
+                weighted_alpha_bps: 120.0,
+                win_rate: 0.8,
+                score: 0.9,
+            },
+        );
+        learning.by_symbol_sleeve.insert(
+            ("FAST1USDT".to_string(), SLEEVE_FAST.to_string()),
+            CoinSkillPrior {
+                samples: 4,
+                weighted_alpha_bps: -120.0,
+                win_rate: 0.2,
+                score: -0.9,
+            },
+        );
+
+        let mut pinned = HashSet::new();
+        pinned.insert("FAST2USDT".to_string());
+        let exclude: HashSet<String> = ["EXCLUDEDUSDT".to_string()].into_iter().collect();
+        let chosen =
+            select_sleeve_intents(&decisions, &quants, &learning, &exclude, &pinned, 0, 0);
+        assert_eq!(chosen.len(), 8, "2 core + 6 fast slots: {chosen:?}");
+        assert_eq!(chosen.iter().filter(|i| i.sleeve == SLEEVE_CORE).count(), 2);
+        assert_eq!(chosen.iter().filter(|i| i.sleeve == SLEEVE_FAST).count(), 6);
+        assert_eq!(chosen[0].symbol, "FAST2USDT", "pinned candidate ranks first");
+        assert!(chosen[0].pinned);
+        assert!(chosen.iter().any(|i| i.symbol.starts_with("CORE")));
+        assert!(chosen.iter().all(|i| i.symbol != "EDGEBADUSDT"));
+        assert!(chosen.iter().all(|i| i.symbol != "NOTARGETUSDT"));
+        assert!(chosen.iter().all(|i| i.symbol != "SPREADCAPUSDT"));
+        let fast0 = chosen
+            .iter()
+            .find(|i| i.symbol == "FAST0USDT")
+            .expect("positive-prior fast candidate selected");
+        assert!((fast0.prior.score - 0.9).abs() < 1e-12);
+        // Learned positive prior outranks negative prior all else equal.
+        let rank_decisions = vec![
+            mk_dec("FASTAUSDT", 0.02, 0.025, 5.0),
+            mk_dec("FASTBUSDT", 0.02, 0.025, 5.0),
+        ];
+        let mut rank_quants = HashMap::new();
+        rank_quants.insert(
+            "FASTAUSDT".to_string(),
+            mk_quant("FASTAUSDT", 0, 80, 100, 40),
+        );
+        rank_quants.insert(
+            "FASTBUSDT".to_string(),
+            mk_quant("FASTBUSDT", 0, 80, 100, 40),
+        );
+        let mut rank_learning = CoinLearningBook::default();
+        rank_learning.by_symbol_sleeve.insert(
+            ("FASTAUSDT".to_string(), SLEEVE_FAST.to_string()),
+            CoinSkillPrior {
+                samples: 5,
+                weighted_alpha_bps: 120.0,
+                win_rate: 0.8,
+                score: 0.9,
+            },
+        );
+        rank_learning.by_symbol_sleeve.insert(
+            ("FASTBUSDT".to_string(), SLEEVE_FAST.to_string()),
+            CoinSkillPrior {
+                samples: 4,
+                weighted_alpha_bps: -120.0,
+                win_rate: 0.2,
+                score: -0.9,
+            },
+        );
+        let none_set = HashSet::new();
+        let ranked = select_sleeve_intents(
+            &rank_decisions,
+            &rank_quants,
+            &rank_learning,
+            &none_set,
+            &none_set,
+            2,
+            0,
+        );
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].symbol, "FASTAUSDT");
+        assert_eq!(ranked[1].symbol, "FASTBUSDT");
+        assert!(ranked[0].score > ranked[1].score);
+        let mut used = HashSet::new();
+        for i in &chosen {
+            assert!(used.insert(i.symbol.clone()), "duplicate symbol {}", i.symbol);
+        }
+        // Learned prior changes the score directly (same decision/quant).
+        let d0 = mk_dec("XUSDT", 0.02, 0.025, 5.0);
+        let q0 = mk_quant("XUSDT", 0, 80, 100, 40);
+        let s_pos = fast_candidate_score(&d0, &q0, 0.9).unwrap();
+        let s_neg = fast_candidate_score(&d0, &q0, -0.9).unwrap();
+        assert!((s_pos - s_neg - 0.25 * 1.8).abs() < 1e-9, "{s_pos} vs {s_neg}");
+        assert!(fast_candidate_score(&mk_dec("B", 0.02, 0.0020, 5.0), &q0, 0.0).is_none());
+        assert!(fast_candidate_score(&d0, &mk_quant("R", 0, -40, -10, -10), 0.0).is_none());
+        let mut hot = mk_quant("HOT", 0, 80, 100, 40);
+        hot.rsi_14 = 85.0;
+        assert!(fast_candidate_score(&d0, &hot, 0.0).is_none());
+
+        // Existing sleeve occupancy removes only the corresponding free slots.
+        let one_fast =
+            select_sleeve_intents(&decisions, &quants, &learning, &exclude, &pinned, 2, 5);
+        assert_eq!(one_fast.len(), 1);
+        assert_eq!(one_fast[0].sleeve, SLEEVE_FAST);
+        assert!(select_sleeve_intents(&decisions, &quants, &learning, &exclude, &pinned, 2, 6)
+            .is_empty());
     }
 }
