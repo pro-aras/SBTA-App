@@ -107,6 +107,7 @@ impl AppState {
         let vault = Arc::new(vault);
         let ledger = Arc::new(ledger);
         sync_installed_binary_version(&ledger);
+        let _ = apply_post_upgrade_safety_pause(&ledger, APP_VERSION);
         let _ = ledger.repair_false_testnet_gap_alerts();
         let prof = ledger.get_profile().unwrap_or_default();
         let last_sync = ledger.get_meta("last_exchange_sync_iso", "");
@@ -513,6 +514,57 @@ impl AppState {
             "system_reliability": self.system_guard.status()
         }))
     }
+}
+
+pub fn apply_post_upgrade_safety_pause(ledger: &LedgerDb, current_version: &str) -> bool {
+    let last_run = ledger.get_meta("last_run_app_version", "");
+    let prev_trimmed = last_run.trim();
+    let cur_trimmed = current_version.trim();
+    if prev_trimmed == cur_trimmed {
+        return false;
+    }
+    let mut paused_now = false;
+    if let Ok(prof) = ledger.get_profile() {
+        if prof.account_environment == "live" && !prof.bot_paused {
+            let req = UpdateProfileRequest {
+                bot_paused: Some(true),
+                ..Default::default()
+            };
+            if ledger.update_profile(&req).is_ok() {
+                let msg = format!(
+                    "SBTA was updated to {cur_trimmed}. Automation is paused so you can review your account first. Press Activate to resume."
+                );
+                let prev_label = if prev_trimmed.is_empty() {
+                    "previous version"
+                } else {
+                    prev_trimmed
+                };
+                let _ = ledger.record_decision(
+                    "ACCOUNT",
+                    "STAND_DOWN",
+                    &prof.account_environment,
+                    "Automation paused after update",
+                    &msg,
+                    &format!(
+                        "Updated from {prev_label} to {cur_trimmed}; live automation set to paused."
+                    ),
+                    "Deterministic <1ms Shariah pre-trade veto active.",
+                    "Withdrawals disabled; 1x Spot only.",
+                    "HALAL_PASS",
+                    12,
+                );
+                let _ = ledger.insert_simple_notification(
+                    "post_upgrade_pause",
+                    "warn",
+                    &format!("Updated to {cur_trimmed}"),
+                    &msg,
+                );
+                paused_now = true;
+            }
+        }
+    }
+    let _ = ledger.set_meta("last_run_app_version", cur_trimmed);
+    paused_now
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -5948,6 +6000,56 @@ mod tests {
         );
 
         srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn post_upgrade_safety_pause_behavior() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "sbta_upgrade_pause_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let ledger = LedgerDb::open(&dir)?;
+
+        // 1. Live + unpaused + version change -> pauses, notifies, records decision, stores version.
+        ledger.set_meta("last_run_app_version", "3.6.0")?;
+        ledger.update_profile(&UpdateProfileRequest {
+            account_environment: Some("live".to_string()),
+            ai_mode: Some("autonomous".to_string()),
+            bot_paused: Some(false),
+            ..Default::default()
+        })?;
+        assert!(!ledger.get_profile()?.bot_paused);
+        let paused = apply_post_upgrade_safety_pause(&ledger, "4.0.1");
+        assert!(paused, "live unpaused upgrade must force pause");
+        assert!(ledger.get_profile()?.bot_paused);
+        assert_eq!(ledger.get_meta("last_run_app_version", ""), "4.0.1");
+        let notifs = ledger.list_notifications(10)?;
+        assert!(notifs
+            .iter()
+            .any(|n| n.kind == "post_upgrade_pause" && n.message.contains("4.0.1")));
+
+        // 2. Same version -> unchanged even if user later unpauses live.
+        ledger.update_profile(&UpdateProfileRequest {
+            bot_paused: Some(false),
+            ..Default::default()
+        })?;
+        assert!(!apply_post_upgrade_safety_pause(&ledger, "4.0.1"));
+        assert!(!ledger.get_profile()?.bot_paused);
+
+        // 3. Testnet + unpaused + version change -> unchanged, records new version.
+        ledger.set_meta("last_run_app_version", "4.0.0")?;
+        ledger.update_profile(&UpdateProfileRequest {
+            account_environment: Some("testnet".to_string()),
+            bot_paused: Some(false),
+            ..Default::default()
+        })?;
+        assert!(!apply_post_upgrade_safety_pause(&ledger, "4.0.1"));
+        assert!(!ledger.get_profile()?.bot_paused);
+        assert_eq!(ledger.get_meta("last_run_app_version", ""), "4.0.1");
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
